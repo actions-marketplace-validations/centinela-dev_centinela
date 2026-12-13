@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { parseConfig } from '../src/lib/config.mjs';
-import { fingerprint } from '../src/lib/core.mjs';
+import { fingerprint, sha256 } from '../src/lib/core.mjs';
 import { buildRunEvent, RUN_EVENT_SCHEMA, summarizeUsage } from '../src/lib/run-event.mjs';
 import {
   engineVersion,
@@ -107,12 +107,21 @@ test('a run event carries counts and rule ids but no prose, paths or logins', ()
   assert.deepEqual(event.author, { firstTime: true, bot: false, maintainer: false });
   assert.deepEqual(event.status, ['waiting-on-author', 'needs-maintainer']);
   assert.deepEqual(event.counts, { blocking: 1, maintainer: 1, suggestion: 1, new: 1, resolved: 2 });
+  assert.equal(event.outcome, 'ok');
+  const expectedFp = sha256(`1001:77\0${fingerprint(findings[0])}`).slice(0, 12);
+  assert.notEqual(expectedFp, fingerprint(findings[0]));
   assert.deepEqual(event.findings[0], {
     id: 'screenshots',
     severity: 'blocking',
-    fingerprint: fingerprint(findings[0]),
+    fingerprint: expectedFp,
     new: true,
   });
+  const otherRepo = buildRunEvent({
+    ...base,
+    repository: { id: 2002, ownerId: 88 },
+    findings,
+  });
+  assert.notEqual(otherRepo.findings[0].fingerprint, event.findings[0].fingerprint);
   assert.equal(event.findings.length, 3);
   assert.deepEqual(event.size, { label: 'M', lines: 214 });
   assert.equal(event.usage, null);
@@ -148,6 +157,7 @@ test('a run event degrades unknown inputs to null and rejects impossible ones', 
   assert.throws(() => buildRunEvent({ ...base, number: 0 }), /number/);
   assert.throws(() => buildRunEvent({ ...base, endedAt: 10 }), /startedAt/);
   assert.throws(() => buildRunEvent({ ...base, endedAt: 1e17 }), TypeError);
+  assert.throws(() => buildRunEvent({ ...base, outcome: 'exploded' }), /outcome/);
 
   const nullish = buildRunEvent({
     ...base,
@@ -622,6 +632,7 @@ test('ai-review reports author.maintainer, resolved error model, empty explorati
   assert.equal(events.length, 1);
   const [event] = events;
   assert.deepEqual(violations(schema, event), []);
+  assert.equal(event.outcome, 'truncated');
   assert.equal(event.author.maintainer, true);
   assert.equal(event.usage.provider, 'gemini');
   assert.deepEqual(event.usage.models, ['gemini-2.5-flash']);
@@ -759,4 +770,66 @@ test('auto-triggered ai-review from triagePullRequest preserves author.maintaine
     ]
   );
   for (const event of events) assert.deepEqual(violations(schema, event), []);
+  assert.equal(events[1].outcome, 'ok');
+});
+
+test('clean deterministic issues emit no duplicate events unless a comment or label changes, and oversized ai-review reports too-large', async () => {
+  const events = [];
+  const cleanIssue = {
+    number: 44,
+    state: 'open',
+    title: 'Feature idea: export CSV',
+    body: 'Please support CSV export for quarterly summaries.',
+    user: { login: 'dev', type: 'User' },
+    author_association: 'NONE',
+    labels: [],
+  };
+  const client = fakeClient({ issue: cleanIssue });
+  const issueOpts = {
+    client,
+    config: { ...config, issues: { ...config.issues, aiTriage: false } },
+    number: 44,
+    dryRun: false,
+    force: false,
+    repo: 'o/r',
+    version: 'v1',
+    env: {},
+    log: () => {},
+    repositoryIds: { id: '4242', ownerId: '99' },
+    onRunComplete: event => events.push(event),
+  };
+  await triageIssue(issueOpts);
+  await triageIssue(issueOpts);
+  assert.equal(events.length, 0, 'clean issues with no comment or label change emit nothing');
+
+  const clearedClient = fakeClient({
+    issue: { ...cleanIssue, labels: [{ name: config.labels.needsInfo.name }] },
+  });
+  await triageIssue({ ...issueOpts, client: clearedClient });
+  assert.equal(events.length, 1, 'removing needs-info publishes a label change and reports once');
+  assert.equal(events[0].state, 'success');
+  assert.deepEqual(events[0].status, []);
+
+  const bigEvents = [];
+  const bigClient = fakeClient({ pr: pullRequest() });
+  bigClient.reviewComments = async () => [];
+  bigClient.pullFiles = async () => [file('docs/big.md', Array.from({ length: 400 }, () => 'x'.repeat(200)))];
+  await runAiReview({
+    options: {
+      client: bigClient,
+      config: { ...config, ai: { ...config.ai, agentic: false, maxInputTokens: 500 } },
+      number: 9,
+      dryRun: false,
+      repo: 'o/r',
+      version: 'v1',
+      botLogin: null,
+      log: () => {},
+      onRunComplete: event => bigEvents.push(event),
+    },
+    model: { provider: 'anthropic', beta: { messages: { stream: () => { throw new Error('should not call'); } } } },
+    env: {},
+  });
+  assert.equal(bigEvents.length, 1);
+  assert.deepEqual(violations(schema, bigEvents[0]), []);
+  assert.equal(bigEvents[0].outcome, 'too-large');
 });

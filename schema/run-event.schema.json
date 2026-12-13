@@ -20,6 +20,7 @@
     "mode",
     "profile",
     "state",
+    "outcome",
     "approved",
     "status",
     "counts",
@@ -75,6 +76,10 @@
     "mode": { "type": ["string", "null"], "maxLength": 80 },
     "profile": { "type": ["string", "null"], "maxLength": 80 },
     "state": { "enum": ["success", "failure", "pending", null] },
+    "outcome": {
+      "enum": ["ok", "too-large", "refusal", "truncated", "unreadable"],
+      "description": "Whether the run completed normally or published an oversized or model-error notice."
+    },
     "approved": { "type": "boolean" },
     "status": {
       "type": "array",
@@ -107,9 +112,10 @@
           "severity": { "enum": ["blocking", "maintainer", "suggestion"] },
           "fingerprint": {
             "type": "string",
-            "minLength": 1,
-            "maxLength": 80,
-            "description": "Short hash that follows one finding across runs; it does not reveal the file."
+            "minLength": 8,
+            "maxLength": 64,
+            "pattern": "^[a-f0-9]{8,64}$",
+            "description": "Short repository-scoped hash that follows one finding across runs without revealing the file or correlating across repositories."
           },
           "new": { "type": "boolean" }
         }

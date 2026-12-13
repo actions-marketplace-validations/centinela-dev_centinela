@@ -1,10 +1,11 @@
 /** A metadata-only record of one review run: counts, rule ids and cost; never prose, paths or logins. */
-import { fingerprint, isFirstTimer } from './core.mjs';
+import { fingerprint, isFirstTimer, sha256 } from './core.mjs';
 import { estimateCostUsd } from './providers.mjs';
 
 export const RUN_EVENT_SCHEMA = 1;
 export const RUN_EVENT_PHASES = ['triage', 'ai-review', 'ai-triage'];
 export const RUN_EVENT_KINDS = ['pr', 'issue'];
+export const RUN_EVENT_OUTCOMES = ['ok', 'too-large', 'refusal', 'truncated', 'unreadable'];
 export const RUN_EVENT_SEVERITIES = ['blocking', 'maintainer', 'suggestion'];
 export const RUN_EVENT_STATUSES = [
   'waiting-on-author',
@@ -77,15 +78,15 @@ export function summarizeUsage(calls = []) {
   };
 }
 
-function findingRecord(finding) {
-  const fp =
+function findingRecord(finding, repo) {
+  const baseFp =
     typeof finding.fingerprint === 'string' && FINGERPRINT_RE.test(finding.fingerprint)
       ? finding.fingerprint
       : fingerprint(finding);
   return {
     id: shortText(finding.id) ?? 'unknown',
     severity: finding.severity,
-    fingerprint: fp,
+    fingerprint: repo ? sha256(`${repo.id}:${repo.ownerId}\0${baseFp}`).slice(0, 12) : baseFp,
     new: finding.isNew === true,
   };
 }
@@ -106,6 +107,7 @@ export function buildRunEvent({
   mode = null,
   profile = null,
   state = null,
+  outcome = 'ok',
   approved = false,
   status = [],
   findings = [],
@@ -118,6 +120,10 @@ export function buildRunEvent({
   if (!RUN_EVENT_PHASES.includes(phase)) throw new TypeError(`unknown run event phase: ${phase}`);
   if (!RUN_EVENT_KINDS.includes(kind)) throw new TypeError(`unknown run event kind: ${kind}`);
   if (!positiveInt(number)) throw new TypeError('run event number must be a positive integer');
+  const resolvedOutcome = outcome ?? 'ok';
+  if (!RUN_EVENT_OUTCOMES.includes(resolvedOutcome)) {
+    throw new TypeError(`unknown run event outcome: ${resolvedOutcome}`);
+  }
   if (
     !Number.isFinite(startedAt) ||
     !Number.isFinite(endedAt) ||
@@ -126,6 +132,7 @@ export function buildRunEvent({
   ) {
     throw new TypeError('run event needs startedAt <= endedAt in milliseconds');
   }
+  const repo = repositoryIds(repository);
   const safeEngine = engine ?? {};
   const safeAuthor = author ?? {};
   const safeStatus = Array.isArray(status) ? status : [];
@@ -142,7 +149,7 @@ export function buildRunEvent({
     kind,
     at: new Date(endedAt).toISOString(),
     durationMs: Math.round(endedAt - startedAt),
-    repository: repositoryIds(repository),
+    repository: repo,
     number,
     headSha: typeof headSha === 'string' && SHA_RE.test(headSha) ? headSha : null,
     engine: { version: shortText(safeEngine.version), rules: shortText(safeEngine.rules) },
@@ -155,10 +162,11 @@ export function buildRunEvent({
     mode: shortText(mode),
     profile: shortText(profile),
     state: ['success', 'failure', 'pending'].includes(state) ? state : null,
+    outcome: resolvedOutcome,
     approved: approved === true,
     status: RUN_EVENT_STATUSES.filter(name => safeStatus.includes(name)),
     counts,
-    findings: published.slice(0, MAX_FINDINGS).map(findingRecord),
+    findings: published.slice(0, MAX_FINDINGS).map(finding => findingRecord(finding, repo)),
     size:
       size && typeof size.label === 'string'
         ? { label: size.label.slice(0, 8), lines: count(size.lines) }

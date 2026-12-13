@@ -1087,25 +1087,28 @@ export async function triageIssue({
     } else {
       const needsInfo = config.labels.needsInfo;
       const wanted = new Set(findings.some(f => f.severity === 'blocking') ? [needsInfo.name] : []);
+      const labelsChanged = (wanted.size > 0) !== labels.includes(needsInfo.name);
       if (wanted.size) await client.ensureLabel(needsInfo);
       if (findings.length || existing) await client.upsertComment(number, existing, body);
       await syncLabels(client, number, labels, wanted, [needsInfo.name]);
       log(`#${number} reviewed (${findings.length} findings)`);
-      await reportRun(
-        { onRunComplete, log },
-        {
-          ...issueContext,
-          phase: 'triage',
-          kind: 'issue',
-          language,
-          state: wanted.size ? 'failure' : 'success',
-          status: wanted.size ? ['needs-info'] : [],
-          findings,
-          resolved: compared.resolved,
-          startedAt,
-          endedAt: Math.max(startedAt, clock()),
-        }
-      );
+      if (findings.length || existing || labelsChanged) {
+        await reportRun(
+          { onRunComplete, log },
+          {
+            ...issueContext,
+            phase: 'triage',
+            kind: 'issue',
+            language,
+            state: wanted.size ? 'failure' : 'success',
+            status: wanted.size ? ['needs-info'] : [],
+            findings,
+            resolved: compared.resolved,
+            startedAt,
+            endedAt: Math.max(startedAt, clock()),
+          }
+        );
+      }
     }
   } else {
     log(`#${number} unchanged since the last review`);
@@ -1761,6 +1764,7 @@ export async function runAiReview({
       kind: 'pr',
       headSha: pr.head.sha,
       language,
+      outcome: outcome.tooLarge ? 'too-large' : (outcome.error ?? 'ok'),
       findings: shown.map(f => ({
         id: `ai/${f.category}`,
         severity: f.severity,
