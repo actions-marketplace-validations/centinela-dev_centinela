@@ -245,7 +245,8 @@ export async function triageIssueWithAi({
       ? { cacheWrite: response.usage.cache_creation_input_tokens }
       : {}),
   };
-  if (response.stop_reason === 'max_tokens') return { error: 'truncated', usage };
+  const usedModel = response.model ?? chosenModel;
+  if (response.stop_reason === 'max_tokens') return { error: 'truncated', usage, model: usedModel };
   const text = (response.content?.find(b => b.type === 'text')?.text ?? '')
     .trim()
     .replace(/^```(?:json)?\s*/i, '')
@@ -263,10 +264,16 @@ export async function triageIssueWithAi({
         labels: [...new Set(safeLabels)].slice(0, 4),
       },
       usage,
-      model: response.model ?? chosenModel,
+      model: usedModel,
     };
   } catch {
-    return { error: 'unreadable', stopReason: response.stop_reason, preview: text.slice(0, 120), usage };
+    return {
+      error: 'unreadable',
+      stopReason: response.stop_reason,
+      preview: text.slice(0, 120),
+      usage,
+      model: usedModel,
+    };
   }
 }
 

@@ -1,5 +1,5 @@
 /** A metadata-only record of one review run: counts, rule ids and cost; never prose, paths or logins. */
-import { fingerprint, isFirstTimer, sha256 } from './core.mjs';
+import { isFirstTimer, sha256 } from './core.mjs';
 import { estimateCostUsd } from './providers.mjs';
 
 export const RUN_EVENT_SCHEMA = 1;
@@ -79,12 +79,14 @@ export function summarizeUsage(calls = []) {
 }
 
 function findingRecord(finding, repo) {
+  const id = shortText(finding.id) ?? 'unknown';
+  // Keyed by the rule alone: a hashed path or package name could be guessed back.
   const baseFp =
     typeof finding.fingerprint === 'string' && FINGERPRINT_RE.test(finding.fingerprint)
       ? finding.fingerprint
-      : fingerprint(finding);
+      : sha256(id).slice(0, 8);
   return {
-    id: shortText(finding.id) ?? 'unknown',
+    id,
     severity: finding.severity,
     fingerprint: repo ? sha256(`${repo.id}:${repo.ownerId}\0${baseFp}`).slice(0, 12) : baseFp,
     new: finding.isNew === true,
@@ -92,8 +94,8 @@ function findingRecord(finding, repo) {
 }
 
 /**
- * Builds the event a reporter receives when a run publishes its result. `findings` are the
- * published ones; a finding may carry its own `fingerprint`, otherwise the comment marker's is used.
+ * Builds the event a reporter receives when a run publishes its result or a paid call fails.
+ * `findings` are the published ones; an AI finding carries its own `fingerprint`.
  */
 export function buildRunEvent({
   phase,

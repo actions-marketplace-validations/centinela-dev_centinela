@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { parseConfig } from '../src/lib/config.mjs';
-import { fingerprint, sha256 } from '../src/lib/core.mjs';
+import { sha256 } from '../src/lib/core.mjs';
 import { buildRunEvent, RUN_EVENT_SCHEMA, summarizeUsage } from '../src/lib/run-event.mjs';
 import {
   engineVersion,
@@ -108,8 +108,7 @@ test('a run event carries counts and rule ids but no prose, paths or logins', ()
   assert.deepEqual(event.status, ['waiting-on-author', 'needs-maintainer']);
   assert.deepEqual(event.counts, { blocking: 1, maintainer: 1, suggestion: 1, new: 1, resolved: 2 });
   assert.equal(event.outcome, 'ok');
-  const expectedFp = sha256(`1001:77\0${fingerprint(findings[0])}`).slice(0, 12);
-  assert.notEqual(expectedFp, fingerprint(findings[0]));
+  const expectedFp = sha256(`1001:77\0${sha256('screenshots').slice(0, 8)}`).slice(0, 12);
   assert.deepEqual(event.findings[0], {
     id: 'screenshots',
     severity: 'blocking',
@@ -122,6 +121,12 @@ test('a run event carries counts and rule ids but no prose, paths or logins', ()
     findings,
   });
   assert.notEqual(otherRepo.findings[0].fingerprint, event.findings[0].fingerprint);
+  // A deterministic fingerprint must not let anyone test candidate paths or package names.
+  const elsewhere = buildRunEvent({
+    ...base,
+    findings: [{ ...findings[1], file: 'docs/acquisition-target.pdf', params: { name: 'left-pad' } }],
+  });
+  assert.equal(elsewhere.findings[0].fingerprint, event.findings[1].fingerprint);
   assert.equal(event.findings.length, 3);
   assert.deepEqual(event.size, { label: 'M', lines: 214 });
   assert.equal(event.usage, null);
@@ -898,4 +903,49 @@ test('ai-review marks findings new or resolved against the previous summary, and
       [[false], 0, 1],
     ]
   );
+});
+
+test('a failed ai-triage call still reports its outcome and what it cost', async () => {
+  const issue = {
+    number: 32,
+    state: 'open',
+    title: 'It crashes',
+    body: 'It crashes when I export.',
+    user: { login: 'mkato', type: 'User' },
+    author_association: 'NONE',
+    labels: [{ name: config.issues.bugLabel }],
+  };
+  for (const [reply, outcome] of [
+    [{ stop_reason: 'max_tokens', content: [] }, 'truncated'],
+    [{ stop_reason: 'end_turn', content: [{ type: 'text', text: 'not json' }] }, 'unreadable'],
+  ]) {
+    const events = [];
+    const client = fakeClient({ issue });
+    client.searchIssues = async () => [];
+    client.recentMergedPrs = async () => [];
+    const model = {
+      messages: {
+        create: async () => ({ ...reply, usage: { input_tokens: 300, output_tokens: 20 } }),
+      },
+    };
+    await triageIssue({
+      client,
+      config: { ...config, issues: { ...config.issues, aiTriage: true } },
+      number: 32,
+      dryRun: false,
+      force: false,
+      repo: 'o/r',
+      version: 'v1',
+      env: {},
+      model,
+      log: () => {},
+      onRunComplete: event => events.push(event),
+    });
+    const aiTriage = events.find(e => e.phase === 'ai-triage');
+    assert.ok(aiTriage, `no ai-triage event for ${outcome}`);
+    assert.deepEqual(violations(schema, aiTriage), []);
+    assert.equal(aiTriage.outcome, outcome);
+    assert.equal(aiTriage.usage.input, 300);
+    assert.equal(aiTriage.usage.models.length, 1);
+  }
 });

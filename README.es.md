@@ -137,6 +137,7 @@ Centinela usa módulos nativos de Node.js y el SDK oficial de Claude, que solo s
 ## Eventos de ejecución
 
 Defina el input `run-events-file` (o `CENTINELA_RUN_EVENTS_FILE`) con una ruta y Centinela agrega una línea JSON cada vez que una ejecución publica un resultado: los chequeos determinísticos, la revisión con IA o el triage de issues con IA.
+Un triage de issues con IA cuya llamada al modelo falla no publica nada, pero igual reporta su resultado y su costo.
 Las ejecuciones en seco y las contribuciones omitidas no reportan nada.
 
 ```yaml

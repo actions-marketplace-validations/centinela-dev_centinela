@@ -215,6 +215,7 @@ Centinela uses Node.js built-ins plus the official Claude SDK, which is installe
 ## Run events
 
 Set the `run-events-file` input (or `CENTINELA_RUN_EVENTS_FILE`) to a path and Centinela appends one JSON line each time a run publishes a result: the deterministic checks, the AI review or the AI issue triage.
+An AI issue triage whose model call fails publishes nothing, but still reports its outcome and cost.
 Dry runs and skipped contributions report nothing.
 
 ```yaml

@@ -1159,8 +1159,25 @@ export async function triageIssue({
     if (outcome.usage) {
       log(`#${number} AI triage usage: ${outcome.usage.input} input, ${outcome.usage.output} output tokens`);
     }
+    const reportAiTriage = (result, status = []) =>
+      reportRun(
+        { onRunComplete, log },
+        {
+          ...issueContext,
+          phase: 'ai-triage',
+          kind: 'issue',
+          language,
+          outcome: result,
+          status,
+          usage: [{ model: outcome.model, usage: outcome.usage, provider: aiModel?.provider }],
+          startedAt: aiStartedAt,
+          endedAt: Math.max(aiStartedAt, clock()),
+        }
+      );
     if (outcome.error) {
       log(`#${number} AI triage failed: ${outcome.error}${outcome.stopReason ? ` (${outcome.stopReason})` : ''}${outcome.preview ? ` · ${outcome.preview}` : ''}`);
+      // A failed call publishes nothing but was still paid for.
+      if (!dryRun) await reportAiTriage(outcome.error);
     }
     if (outcome.result) {
       // Never auto-close on model output alone: confirm through the API that the PR is actually merged.
@@ -1201,19 +1218,7 @@ export async function triageIssue({
           config.issues?.autoLabel !== false && outcome.result.labels?.includes('needs-info')
             ? ['needs-info']
             : [];
-        await reportRun(
-          { onRunComplete, log },
-          {
-            ...issueContext,
-            phase: 'ai-triage',
-            kind: 'issue',
-            language,
-            status: aiStatus,
-            usage: [{ model: outcome.model, usage: outcome.usage, provider: aiModel?.provider }],
-            startedAt: aiStartedAt,
-            endedAt: Math.max(aiStartedAt, clock()),
-          }
-        );
+        await reportAiTriage('ok', aiStatus);
       }
       return { findings, ai: outcome.result, closed: shouldClose };
     }

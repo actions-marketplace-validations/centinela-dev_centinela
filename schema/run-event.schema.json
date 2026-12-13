@@ -115,7 +115,7 @@
             "minLength": 8,
             "maxLength": 64,
             "pattern": "^[a-f0-9]{8,64}$",
-            "description": "Short repository-scoped hash that follows one finding across runs without revealing the file or correlating across repositories."
+            "description": "Short repository-scoped hash that does not correlate across repositories. Deterministic findings hash only their rule id, so a file or package name cannot be guessed back; AI findings also hash their file and model-written title."
           },
           "new": { "type": "boolean" }
         }
