@@ -1741,14 +1741,19 @@ export async function runAiReview({
   }
   await client.upsertComment(number, existing, body);
   const authorIsMaintainer =
-    typeof options.authorIsMaintainer === 'boolean'
-      ? options.authorIsMaintainer
+    typeof options.authorIsMaintainer === 'boolean' || !options.onRunComplete
+      ? options.authorIsMaintainer === true
       : await isVerifiedMaintainer({
           client,
           login: pr.user?.login,
           association: pr.author_association,
           config,
         });
+  // Same rule as deterministic findings: new or resolved relative to the previous summary.
+  const previousAi = new Set(
+    outcome.result ? readAiFindings(existing?.body).map(findingFingerprint) : []
+  );
+  const shownAi = new Set(shown.map(findingFingerprint));
   await reportRun(
     { onRunComplete: options.onRunComplete, log },
     {
@@ -1769,7 +1774,9 @@ export async function runAiReview({
         id: `ai/${f.category}`,
         severity: f.severity,
         fingerprint: findingFingerprint(f),
+        isNew: !previousAi.has(findingFingerprint(f)),
       })),
+      resolved: [...previousAi].filter(fp => !shownAi.has(fp)).length,
       usage: modelCalls,
       startedAt,
       endedAt: Math.max(startedAt, clock()),

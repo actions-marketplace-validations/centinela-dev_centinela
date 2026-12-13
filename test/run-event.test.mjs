@@ -833,3 +833,69 @@ test('clean deterministic issues emit no duplicate events unless a comment or la
   assert.deepEqual(violations(schema, bigEvents[0]), []);
   assert.equal(bigEvents[0].outcome, 'too-large');
 });
+
+test('ai-review marks findings new or resolved against the previous summary, and skips the maintainer lookup without a reporter', async () => {
+  const finding = title => ({
+    file: 'docs/a.md',
+    line: 1,
+    category: 'freeze',
+    severity: 'maintainer',
+    title,
+    detail: 'Use the async version.',
+  });
+  const replies = [[finding('First')], [finding('First'), finding('Second')], [finding('Second')]];
+  const model = {
+    beta: {
+      messages: {
+        stream: () => ({
+          finalMessage: async () => ({
+            model: 'claude-opus-5-5',
+            stop_reason: 'end_turn',
+            usage: { input_tokens: 10, output_tokens: 5 },
+            content: [
+              { type: 'text', text: JSON.stringify({ summary: 'S.', findings: replies.shift() }) },
+            ],
+          }),
+        }),
+      },
+    },
+  };
+  const client = fakeClient({ pr: pullRequest() });
+  let permissionCalls = 0;
+  client.collaboratorPermission = async () => {
+    permissionCalls++;
+    return 'read';
+  };
+  client.reviewComments = async () => [];
+  client.createReview = async () => {};
+  const events = [];
+  const run = onRunComplete =>
+    runAiReview({
+      options: {
+        client,
+        config,
+        number: 9,
+        dryRun: false,
+        repo: 'o/r',
+        version: 'v1',
+        botLogin: null,
+        log: () => {},
+        onRunComplete,
+      },
+      again: true,
+      model,
+      env: {},
+    });
+  await run(null);
+  assert.equal(permissionCalls, 0);
+  await run(event => events.push(event));
+  await run(event => events.push(event));
+  assert.equal(permissionCalls, 2);
+  assert.deepEqual(
+    events.map(e => [e.findings.map(f => f.new), e.counts.new, e.counts.resolved]),
+    [
+      [[false, true], 1, 0],
+      [[false], 0, 1],
+    ]
+  );
+});
