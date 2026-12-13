@@ -1,4 +1,5 @@
 import { resolveReviewLanguage } from './ai.mjs';
+import { resolveModelForProvider } from './providers.mjs';
 
 export const FEEDBACK_MARKER = '<!-- centinela-feedback';
 
@@ -245,9 +246,10 @@ const MAX_THREAD_BATCHES = 4;
  */
 export async function verifyOpenThreads(args) {
   const { threads = [], model } = args;
-  if (!threads.length || !model) return { resolved: [], stillOpen: threads, usage: null };
+  if (!threads.length || !model) return { resolved: [], stillOpen: threads, usage: null, calls: [] };
   const resolved = [];
   const stillOpen = [];
+  const calls = [];
   let usage = null;
   let error;
   // Past the per-run cap, start at a head-SHA offset so successive pushes cover every thread.
@@ -271,14 +273,19 @@ export async function verifyOpenThreads(args) {
     resolved.push(...result.resolved);
     stillOpen.push(...result.stillOpen);
     if (result.usage) {
+      const cacheRead = (usage?.cacheRead ?? 0) + (result.usage.cacheRead ?? 0);
+      const cacheWrite = (usage?.cacheWrite ?? 0) + (result.usage.cacheWrite ?? 0);
       usage = {
         input: (usage?.input ?? 0) + (result.usage.input ?? 0),
         output: (usage?.output ?? 0) + (result.usage.output ?? 0),
+        ...(cacheRead ? { cacheRead } : {}),
+        ...(cacheWrite ? { cacheWrite } : {}),
       };
+      calls.push({ model: result.model, usage: result.usage, provider: model?.provider });
     }
     error ??= result.error;
   }
-  return { resolved, stillOpen, usage, ...(error ? { error } : {}) };
+  return { resolved, stillOpen, usage, calls, ...(error ? { error } : {}) };
 }
 
 async function verifyThreadBatch({
@@ -348,15 +355,27 @@ async function verifyThreadBatch({
     },
     messages: [{ role: 'user', content: user }],
   });
+  const usedModel =
+    response.model ??
+    resolveModelForProvider(chosenModel, { provider: model?.provider, tier: 'fast' });
   const usage = response.usage
-    ? { input: response.usage.input_tokens, output: response.usage.output_tokens }
+    ? {
+        input: response.usage.input_tokens ?? 0,
+        output: response.usage.output_tokens ?? 0,
+        ...(response.usage.cache_read_input_tokens
+          ? { cacheRead: response.usage.cache_read_input_tokens }
+          : {}),
+        ...(response.usage.cache_creation_input_tokens
+          ? { cacheWrite: response.usage.cache_creation_input_tokens }
+          : {}),
+      }
     : null;
   const text = response.content?.find(b => b.type === 'text')?.text ?? '';
   let parsed;
   try {
     parsed = JSON.parse(text);
   } catch {
-    return { resolved: [], stillOpen: threads, usage, error: 'unreadable' };
+    return { resolved: [], stillOpen: threads, usage, model: usedModel, error: 'unreadable' };
   }
   const byId = new Map((parsed.decisions ?? []).map(d => [d.threadId, d]));
   const resolved = [];
@@ -375,7 +394,7 @@ async function verifyThreadBatch({
       stillOpen.push(t);
     }
   }
-  return { resolved, stillOpen, usage };
+  return { resolved, stillOpen, usage, model: usedModel };
 }
 
 export function renderThreadResolvedReply({ sha, reason, language = 'en', pendingMaintainer = false }) {

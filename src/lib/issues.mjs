@@ -238,6 +238,12 @@ export async function triageIssueWithAi({
   const usage = {
     input: response.usage?.input_tokens ?? 0,
     output: response.usage?.output_tokens ?? 0,
+    ...(response.usage?.cache_read_input_tokens
+      ? { cacheRead: response.usage.cache_read_input_tokens }
+      : {}),
+    ...(response.usage?.cache_creation_input_tokens
+      ? { cacheWrite: response.usage.cache_creation_input_tokens }
+      : {}),
   };
   if (response.stop_reason === 'max_tokens') return { error: 'truncated', usage };
   const text = (response.content?.find(b => b.type === 'text')?.text ?? '')

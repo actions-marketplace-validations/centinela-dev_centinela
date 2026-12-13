@@ -1184,13 +1184,14 @@ export async function askClaude({ model, prompt, config, tier = 'deep' }) {
     cacheRead: response.usage?.cache_read_input_tokens ?? 0,
     cacheWrite: response.usage?.cache_creation_input_tokens ?? 0,
   };
-  if (response.stop_reason === 'refusal') return { error: 'refusal', usage };
-  if (response.stop_reason === 'max_tokens') return { error: 'truncated', usage };
+  const usedModel = response.model ?? chosenModel;
+  if (response.stop_reason === 'refusal') return { error: 'refusal', usage, model: usedModel };
+  if (response.stop_reason === 'max_tokens') return { error: 'truncated', usage, model: usedModel };
   const text = response.content.find(block => block.type === 'text')?.text ?? '';
   try {
-    return { result: JSON.parse(text), usage, model: response.model, tier };
+    return { result: JSON.parse(text), usage, model: usedModel, tier };
   } catch {
-    return { error: 'unreadable', usage };
+    return { error: 'unreadable', usage, model: usedModel };
   }
 }
 

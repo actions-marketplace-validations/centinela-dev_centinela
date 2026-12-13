@@ -1,5 +1,7 @@
 import { strict as assert } from 'node:assert';
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 import { test } from 'node:test';
 import { parseConfig } from '../src/lib/config.mjs';
 import { fingerprint } from '../src/lib/core.mjs';
@@ -46,6 +48,13 @@ function violations(node, value, at = '$') {
     if (node.maxLength !== undefined && value.length > node.maxLength) out.push(`${at}: too long`);
     if (node.minLength !== undefined && value.length < node.minLength) out.push(`${at}: too short`);
     if (node.pattern && !new RegExp(node.pattern).test(value)) out.push(`${at}: pattern`);
+    if (
+      node.format === 'date-time' &&
+      (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$/.test(value) ||
+        Number.isNaN(Date.parse(value)))
+    ) {
+      out.push(`${at}: date-time`);
+    }
   }
   if (typeof value === 'number' && node.minimum !== undefined && value < node.minimum) {
     out.push(`${at}: below minimum`);
@@ -138,6 +147,44 @@ test('a run event degrades unknown inputs to null and rejects impossible ones', 
   assert.throws(() => buildRunEvent({ ...base, kind: 'discussion' }), /kind/);
   assert.throws(() => buildRunEvent({ ...base, number: 0 }), /number/);
   assert.throws(() => buildRunEvent({ ...base, endedAt: 10 }), /startedAt/);
+  assert.throws(() => buildRunEvent({ ...base, endedAt: 1e17 }), TypeError);
+
+  const nullish = buildRunEvent({
+    ...base,
+    headSha: 1234567,
+    repository: { id: true, ownerId: true },
+    engine: null,
+    author: null,
+    status: null,
+    findings: null,
+    usage: null,
+  });
+  assert.deepEqual(violations(schema, nullish), []);
+  assert.equal(nullish.headSha, null);
+  assert.equal(nullish.repository, null);
+  assert.deepEqual(nullish.status, []);
+  assert.deepEqual(nullish.findings, []);
+  assert.equal(nullish.usage, null);
+
+  const objectSha = buildRunEvent({
+    ...base,
+    headSha: { toString: () => 'deadbeef', secret: 'leaked' },
+    findings: [{ id: 'secret', severity: 'blocking', file: 'src/secret/keys.ts', fingerprint: 'src/secret/keys.ts:42' }],
+  });
+  assert.deepEqual(violations(schema, objectSha), []);
+  assert.equal(objectSha.headSha, null);
+  assert.match(objectSha.findings[0].fingerprint, /^[a-f0-9]{8,64}$/);
+  assert.ok(!JSON.stringify(objectSha).includes('secret/keys.ts'));
+
+  const many = Array.from({ length: 205 }, (_, i) => ({
+    id: `rule-${i}`,
+    severity: 'suggestion',
+    file: `f${i}.js`,
+  }));
+  const capped = buildRunEvent({ ...base, findings: many });
+  assert.deepEqual(violations(schema, capped), []);
+  assert.equal(capped.findings.length, 200);
+  assert.equal(capped.counts.suggestion, 205);
 });
 
 test('usage totals add every model call and an unknown price makes the cost unknown', () => {
@@ -161,6 +208,21 @@ test('usage totals add every model call and an unknown price makes the cost unkn
   ]);
   assert.equal(unknown.usd, null);
   assert.equal(unknown.input, 910);
+
+  assert.equal(summarizeUsage(null), null);
+  const sanitized = summarizeUsage([
+    { model: 'claude-opus-5-5', usage: { input: -100, output: 2.7, cacheRead: Infinity } },
+  ]);
+  assert.deepEqual(sanitized, {
+    input: 0,
+    output: 2,
+    cacheRead: 0,
+    cacheWrite: 0,
+    usd: 0.00015,
+    models: ['claude-opus-5-5'],
+    provider: null,
+  });
+  assert.deepEqual(violations(schema.properties.usage, sanitized), []);
 });
 
 function fakeClient({ pr, issue, comments = [] }) {
@@ -268,6 +330,24 @@ test('a failing reporter never fails the review', async () => {
   });
   assert.ok(client.writes.some(w => w[0] === 'status'), 'the status was still set');
   assert.ok(logs.some(line => line === 'run event not reported: disk full'));
+
+  const nullLogs = [];
+  const client2 = fakeClient({ pr: pullRequest() });
+  await triagePullRequest({
+    client: client2,
+    config,
+    number: 9,
+    dryRun: false,
+    force: false,
+    repo: 'o/r',
+    version: 'v1',
+    env: {},
+    log: line => nullLogs.push(line),
+    onRunComplete: () => {
+      throw null;
+    },
+  });
+  assert.ok(nullLogs.some(line => line === 'run event not reported: null'));
 });
 
 test('an issue that lacks information reports needs-info with the repository ids it was given', async () => {
@@ -375,13 +455,308 @@ test('an AI review reports its findings by category and what the model calls cos
 });
 
 test('the run event sink appends one JSON line per event and is off unless a file is set', () => {
+  assert.equal(runEventSink(), null);
   assert.equal(runEventSink({}), null);
   assert.equal(runEventSink({ CENTINELA_RUN_EVENTS_FILE: '' }), null);
+  assert.equal(runEventSink({ CENTINELA_RUN_EVENTS_FILE: '   ' }), null);
+  assert.equal(runEventSink({ CENTINELA_RUN_EVENTS_FILE: 2 }), null);
   const written = [];
-  const sink = runEventSink({ CENTINELA_RUN_EVENTS_FILE: '/tmp/events.jsonl' }, (path, text) =>
-    written.push([path, text])
+  const sink = runEventSink({ CENTINELA_RUN_EVENTS_FILE: ' /tmp/events.jsonl ' }, (p, text) =>
+    written.push([p, text])
   );
   sink({ schema: 1, number: 9 });
   assert.deepEqual(written, [['/tmp/events.jsonl', '{"schema":1,"number":9}\n']]);
   assert.match(engineVersion(), /^\d+\.\d+\.\d+/);
+
+  const dir = mkdtempSync(path.join(tmpdir(), 'centinela-events-'));
+  try {
+    const nested = path.join(dir, 'nested', 'dir', 'events.jsonl');
+    const fsSink = runEventSink({ CENTINELA_RUN_EVENTS_FILE: nested });
+    fsSink({ schema: 1, number: 12 });
+    assert.equal(readFileSync(nested, 'utf8'), '{"schema":1,"number":12}\n');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('action.yml preserves workflow-level CENTINELA_RUN_EVENTS_FILE when input is empty', () => {
+  const yml = readFileSync(new URL('../action.yml', import.meta.url), 'utf8');
+  assert.ok(!/^\s*CENTINELA_RUN_EVENTS_FILE:\s*\$\{\{\s*inputs\.run-events-file\s*\}\}/m.test(yml));
+  assert.match(yml, /CENTINELA_RUN_EVENTS_FILE_INPUT:\s*\$\{\{\s*inputs\.run-events-file\s*\}\}/);
+  assert.match(yml, /if \[ -n "\$CENTINELA_RUN_EVENTS_FILE_INPUT" \]; then export CENTINELA_RUN_EVENTS_FILE="\$CENTINELA_RUN_EVENTS_FILE_INPUT"; fi/);
+});
+
+test('skipped PRs emit no events, backwards clocks clamp to 0, and thread verification reports usage', async () => {
+  process.env.TYPOS_BIN = '/nonexistent/typos';
+  const events = [];
+  const draftClient = fakeClient({ pr: { ...pullRequest(), draft: true } });
+  await triagePullRequest({
+    client: draftClient,
+    config,
+    number: 9,
+    dryRun: false,
+    force: false,
+    repo: 'o/r',
+    version: 'v1',
+    env: {},
+    log: () => {},
+    onRunComplete: event => events.push(event),
+  });
+  assert.equal(events.length, 0);
+
+  const pr = {
+    ...pullRequest(),
+    base: { sha: 'b1', repo: {} },
+  };
+  const client = fakeClient({ pr });
+  client.reviewThreads = async () => [
+    {
+      id: 'T1',
+      isResolved: false,
+      isOutdated: false,
+      path: 'docs/a.md',
+      line: 1,
+      comments: {
+        nodes: [
+          {
+            id: 101,
+            author: { login: 'centinela', __typename: 'Bot' },
+            body: '<!-- centinela-ai-finding fp=abcdef123456 sev=suggestion -->\nFix typo',
+          },
+        ],
+      },
+    },
+  ];
+  client.replyToReviewComment = async () => {};
+  client.resolveReviewThread = async () => true;
+  const threadModel = {
+    provider: 'anthropic',
+    messages: {
+      create: async () => ({
+        model: 'claude-sonnet-5-5',
+        usage: { input_tokens: 300, output_tokens: 40, cache_read_input_tokens: 50 },
+        content: [
+          {
+            type: 'text',
+            text: JSON.stringify({
+              decisions: [{ threadId: 'T1', status: 'addressed', reason: 'Fixed.' }],
+            }),
+          },
+        ],
+      }),
+    },
+  };
+  await triagePullRequest({
+    client,
+    config: { ...config, ai: { ...config.ai, autoReview: { enabled: false } } },
+    number: 9,
+    dryRun: false,
+    force: false,
+    repo: 'o/r',
+    version: 'v1',
+    botLogin: 'centinela[bot]',
+    repositoryIds: { id: '4242', ownerId: '99' },
+    model: threadModel,
+    clock: ticking(5_000, 4_500),
+    env: {},
+    log: () => {},
+    onRunComplete: event => events.push(event),
+  });
+  assert.equal(events.length, 1);
+  assert.deepEqual(violations(schema, events[0]), []);
+  assert.equal(events[0].durationMs, 0);
+  assert.deepEqual(events[0].repository, { id: 4242, ownerId: 99 });
+  assert.equal(events[0].usage.input, 300);
+  assert.equal(events[0].usage.output, 40);
+  assert.equal(events[0].usage.cacheRead, 50);
+  assert.deepEqual(events[0].usage.models, ['claude-sonnet-5-5']);
+  assert.equal(events[0].usage.provider, 'anthropic');
+});
+
+test('ai-review reports author.maintainer, resolved error model, empty exploration usage, and cache-only calls', async () => {
+  const events = [];
+  const maintainerPr = {
+    ...pullRequest(),
+    user: { login: 'alice', type: 'User' },
+    author_association: 'OWNER',
+  };
+  const model = {
+    provider: 'gemini',
+    messages: {
+      create: async () => ({
+        stop_reason: 'tool_use',
+        usage: { input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 500 },
+        content: [{ type: 'tool_use', id: 'u1', name: 'read_file', input: { path: 'docs/a.md' } }],
+      }),
+    },
+    beta: {
+      messages: {
+        stream: () => ({
+          finalMessage: async () => ({
+            stop_reason: 'max_tokens',
+            usage: { input_tokens: 10_000, output_tokens: 2_000 },
+            content: [],
+          }),
+        }),
+      },
+    },
+  };
+  const client = fakeClient({ pr: maintainerPr });
+  client.reviewComments = async () => [];
+  await runAiReview({
+    options: {
+      client,
+      config: { ...config, ai: { ...config.ai, agentic: true, maxToolSteps: 1 } },
+      number: 9,
+      dryRun: false,
+      repo: 'o/r',
+      version: 'v1',
+      botLogin: null,
+      log: () => {},
+      onRunComplete: event => events.push(event),
+    },
+    tier: 'fast',
+    model,
+    env: {},
+  });
+  assert.equal(events.length, 1);
+  const [event] = events;
+  assert.deepEqual(violations(schema, event), []);
+  assert.equal(event.author.maintainer, true);
+  assert.equal(event.usage.provider, 'gemini');
+  assert.deepEqual(event.usage.models, ['gemini-2.5-flash']);
+  assert.equal(event.usage.input, 10_000);
+  assert.equal(event.usage.output, 2_000);
+  assert.equal(event.usage.cacheRead, 500);
+  assert.ok(event.usage.usd < 0.02, `expected Gemini flash cost, got ${event.usage.usd}`);
+});
+
+test('ai-triage measures only its own duration, includes cache tokens, and emits after labels with needs-info status', async () => {
+  const events = [];
+  const issue = {
+    number: 31,
+    state: 'open',
+    title: 'It crashes',
+    body: 'It crashes when I export.',
+    user: { login: 'mkato', type: 'User' },
+    author_association: 'NONE',
+    labels: [{ name: config.issues.bugLabel }],
+  };
+  const client = fakeClient({ issue });
+  client.searchIssues = async () => [];
+  client.recentMergedPrs = async () => [];
+  const order = [];
+  const origAddLabels = client.addLabels;
+  client.addLabels = async (...args) => {
+    order.push('addLabels');
+    return origAddLabels(...args);
+  };
+  const model = {
+    provider: 'openai',
+    messages: {
+      create: async () => ({
+        model: 'gpt-4.1-mini',
+        usage: { input_tokens: 100, output_tokens: 50, cache_read_input_tokens: 400 },
+        content: [
+          {
+            type: 'text',
+            text: JSON.stringify({
+              category: 'bug',
+              summary: 'Needs reproduction steps.',
+              labels: ['needs-info'],
+              questions: ['Which version?'],
+              duplicateOf: 0,
+              fixedByPr: 0,
+              closeIfFixed: false,
+              contributionBrief: '',
+            }),
+          },
+        ],
+      }),
+    },
+  };
+  await triageIssue({
+    client,
+    config: { ...config, issues: { ...config.issues, aiTriage: true } },
+    number: 31,
+    dryRun: false,
+    force: false,
+    repo: 'o/r',
+    version: 'v1',
+    env: {},
+    model,
+    clock: ticking(1_000, 1_500, 1_600, 2_300),
+    log: () => {},
+    repositoryIds: { id: '4242', ownerId: '99' },
+    onRunComplete: event => {
+      order.push(`report:${event.phase}`);
+      events.push(event);
+    },
+  });
+  assert.equal(events.length, 2);
+  const [triage, aiTriage] = events;
+  assert.deepEqual(violations(schema, triage), []);
+  assert.deepEqual(violations(schema, aiTriage), []);
+  assert.equal(triage.phase, 'triage');
+  assert.equal(triage.durationMs, 500);
+  assert.equal(aiTriage.phase, 'ai-triage');
+  assert.equal(aiTriage.durationMs, 700);
+  assert.equal(aiTriage.usage.cacheRead, 400);
+  assert.equal(aiTriage.usage.provider, 'openai');
+  assert.deepEqual(aiTriage.status, ['needs-info']);
+  assert.ok(order.indexOf('addLabels') < order.indexOf('report:ai-triage'));
+});
+
+test('auto-triggered ai-review from triagePullRequest preserves author.maintainer', async () => {
+  process.env.TYPOS_BIN = '/nonexistent/typos';
+  const events = [];
+  const pr = {
+    ...pullRequest(),
+    user: { login: 'alice', type: 'User' },
+    author_association: 'OWNER',
+  };
+  const client = fakeClient({ pr });
+  client.reviewComments = async () => [];
+  client.reviews = async () => [];
+  const model = {
+    provider: 'anthropic',
+    beta: {
+      messages: {
+        stream: () => ({
+          finalMessage: async () => ({
+            model: 'claude-sonnet-5-5',
+            stop_reason: 'end_turn',
+            usage: { input_tokens: 400, output_tokens: 60 },
+            content: [{ type: 'text', text: JSON.stringify({ summary: 'Looks good.', findings: [] }) }],
+          }),
+        }),
+      },
+    },
+  };
+  await triagePullRequest({
+    client,
+    config: {
+      ...config,
+      mode: 'all',
+      ai: { ...config.ai, agentic: false, autoReview: { enabled: true, maxLines: 500 } },
+    },
+    number: 9,
+    dryRun: false,
+    force: false,
+    repo: 'o/r',
+    version: 'v1',
+    botLogin: 'centinela[bot]',
+    env: {},
+    model,
+    log: () => {},
+    onRunComplete: event => events.push(event),
+  });
+  assert.deepEqual(
+    events.map(e => [e.phase, e.author.maintainer]),
+    [
+      ['triage', true],
+      ['ai-review', true],
+    ]
+  );
+  for (const event of events) assert.deepEqual(violations(schema, event), []);
 });

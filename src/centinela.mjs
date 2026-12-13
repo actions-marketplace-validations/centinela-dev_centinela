@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /** Autonomous triage, agentic review, issue management and self-learning for GitHub repos. */
-import { appendFileSync, readFileSync, readdirSync } from 'node:fs';
+import { appendFileSync, mkdirSync, readFileSync, readdirSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { checkIssue, checkPullRequest, sizeOf } from './lib/checks.mjs';
@@ -119,16 +119,17 @@ async function reportRun({ onRunComplete, log }, input) {
   try {
     await onRunComplete(buildRunEvent(input));
   } catch (error) {
-    log(`run event not reported: ${error.message}`);
+    log(`run event not reported: ${error?.message ?? String(error)}`);
   }
 }
 
 /** The fields every run event shares: who authored the contribution and how the repo is configured. */
 const runContext = ({ item, config, version, engineVersion, repositoryIds, maintainer = false }) => ({
   number: item.number,
-  repository: item.base?.repo
-    ? { id: item.base.repo.id, ownerId: item.base.repo.owner?.id }
-    : repositoryIds,
+  repository:
+    item.base?.repo?.id && item.base?.repo?.owner?.id
+      ? { id: item.base.repo.id, ownerId: item.base.repo.owner.id }
+      : repositoryIds,
   engine: { version: engineVersion, rules: version },
   author: {
     association: item.author_association,
@@ -204,9 +205,19 @@ export function engineVersion(dir = here) {
 }
 
 /** Appends each run event as one JSON line to `CENTINELA_RUN_EVENTS_FILE`, or null when unset. */
-export function runEventSink(env, append = appendFileSync) {
-  const file = env.CENTINELA_RUN_EVENTS_FILE;
-  return file ? event => append(file, `${JSON.stringify(event)}\n`) : null;
+export function runEventSink(env = {}, append = null) {
+  const file =
+    typeof env?.CENTINELA_RUN_EVENTS_FILE === 'string'
+      ? env.CENTINELA_RUN_EVENTS_FILE.trim()
+      : '';
+  if (!file) return null;
+  const write =
+    append ??
+    ((target, line) => {
+      mkdirSync(path.dirname(target), { recursive: true });
+      appendFileSync(target, line);
+    });
+  return event => write(file, `${JSON.stringify(event)}\n`);
 }
 
 export function parseTarget(argv, env) {
@@ -733,6 +744,7 @@ export async function triagePullRequest({
   // Verify Centinela's own open review threads against the new head and auto-resolve fixed ones.
   let threadProgress = null;
   let sharedAiModel = model;
+  const triageCalls = [];
   if (client.reviewThreads) {
     const threads = await client.reviewThreads(number).catch(() => []);
     const { ownOpen, otherOpen } = partitionOpenThreads(threads, botLogin);
@@ -770,6 +782,7 @@ export async function triagePullRequest({
         return { resolved: [], stillOpen: candidateThreads, usage: null };
       });
       if (check.error) log(`thread verification: ${check.error}`);
+      if (check.calls?.length) triageCalls.push(...check.calls);
       if (check.usage?.input) {
         log(
           `#${number} thread verification usage: ${check.usage.input} input, ${check.usage.output} output tokens`
@@ -934,8 +947,9 @@ export async function triagePullRequest({
       findings,
       resolved: compared.resolved,
       size,
+      usage: triageCalls,
       startedAt,
-      endedAt: clock(),
+      endedAt: Math.max(startedAt, clock()),
     }
   );
 
@@ -967,6 +981,7 @@ export async function triagePullRequest({
           onRunComplete,
           repositoryIds,
           engineVersion,
+          authorIsMaintainer,
           clock,
         },
         tier,
@@ -1088,7 +1103,7 @@ export async function triageIssue({
           findings,
           resolved: compared.resolved,
           startedAt,
-          endedAt: clock(),
+          endedAt: Math.max(startedAt, clock()),
         }
       );
     }
@@ -1100,6 +1115,7 @@ export async function triageIssue({
   const shouldRunAi =
     (runAi || config.issues?.aiTriage !== false) && (model || aiConfigured(env, config));
   if (shouldRunAi) {
+    const aiStartedAt = clock();
     const existingAi =
       comments.findLast(
         c =>
@@ -1167,18 +1183,6 @@ export async function triageIssue({
         if (shouldClose) log(`#${number} would close as completed (fixed by #${outcome.result.fixedByPr})`);
       } else {
         await client.upsertComment(number, existingAi, commentBody);
-        await reportRun(
-          { onRunComplete, log },
-          {
-            ...issueContext,
-            phase: 'ai-triage',
-            kind: 'issue',
-            language,
-            usage: [{ model: outcome.model, usage: outcome.usage, provider: aiModel.provider }],
-            startedAt,
-            endedAt: clock(),
-          }
-        );
         if (config.issues?.autoLabel !== false && outcome.result.labels?.length) {
           const toAdd = outcome.result.labels.filter(l => !labels.includes(l));
           for (const name of toAdd) {
@@ -1190,6 +1194,23 @@ export async function triageIssue({
           await client.close(number, false, 'completed');
           log(`#${number} closed as completed (fixed by merged PR #${outcome.result.fixedByPr})`);
         }
+        const aiStatus =
+          config.issues?.autoLabel !== false && outcome.result.labels?.includes('needs-info')
+            ? ['needs-info']
+            : [];
+        await reportRun(
+          { onRunComplete, log },
+          {
+            ...issueContext,
+            phase: 'ai-triage',
+            kind: 'issue',
+            language,
+            status: aiStatus,
+            usage: [{ model: outcome.model, usage: outcome.usage, provider: aiModel?.provider }],
+            startedAt: aiStartedAt,
+            endedAt: Math.max(aiStartedAt, clock()),
+          }
+        );
       }
       return { findings, ai: outcome.result, closed: shouldClose };
     }
@@ -1491,7 +1512,7 @@ export async function runAiReview({
   const modeTag = delta.incremental ? 'incremental' : 'full';
   const modelCalls = [];
   const logUsage = (phase, model, usage) => {
-    if (!usage || !(usage.input || usage.output)) return;
+    if (!usage || !(usage.input || usage.output || usage.cacheRead || usage.cacheWrite)) return;
     modelCalls.push({ model, usage, provider: activeModel?.provider });
     const line = `usage (${phase}, ${model}, ${tier}/${modeTag}): ${formatUsageTelemetry({
       model,
@@ -1544,17 +1565,17 @@ export async function runAiReview({
       config,
       tier,
     });
+    logUsage(
+      'explore',
+      resolveModelForProvider(config.ai.fastModel || config.ai.model, {
+        provider: activeModel?.provider,
+        tier: 'fast',
+      }),
+      explored.usage
+    );
     if (explored.context) {
       exploredSummary = explored.context;
       log(`agentic exploration: ${explored.steps} tool call(s)`);
-      logUsage(
-        'explore',
-        resolveModelForProvider(config.ai.fastModel || config.ai.model, {
-          provider: activeModel?.provider,
-          tier: 'fast',
-        }),
-        explored.usage
-      );
       prompt = await verifyPromptLimit(
         buildPrompt({
           pr,
@@ -1581,7 +1602,13 @@ export async function runAiReview({
   const outcome = prompt.tooLarge
     ? { tooLarge: true }
     : await askClaude({ model: activeModel, prompt, config, tier });
-  logUsage('review', outcome.model ?? config.ai.model, outcome.usage);
+  const reviewModel =
+    outcome.model ??
+    resolveModelForProvider(
+      tier === 'fast' ? (config.ai.fastModel || config.ai.model) : config.ai.model,
+      { provider: activeModel?.provider, tier }
+    );
+  logUsage('review', reviewModel, outcome.usage);
 
   // Phase 2: Critic / verifier removes false positives and duplicates before posting.
   if (outcome.result?.findings?.length && activeModel) {
@@ -1710,6 +1737,15 @@ export async function runAiReview({
     return { prompt, outcome, inline };
   }
   await client.upsertComment(number, existing, body);
+  const authorIsMaintainer =
+    typeof options.authorIsMaintainer === 'boolean'
+      ? options.authorIsMaintainer
+      : await isVerifiedMaintainer({
+          client,
+          login: pr.user?.login,
+          association: pr.author_association,
+          config,
+        });
   await reportRun(
     { onRunComplete: options.onRunComplete, log },
     {
@@ -1719,6 +1755,7 @@ export async function runAiReview({
         version: options.version,
         engineVersion: options.engineVersion,
         repositoryIds: options.repositoryIds,
+        maintainer: authorIsMaintainer,
       }),
       phase: 'ai-review',
       kind: 'pr',
@@ -1731,7 +1768,7 @@ export async function runAiReview({
       })),
       usage: modelCalls,
       startedAt,
-      endedAt: clock(),
+      endedAt: Math.max(startedAt, clock()),
     }
   );
   return { prompt, outcome, inline };
