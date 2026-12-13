@@ -57,6 +57,10 @@ inputs:
     description: Optional path where each published run is appended as one JSON line of metadata (no code, prose or logins).
     required: false
     default: ''
+  cloud-url:
+    description: Optional Centinela Cloud URL that receives each published run's metadata (no code, prose or logins). Needs id-token write permission.
+    required: false
+    default: ''
   ai-provider:
     description: AI provider override (auto, anthropic, openai, gemini, github-models).
     required: false
@@ -222,6 +226,7 @@ runs:
         CENTINELA_REQUIRE_AST_GREP: ${{ steps.ast_grep.outputs.installed == 'true' && '1' || '0' }}
         CENTINELA_AI_PROVIDER: ${{ inputs.ai-provider }}
         CENTINELA_RUN_EVENTS_FILE_INPUT: ${{ inputs.run-events-file }}
+        CENTINELA_CLOUD_URL_INPUT: ${{ inputs.cloud-url }}
         ANTHROPIC_API_KEY: ${{ inputs.anthropic-api-key }}
         OPENAI_API_KEY: ${{ inputs.openai-api-key }}
         OPENAI_BASE_URL: ${{ inputs.openai-base-url }}
@@ -235,4 +240,5 @@ runs:
         # Only an installed binary overrides AST_GREP_BIN, so a caller-set path still reaches the review.
         if [ -n "$CENTINELA_AST_GREP_INSTALLED_BIN" ]; then export AST_GREP_BIN="$CENTINELA_AST_GREP_INSTALLED_BIN"; fi
         if [ -n "$CENTINELA_RUN_EVENTS_FILE_INPUT" ]; then export CENTINELA_RUN_EVENTS_FILE="$CENTINELA_RUN_EVENTS_FILE_INPUT"; fi
+        if [ -n "$CENTINELA_CLOUD_URL_INPUT" ]; then export CENTINELA_CLOUD_URL="$CENTINELA_CLOUD_URL_INPUT"; fi
         node "$GITHUB_ACTION_PATH/src/centinela.mjs"

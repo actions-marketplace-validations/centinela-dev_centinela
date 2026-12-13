@@ -159,6 +159,8 @@ jobs:
 
 Cada línea sigue [`schema/run-event.schema.json`](./schema/run-event.schema.json): números de repositorio y de pull request, resultado, conteos por grupo, ids de reglas, una huella acotada al repositorio por hallazgo, las etiquetas que Centinela aplicó, versión del motor, tokens y costo estimado.
 Nunca incluye código, texto de comentarios, rutas de archivos ni logins, así que puede subir el archivo como artefacto o alimentar un tablero sin exponer la contribución.
+Defina el input `cloud-url` (o `CENTINELA_CLOUD_URL`; con el workflow reusable, la variable de repositorio u organización con ese nombre) para enviar los mismos eventos a un servidor de Centinela Cloud.
+El job se autentica con su propia identidad de GitHub Actions, así que necesita `id-token: write` y ningún secreto adicional; está apagado mientras no lo defina.
 Desde código, pase `onRunComplete(event)` a `triagePullRequest`, `triageIssue` o `runAiReview`; un reporter que lanza un error se registra y nunca hace fallar la revisión.
 
 ## Versiones
