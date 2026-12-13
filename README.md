@@ -212,6 +212,21 @@ GITHUB_REPOSITORY=owner/repo GH_TOKEN=$(gh auth token) \
 `npm test` runs the suite. Add `--review` to see the size of the AI review prompt; with `--dry-run` it calls nothing.
 Centinela uses Node.js built-ins plus the official Claude SDK, which is installed only when the AI review is configured.
 
+## Run events
+
+Set the `run-events-file` input (or `CENTINELA_RUN_EVENTS_FILE`) to a path and Centinela appends one JSON line each time a run publishes a result: the deterministic checks, the AI review or the AI issue triage.
+Dry runs and skipped contributions report nothing.
+
+```yaml
+- uses: centinela-dev/centinela@v1
+  with:
+    run-events-file: ${{ runner.temp }}/centinela-events.jsonl
+```
+
+Each line follows [`schema/run-event.schema.json`](./schema/run-event.schema.json): repository and pull request numbers, counts per group, rule ids, a short fingerprint per finding, the labels Centinela set, engine version, tokens and estimated cost.
+It never carries code, comment text, file paths or logins, so you can upload the file as an artifact or feed a dashboard without exposing the contribution.
+From code, pass `onRunComplete(event)` to `triagePullRequest`, `triageIssue` or `runAiReview`; a reporter that throws is logged and never fails the review.
+
 ## Versions
 
 Pin `centinela-dev/centinela@v1` for the latest compatible release, or a full commit SHA to review every update yourself.

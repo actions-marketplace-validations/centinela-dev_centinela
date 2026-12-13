@@ -134,6 +134,21 @@ GITHUB_REPOSITORY=owner/repo GH_TOKEN=$(gh auth token) \
 `npm test` ejecuta las pruebas. Agregue `--review` para ver el tamaño del prompt de la revisión con IA; con `--dry-run` no llama a nada.
 Centinela usa módulos nativos de Node.js y el SDK oficial de Claude, que solo se instala cuando la revisión con IA está configurada.
 
+## Eventos de ejecución
+
+Defina el input `run-events-file` (o `CENTINELA_RUN_EVENTS_FILE`) con una ruta y Centinela agrega una línea JSON cada vez que una ejecución publica un resultado: los chequeos determinísticos, la revisión con IA o el triage de issues con IA.
+Las ejecuciones en seco y las contribuciones omitidas no reportan nada.
+
+```yaml
+- uses: centinela-dev/centinela@v1
+  with:
+    run-events-file: ${{ runner.temp }}/centinela-events.jsonl
+```
+
+Cada línea sigue [`schema/run-event.schema.json`](./schema/run-event.schema.json): números de repositorio y de pull request, conteos por grupo, ids de reglas, una huella corta por hallazgo, las etiquetas que Centinela aplicó, versión del motor, tokens y costo estimado.
+Nunca incluye código, texto de comentarios, rutas de archivos ni logins, así que puede subir el archivo como artefacto o alimentar un tablero sin exponer la contribución.
+Desde código, pase `onRunComplete(event)` a `triagePullRequest`, `triageIssue` o `runAiReview`; un reporter que lanza un error se registra y nunca hace fallar la revisión.
+
 ## Versiones
 
 Fije `centinela-dev/centinela@v1` para la última versión compatible, o un SHA completo para revisar usted mismo cada actualización.

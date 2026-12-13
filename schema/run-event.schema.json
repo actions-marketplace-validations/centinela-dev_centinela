@@ -1,0 +1,147 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/centinela-dev/centinela/v1/schema/run-event.schema.json",
+  "title": "Centinela Run Event",
+  "description": "Metadata Centinela reports when a run publishes its result. It never carries code, prose, file paths or logins.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "phase",
+    "kind",
+    "at",
+    "durationMs",
+    "repository",
+    "number",
+    "headSha",
+    "engine",
+    "author",
+    "language",
+    "mode",
+    "profile",
+    "state",
+    "approved",
+    "status",
+    "counts",
+    "findings",
+    "size",
+    "usage"
+  ],
+  "properties": {
+    "schema": { "const": 1 },
+    "phase": {
+      "enum": ["triage", "ai-review", "ai-triage"],
+      "description": "What ran: the deterministic checks, the AI pull request review or the AI issue triage."
+    },
+    "kind": { "enum": ["pr", "issue"] },
+    "at": { "type": "string", "format": "date-time", "description": "When the run finished, in UTC." },
+    "durationMs": { "type": "integer", "minimum": 0 },
+    "repository": {
+      "description": "Immutable GitHub ids; names are left out because they can be renamed.",
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "required": ["id", "ownerId"],
+      "properties": {
+        "id": { "type": "integer", "minimum": 1 },
+        "ownerId": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "number": { "type": "integer", "minimum": 1 },
+    "headSha": { "type": ["string", "null"], "pattern": "^[a-f0-9]{7,64}$" },
+    "engine": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["version", "rules"],
+      "properties": {
+        "version": { "type": ["string", "null"], "maxLength": 80 },
+        "rules": {
+          "type": ["string", "null"],
+          "maxLength": 80,
+          "description": "Hash of the engine sources and the project config that produced this run."
+        }
+      }
+    },
+    "author": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["firstTime", "bot", "maintainer"],
+      "properties": {
+        "firstTime": { "type": "boolean" },
+        "bot": { "type": "boolean" },
+        "maintainer": { "type": "boolean" }
+      }
+    },
+    "language": { "type": ["string", "null"], "maxLength": 80 },
+    "mode": { "type": ["string", "null"], "maxLength": 80 },
+    "profile": { "type": ["string", "null"], "maxLength": 80 },
+    "state": { "enum": ["success", "failure", "pending", null] },
+    "approved": { "type": "boolean" },
+    "status": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {
+        "enum": ["waiting-on-author", "needs-maintainer", "ready-for-maintainer", "needs-info"]
+      }
+    },
+    "counts": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["blocking", "maintainer", "suggestion", "new", "resolved"],
+      "properties": {
+        "blocking": { "type": "integer", "minimum": 0 },
+        "maintainer": { "type": "integer", "minimum": 0 },
+        "suggestion": { "type": "integer", "minimum": 0 },
+        "new": { "type": "integer", "minimum": 0 },
+        "resolved": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "findings": {
+      "type": "array",
+      "maxItems": 200,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "severity", "fingerprint", "new"],
+        "properties": {
+          "id": { "type": "string", "minLength": 1, "maxLength": 80 },
+          "severity": { "enum": ["blocking", "maintainer", "suggestion"] },
+          "fingerprint": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 80,
+            "description": "Short hash that follows one finding across runs; it does not reveal the file."
+          },
+          "new": { "type": "boolean" }
+        }
+      }
+    },
+    "size": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "required": ["label", "lines"],
+      "properties": {
+        "label": { "type": "string", "maxLength": 8 },
+        "lines": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "usage": {
+      "description": "Token totals across every model call of the run; null when no model was called.",
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "required": ["input", "output", "cacheRead", "cacheWrite", "usd", "models", "provider"],
+      "properties": {
+        "input": { "type": "integer", "minimum": 0 },
+        "output": { "type": "integer", "minimum": 0 },
+        "cacheRead": { "type": "integer", "minimum": 0 },
+        "cacheWrite": { "type": "integer", "minimum": 0 },
+        "usd": {
+          "type": ["number", "null"],
+          "minimum": 0,
+          "description": "Estimated cost; null when a model has no known price."
+        },
+        "models": { "type": "array", "items": { "type": "string", "maxLength": 80 } },
+        "provider": { "type": ["string", "null"], "maxLength": 80 }
+      }
+    }
+  }
+}

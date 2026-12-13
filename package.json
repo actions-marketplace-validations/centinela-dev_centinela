@@ -34,12 +34,14 @@
     "./packs": "./src/lib/packs.mjs",
     "./providers": "./src/lib/providers.mjs",
     "./render": "./src/lib/render.mjs",
+    "./run-event": "./src/lib/run-event.mjs",
     "./template": "./src/lib/template.mjs",
     "./walkthrough": "./src/lib/walkthrough.mjs",
     "./workflows": "./src/lib/workflows.mjs",
     "./schema": "./schema/centinela.schema.json",
     "./schema.json": "./schema/centinela.schema.json",
     "./schema/centinela.schema.json": "./schema/centinela.schema.json",
+    "./schema/run-event.schema.json": "./schema/run-event.schema.json",
     "./package.json": "./package.json"
   },
   "files": [

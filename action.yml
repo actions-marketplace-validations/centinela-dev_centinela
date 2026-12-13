@@ -53,6 +53,10 @@ inputs:
     description: Workspace the AI review bills to.
     required: false
     default: ''
+  run-events-file:
+    description: Optional path where each published run is appended as one JSON line of metadata (no code, prose or logins).
+    required: false
+    default: ''
   ai-provider:
     description: AI provider override (auto, anthropic, openai, gemini, github-models).
     required: false
@@ -217,6 +221,7 @@ runs:
         CENTINELA_AST_GREP_INSTALLED_BIN: ${{ steps.ast_grep.outputs.bin }}
         CENTINELA_REQUIRE_AST_GREP: ${{ steps.ast_grep.outputs.installed == 'true' && '1' || '0' }}
         CENTINELA_AI_PROVIDER: ${{ inputs.ai-provider }}
+        CENTINELA_RUN_EVENTS_FILE: ${{ inputs.run-events-file }}
         ANTHROPIC_API_KEY: ${{ inputs.anthropic-api-key }}
         OPENAI_API_KEY: ${{ inputs.openai-api-key }}
         OPENAI_BASE_URL: ${{ inputs.openai-base-url }}

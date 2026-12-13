@@ -1,6 +1,10 @@
 import { createHash } from 'node:crypto';
 
 export const MARKER = 'centinela';
+const FIRST_TIMERS = new Set(['FIRST_TIME_CONTRIBUTOR', 'FIRST_TIMER']);
+
+/** Whether GitHub's author association marks a first contribution to the repository. */
+export const isFirstTimer = association => FIRST_TIMERS.has(association);
 
 export function globToRegExp(glob) {
   let source = '';

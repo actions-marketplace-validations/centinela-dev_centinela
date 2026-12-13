@@ -8,6 +8,7 @@ import { merge, parseConfig, parseRemoteRef, resolveConfig } from './lib/config.
 import {
   compareFindings,
   detectLanguage,
+  isFirstTimer,
   parseMarker,
   readMarker,
   reviewKey,
@@ -20,6 +21,7 @@ import { applyStack, detectStack } from './lib/packs.mjs';
 import { findContributing, loadTemplateSections } from './lib/template.mjs';
 import { isWorkflow } from './lib/workflows.mjs';
 import { renderComment, resolveUiLanguage } from './lib/render.mjs';
+import { buildRunEvent } from './lib/run-event.mjs';
 import {
   MAINTAINER_ASSOCIATIONS,
   canRun,
@@ -102,15 +104,41 @@ import { AI_PROVIDERS, invalidProviderSetting, resolveModelForProvider } from '.
 import { buildWalkthrough } from './lib/walkthrough.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
-const FIRST_TIMERS = new Set(['FIRST_TIME_CONTRIBUTOR', 'FIRST_TIMER']);
 
 /** The welcome for a first-time contributor, linking the configured or detected guide. */
 export async function welcomeFor({ association, config, paths }) {
-  if (!FIRST_TIMERS.has(association)) return null;
+  if (!isFirstTimer(association)) return null;
   if (config.links.contributing) return { link: config.links.contributing };
   return { link: findContributing(await paths()) };
 }
 export const CONFIG_PATH = '.github/centinela.json';
+
+/** Hands a published run to the caller's reporter; a failing reporter never fails the review. */
+async function reportRun({ onRunComplete, log }, input) {
+  if (!onRunComplete) return;
+  try {
+    await onRunComplete(buildRunEvent(input));
+  } catch (error) {
+    log(`run event not reported: ${error.message}`);
+  }
+}
+
+/** The fields every run event shares: who authored the contribution and how the repo is configured. */
+const runContext = ({ item, config, version, engineVersion, repositoryIds, maintainer = false }) => ({
+  number: item.number,
+  repository: item.base?.repo
+    ? { id: item.base.repo.id, ownerId: item.base.repo.owner?.id }
+    : repositoryIds,
+  engine: { version: engineVersion, rules: version },
+  author: {
+    association: item.author_association,
+    type: item.user?.type,
+    login: item.user?.login,
+    maintainer,
+  },
+  mode: config.mode,
+  profile: config.ai?.profile,
+});
 
 /**
  * The project config, read from the base branch through the API so a pull request can never
@@ -164,6 +192,21 @@ export function rulesVersion(config, dir = here) {
   return sha256(
     [...sources.map(file => readFileSync(file, 'utf8')), JSON.stringify(config)].join('\0')
   );
+}
+
+/** The released engine version, read from the package this entry point ships in. */
+export function engineVersion(dir = here) {
+  try {
+    return JSON.parse(readFileSync(path.join(dir, '..', 'package.json'), 'utf8')).version ?? null;
+  } catch {
+    return null;
+  }
+}
+
+/** Appends each run event as one JSON line to `CENTINELA_RUN_EVENTS_FILE`, or null when unset. */
+export function runEventSink(env, append = appendFileSync) {
+  const file = env.CENTINELA_RUN_EVENTS_FILE;
+  return file ? event => append(file, `${JSON.stringify(event)}\n`) : null;
 }
 
 export function parseTarget(argv, env) {
@@ -467,7 +510,12 @@ export async function triagePullRequest({
   env = process.env,
   model = null,
   log,
+  onRunComplete = null,
+  repositoryIds = null,
+  engineVersion = null,
+  clock = Date.now,
 }) {
+  const startedAt = clock();
   const pr = await client.pull(number);
   const labels = pr.labels.map(label => label.name);
   if (pr.state !== 'open' && !force) return log(`#${number} is ${pr.state}; nothing to do`);
@@ -861,6 +909,35 @@ export async function triagePullRequest({
   await syncLabels(client, number, labels, wanted, managed);
   await client.setStatus(pr.head.sha, result.state, description);
   log(`#${number} reviewed: ${result.state} (${findings.length} findings)`);
+  await reportRun(
+    { onRunComplete, log },
+    {
+      ...runContext({
+        item: pr,
+        config: effective,
+        version,
+        engineVersion,
+        repositoryIds,
+        maintainer: authorIsMaintainer,
+      }),
+      phase: 'triage',
+      kind: 'pr',
+      headSha: pr.head.sha,
+      language,
+      state: result.state,
+      approved,
+      status: [
+        wanted.has(names.waitingOnAuthor.name) && 'waiting-on-author',
+        wanted.has(names.needsMaintainer.name) && 'needs-maintainer',
+        names.readyForMaintainer && wanted.has(names.readyForMaintainer.name) && 'ready-for-maintainer',
+      ],
+      findings,
+      resolved: compared.resolved,
+      size,
+      startedAt,
+      endedAt: clock(),
+    }
+  );
 
   // Cost-tiered automatic AI review for ready external PRs when credentials are configured.
   const tier = selectReviewTier({ files, sizeLabel: size.label, config: effective });
@@ -877,7 +954,21 @@ export async function triagePullRequest({
       );
     } else {
       await runAiReview({
-        options: { client, config: effective, number, dryRun, force, repo, version, botLogin, log },
+        options: {
+          client,
+          config: effective,
+          number,
+          dryRun,
+          force,
+          repo,
+          version,
+          botLogin,
+          log,
+          onRunComplete,
+          repositoryIds,
+          engineVersion,
+          clock,
+        },
         tier,
         env,
         model: sharedAiModel,
@@ -903,23 +994,37 @@ export async function triageIssue({
   env = process.env,
   model = null,
   log,
+  onRunComplete = null,
+  repositoryIds = null,
+  engineVersion = null,
+  clock = Date.now,
 }) {
+  const startedAt = clock();
   const issue = await client.issue(number);
   if (issue.pull_request) return log(`#${number} is a pull request; skipped`);
   if (issue.state !== 'open' && !force) return log(`#${number} is ${issue.state}; nothing to do`);
   const labels = issue.labels.map(label => (typeof label === 'string' ? label : label.name));
+  const authorIsMaintainer = await isVerifiedMaintainer({
+    client,
+    login: issue.user.login,
+    association: issue.author_association,
+    config,
+  });
+  const issueContext = runContext({
+    item: issue,
+    config,
+    version,
+    engineVersion,
+    repositoryIds,
+    maintainer: authorIsMaintainer,
+  });
   const skip = shouldSkip({
     author: issue.user.login,
     association: issue.author_association,
     labels,
     draft: false,
     config,
-    isMaintainerOverride: await isVerifiedMaintainer({
-      client,
-      login: issue.user.login,
-      association: issue.author_association,
-      config,
-    }),
+    isMaintainerOverride: authorIsMaintainer,
   });
   if (skip && !force && !runAi) return log(`#${number} skipped: ${skip}`);
 
@@ -947,13 +1052,14 @@ export async function triageIssue({
       paths: async () =>
         client.tree(ref ?? (await client.repository()).default_branch).catch(() => []),
     });
+    const language = resolveUiLanguage({ title: issue.title, body: issue.body ?? '', config });
     const body = renderComment({
       kind: 'issue',
       repo,
       config,
       author: issue.user.login,
       findings,
-      language: resolveUiLanguage({ title: issue.title, body: issue.body ?? '', config }),
+      language,
       key,
       rulesVersion: version,
       approved: false,
@@ -970,6 +1076,21 @@ export async function triageIssue({
       if (findings.length || existing) await client.upsertComment(number, existing, body);
       await syncLabels(client, number, labels, wanted, [needsInfo.name]);
       log(`#${number} reviewed (${findings.length} findings)`);
+      await reportRun(
+        { onRunComplete, log },
+        {
+          ...issueContext,
+          phase: 'triage',
+          kind: 'issue',
+          language,
+          state: wanted.size ? 'failure' : 'success',
+          status: wanted.size ? ['needs-info'] : [],
+          findings,
+          resolved: compared.resolved,
+          startedAt,
+          endedAt: clock(),
+        }
+      );
     }
   } else {
     log(`#${number} unchanged since the last review`);
@@ -1046,6 +1167,18 @@ export async function triageIssue({
         if (shouldClose) log(`#${number} would close as completed (fixed by #${outcome.result.fixedByPr})`);
       } else {
         await client.upsertComment(number, existingAi, commentBody);
+        await reportRun(
+          { onRunComplete, log },
+          {
+            ...issueContext,
+            phase: 'ai-triage',
+            kind: 'issue',
+            language,
+            usage: [{ model: outcome.model, usage: outcome.usage, provider: aiModel.provider }],
+            startedAt,
+            endedAt: clock(),
+          }
+        );
         if (config.issues?.autoLabel !== false && outcome.result.labels?.length) {
           const toAdd = outcome.result.labels.filter(l => !labels.includes(l));
           for (const name of toAdd) {
@@ -1251,7 +1384,8 @@ export async function runAiReview({
   model = null,
   automatic = false,
 }) {
-  const { client, config, number, dryRun, botLogin, log } = options;
+  const { client, config, number, dryRun, botLogin, log, clock = Date.now } = options;
+  const startedAt = clock();
   const pr = await client.pull(number);
   if (pr.state !== 'open' && !options.force) return log(`#${number} is ${pr.state}; no AI review`);
   const prLabels = (pr.labels ?? []).map(label => (typeof label === 'string' ? label : label.name));
@@ -1355,8 +1489,10 @@ export async function runAiReview({
     config,
   });
   const modeTag = delta.incremental ? 'incremental' : 'full';
+  const modelCalls = [];
   const logUsage = (phase, model, usage) => {
     if (!usage || !(usage.input || usage.output)) return;
+    modelCalls.push({ model, usage, provider: activeModel?.provider });
     const line = `usage (${phase}, ${model}, ${tier}/${modeTag}): ${formatUsageTelemetry({
       model,
       usage,
@@ -1574,6 +1710,30 @@ export async function runAiReview({
     return { prompt, outcome, inline };
   }
   await client.upsertComment(number, existing, body);
+  await reportRun(
+    { onRunComplete: options.onRunComplete, log },
+    {
+      ...runContext({
+        item: pr,
+        config,
+        version: options.version,
+        engineVersion: options.engineVersion,
+        repositoryIds: options.repositoryIds,
+      }),
+      phase: 'ai-review',
+      kind: 'pr',
+      headSha: pr.head.sha,
+      language,
+      findings: shown.map(f => ({
+        id: `ai/${f.category}`,
+        severity: f.severity,
+        fingerprint: findingFingerprint(f),
+      })),
+      usage: modelCalls,
+      startedAt,
+      endedAt: clock(),
+    }
+  );
   return { prompt, outcome, inline };
 }
 
@@ -2105,6 +2265,9 @@ export async function main(argv = process.argv.slice(2), env = process.env, log 
     ref: target.ref,
     repo,
     log: writeSummary,
+    onRunComplete: runEventSink(env),
+    repositoryIds: { id: env.GITHUB_REPOSITORY_ID, ownerId: env.GITHUB_REPOSITORY_OWNER_ID },
+    engineVersion: engineVersion(),
   };
   if (target.kind === 'learn') {
     return runLearn({ options, openPr: !target.dryRun, env });
