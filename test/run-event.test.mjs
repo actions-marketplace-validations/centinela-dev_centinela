@@ -506,17 +506,32 @@ test('the reusable workflow passes run-events-file to every Centinela step and u
     new URL('../.github/workflows/reusable-centinela.yml', import.meta.url),
     'utf8'
   );
-  const steps = yml.split(/^ {6}- /m).slice(1);
-  const centinela = steps.filter(step => /^uses: centinela-dev\/centinela@/.test(step));
-  const uploads = steps.filter(step => step.includes('actions/upload-artifact@'));
-  assert.ok(centinela.length >= 2);
-  for (const step of centinela) {
-    assert.match(step, /run-events-file: \$\{\{ inputs\.run-events-file \}\}/);
-  }
-  assert.equal(uploads.length, centinela.length);
-  for (const step of uploads) {
-    assert.match(step, /if: \$\{\{ !cancelled\(\) && inputs\.run-events-file != '' \}\}/);
-    assert.match(step, /path: \$\{\{ inputs\.run-events-file \}\}/);
+  assert.match(
+    yml,
+    /^ {6}run-events-file:\n(?: {8}.+\n)*? {8}required: false\n {8}type: string\n {8}default: ''$/m
+  );
+  const jobsSection = yml.split(/^jobs:\n/m)[1] ?? '';
+  const jobBlocks = jobsSection.split(/(?=^ {2}[a-z0-9_-]+:\n)/m).filter(Boolean);
+  assert.ok(jobBlocks.length >= 2);
+  for (const job of jobBlocks) {
+    const steps = job.split(/^ {6}- /m).slice(1);
+    const centinelaIdx = steps.findIndex(step =>
+      /(?:^|\n)(?: {8})?uses: centinela-dev\/centinela@/.test(step)
+    );
+    const uploadIdx = steps.findIndex(step =>
+      /(?:^|\n)(?: {8})?uses: actions\/upload-artifact@[0-9a-f]{40}\b/.test(step)
+    );
+    assert.ok(centinelaIdx >= 0, 'each job runs centinela-dev/centinela');
+    assert.ok(uploadIdx > centinelaIdx, 'upload step runs after the Centinela step in the same job');
+    assert.match(steps[centinelaIdx], /run-events-file: \$\{\{ inputs\.run-events-file \}\}/);
+    const upload = steps[uploadIdx];
+    assert.match(upload, /if: \$\{\{ !cancelled\(\) && inputs\.run-events-file != '' \}\}/);
+    assert.match(upload, /continue-on-error: true/);
+    assert.match(upload, /name: centinela-run-events/);
+    assert.match(upload, /path: \$\{\{ inputs\.run-events-file \}\}/);
+    assert.match(upload, /if-no-files-found: ignore/);
+    assert.match(upload, /overwrite: true/);
+    assert.match(upload, /include-hidden-files: true/);
   }
 });
 
