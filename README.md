@@ -224,6 +224,17 @@ Dry runs and skipped contributions report nothing.
     run-events-file: ${{ runner.temp }}/centinela-events.jsonl
 ```
 
+With the reusable workflow, pass a path relative to the workspace; the file is uploaded as the `centinela-run-events` artifact.
+
+```yaml
+jobs:
+  centinela:
+    uses: centinela-dev/centinela/.github/workflows/reusable-centinela.yml@v1
+    with:
+      run-events-file: centinela-events.jsonl
+    secrets: inherit
+```
+
 Each line follows [`schema/run-event.schema.json`](./schema/run-event.schema.json): repository and pull request numbers, outcome, counts per group, rule ids, a repository-scoped fingerprint per finding, the labels Centinela set, engine version, tokens and estimated cost.
 It never carries code, comment text, file paths or logins, so you can upload the file as an artifact or feed a dashboard without exposing the contribution.
 From code, pass `onRunComplete(event)` to `triagePullRequest`, `triageIssue` or `runAiReview`; a reporter that throws is logged and never fails the review.

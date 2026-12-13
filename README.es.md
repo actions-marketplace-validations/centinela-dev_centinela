@@ -146,6 +146,17 @@ Las ejecuciones en seco y las contribuciones omitidas no reportan nada.
     run-events-file: ${{ runner.temp }}/centinela-events.jsonl
 ```
 
+Con el workflow reusable, pase una ruta relativa al workspace; el archivo se sube como el artefacto `centinela-run-events`.
+
+```yaml
+jobs:
+  centinela:
+    uses: centinela-dev/centinela/.github/workflows/reusable-centinela.yml@v1
+    with:
+      run-events-file: centinela-events.jsonl
+    secrets: inherit
+```
+
 Cada línea sigue [`schema/run-event.schema.json`](./schema/run-event.schema.json): números de repositorio y de pull request, resultado, conteos por grupo, ids de reglas, una huella acotada al repositorio por hallazgo, las etiquetas que Centinela aplicó, versión del motor, tokens y costo estimado.
 Nunca incluye código, texto de comentarios, rutas de archivos ni logins, así que puede subir el archivo como artefacto o alimentar un tablero sin exponer la contribución.
 Desde código, pase `onRunComplete(event)` a `triagePullRequest`, `triageIssue` o `runAiReview`; un reporter que lanza un error se registra y nunca hace fallar la revisión.

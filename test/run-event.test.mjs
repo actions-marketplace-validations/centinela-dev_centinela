@@ -501,6 +501,25 @@ test('action.yml preserves workflow-level CENTINELA_RUN_EVENTS_FILE when input i
   assert.match(yml, /if \[ -n "\$CENTINELA_RUN_EVENTS_FILE_INPUT" \]; then export CENTINELA_RUN_EVENTS_FILE="\$CENTINELA_RUN_EVENTS_FILE_INPUT"; fi/);
 });
 
+test('the reusable workflow passes run-events-file to every Centinela step and uploads it', () => {
+  const yml = readFileSync(
+    new URL('../.github/workflows/reusable-centinela.yml', import.meta.url),
+    'utf8'
+  );
+  const steps = yml.split(/^ {6}- /m).slice(1);
+  const centinela = steps.filter(step => /^uses: centinela-dev\/centinela@/.test(step));
+  const uploads = steps.filter(step => step.includes('actions/upload-artifact@'));
+  assert.ok(centinela.length >= 2);
+  for (const step of centinela) {
+    assert.match(step, /run-events-file: \$\{\{ inputs\.run-events-file \}\}/);
+  }
+  assert.equal(uploads.length, centinela.length);
+  for (const step of uploads) {
+    assert.match(step, /if: \$\{\{ !cancelled\(\) && inputs\.run-events-file != '' \}\}/);
+    assert.match(step, /path: \$\{\{ inputs\.run-events-file \}\}/);
+  }
+});
+
 test('skipped PRs emit no events, backwards clocks clamp to 0, and thread verification reports usage', async () => {
   process.env.TYPOS_BIN = '/nonexistent/typos';
   const events = [];
