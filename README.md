@@ -238,7 +238,7 @@ jobs:
 Each line follows [`schema/run-event.schema.json`](./schema/run-event.schema.json): repository and pull request numbers, outcome, counts per group, rule ids, a repository-scoped fingerprint per finding, the labels Centinela set, engine version, tokens and estimated cost.
 It never carries code, comment text, file paths or logins, so you can upload the file as an artifact or feed a dashboard without exposing the contribution.
 Set the `cloud-url` input (or `CENTINELA_CLOUD_URL`; with the reusable workflow, the repository or organization variable of that name) to send the same events to a Centinela Cloud server.
-The job signs in with its own GitHub Actions identity, so it needs `id-token: write` and no extra secret; it is off unless you set it. That token also names the repository, branch and actor, so the server sees them even though the event does not.
+The job signs in with its own GitHub Actions identity, so it needs `id-token: write` and no extra secret; the token's audience is the origin of the URL; it is off unless you set it. That token also names the repository, branch and actor, so the server sees them even though the event does not.
 From code, pass `onRunComplete(event)` to `triagePullRequest`, `triageIssue` or `runAiReview`; a reporter that throws is logged and never fails the review.
 
 ## Versions

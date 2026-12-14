@@ -2,7 +2,7 @@ import { strict as assert } from 'node:assert';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { combineReporters } from '../src/centinela.mjs';
-import { CLOUD_AUDIENCE, cloudReporter } from '../src/lib/cloud.mjs';
+import { cloudReporter } from '../src/lib/cloud.mjs';
 
 const env = {
   CENTINELA_CLOUD_URL: ' https://cloud.test ',
@@ -33,7 +33,6 @@ test('the cloud reporter posts the event with a token minted for Centinela Cloud
   await cloudReporter(env, impl)({ schema: 1, number: 9 });
 
   const [mint, post] = requests;
-  assert.equal(new URL(mint.url).searchParams.get('audience'), CLOUD_AUDIENCE);
   assert.equal(post.url, 'https://cloud.test/v1/events');
   assert.equal(post.method, 'POST');
   assert.equal(post.headers.authorization, 'Bearer signed-identity');
@@ -66,6 +65,19 @@ test('the identity token is never requested for an unsafe URL, and its absence i
   assert.equal(local.requests[1].url, 'http://localhost:8787/v1/events');
 
   await assert.rejects(cloudReporter({ CENTINELA_CLOUD_URL: 'https://cloud.test' })({}), /id-token/);
+});
+
+test('the token audience is the origin of the configured URL', async () => {
+  const audiences = {
+    'https://cloud.test': 'https://cloud.test',
+    'https://h.example/base/': 'https://h.example',
+    'http://localhost:8787/x': 'http://localhost:8787',
+  };
+  for (const [url, audience] of Object.entries(audiences)) {
+    const { impl, requests } = fakeFetch(() => Response.json({}));
+    await cloudReporter({ ...env, CENTINELA_CLOUD_URL: url }, impl)({});
+    assert.equal(new URL(requests[0].url).searchParams.get('audience'), audience, url);
+  }
 });
 
 test('a URL with credentials is refused before any request, without echoing it', async () => {
