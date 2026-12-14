@@ -3,14 +3,16 @@ import { actionsIdentityToken } from './ai.mjs';
 
 export const CLOUD_AUDIENCE = 'centinela-cloud';
 
-/** The ingest endpoint under the configured base URL; plain http is only for a local server. */
+/** The ingest endpoint under the configured base URL (path kept); plain http is only for a local server. */
 function eventsUrl(baseUrl) {
   const url = URL.canParse(baseUrl) ? new URL(baseUrl) : null;
   const local = url?.protocol === 'http:' && ['localhost', '127.0.0.1'].includes(url.hostname);
   if (url?.protocol !== 'https:' && !local) {
     throw new Error('Centinela Cloud needs an https URL');
   }
-  return new URL('/v1/events', url);
+  // Credentials would be echoed by fetch's own error message.
+  if (url.username || url.password) throw new Error('Centinela Cloud URL must not carry credentials');
+  return new URL('v1/events', url.href.endsWith('/') ? url : `${url.href}/`);
 }
 
 /** A run event reporter for `CENTINELA_CLOUD_URL`, or null when it is unset. */

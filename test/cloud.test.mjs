@@ -68,6 +68,21 @@ test('the identity token is never requested for an unsafe URL, and its absence i
   await assert.rejects(cloudReporter({ CENTINELA_CLOUD_URL: 'https://cloud.test' })({}), /id-token/);
 });
 
+test('a URL with credentials is refused before any request, without echoing it', async () => {
+  const { impl, requests } = fakeFetch(() => Response.json({}));
+  const reporter = cloudReporter({ ...env, CENTINELA_CLOUD_URL: 'https://user:s3cret@cloud.test' }, impl);
+  await assert.rejects(reporter({}), error => !error.message.includes('s3cret'));
+  assert.equal(requests.length, 0);
+});
+
+test('the endpoint keeps a path under the configured URL', async () => {
+  for (const base of ['https://cloud.test/centinela', 'https://cloud.test/centinela/']) {
+    const { impl, requests } = fakeFetch(() => Response.json({}));
+    await cloudReporter({ ...env, CENTINELA_CLOUD_URL: base }, impl)({});
+    assert.equal(requests[1].url, 'https://cloud.test/centinela/v1/events', base);
+  }
+});
+
 test('one failing reporter does not keep the event from the others', async () => {
   assert.equal(combineReporters([null, null]), null);
   const seen = [];

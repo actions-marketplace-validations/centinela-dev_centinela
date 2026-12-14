@@ -58,7 +58,7 @@ inputs:
     required: false
     default: ''
   cloud-url:
-    description: Optional Centinela Cloud URL that receives each published run's metadata (no code, prose or logins). Needs id-token write permission.
+    description: Optional Centinela Cloud URL that receives each published run's metadata (no code, prose or logins). The job's identity token, sent with it, names the repository, branch and actor. Needs id-token write permission.
     required: false
     default: ''
   ai-provider:
