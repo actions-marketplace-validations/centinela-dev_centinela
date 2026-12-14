@@ -33,6 +33,7 @@
     "./lifecycle": "./src/lib/lifecycle.mjs",
     "./packs": "./src/lib/packs.mjs",
     "./providers": "./src/lib/providers.mjs",
+    "./cloud": "./src/lib/cloud.mjs",
     "./render": "./src/lib/render.mjs",
     "./run-event": "./src/lib/run-event.mjs",
     "./template": "./src/lib/template.mjs",

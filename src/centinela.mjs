@@ -21,6 +21,7 @@ import { applyStack, detectStack } from './lib/packs.mjs';
 import { findContributing, loadTemplateSections } from './lib/template.mjs';
 import { isWorkflow } from './lib/workflows.mjs';
 import { renderComment, resolveUiLanguage } from './lib/render.mjs';
+import { cloudReporter } from './lib/cloud.mjs';
 import { buildRunEvent } from './lib/run-event.mjs';
 import {
   MAINTAINER_ASSOCIATIONS,
@@ -218,6 +219,17 @@ export function runEventSink(env = {}, append = null) {
       appendFileSync(target, line);
     });
   return event => write(file, `${JSON.stringify(event)}\n`);
+}
+
+/** One reporter over several: each gets the event even when another fails. Null when none is set. */
+export function combineReporters(reporters) {
+  const active = reporters.filter(Boolean);
+  if (!active.length) return null;
+  return async event => {
+    const results = await Promise.allSettled(active.map(async report => report(event)));
+    const failed = results.filter(r => r.status === 'rejected');
+    if (failed.length) throw new Error(failed.map(r => r.reason?.message ?? r.reason).join('; '));
+  };
 }
 
 export function parseTarget(argv, env) {
@@ -2318,7 +2330,7 @@ export async function main(argv = process.argv.slice(2), env = process.env, log 
     ref: target.ref,
     repo,
     log: writeSummary,
-    onRunComplete: runEventSink(env),
+    onRunComplete: combineReporters([runEventSink(env), cloudReporter(env)]),
     repositoryIds: { id: env.GITHUB_REPOSITORY_ID, ownerId: env.GITHUB_REPOSITORY_OWNER_ID },
     engineVersion: engineVersion(),
   };

@@ -60,6 +60,7 @@ jobs:
           typos: ${{ inputs.typos }}
           ast-grep: ${{ inputs.ast-grep }}
           run-events-file: ${{ inputs.run-events-file }}
+          cloud-url: ${{ vars.CENTINELA_CLOUD_URL }}
           shared-memory-repo: ${{ vars.CENTINELA_MEMORY_REPO }}
           app-client-id: ${{ vars.CENTINELA_APP_CLIENT_ID }}
           app-private-key: ${{ secrets.CENTINELA_APP_PRIVATE_KEY }}
@@ -104,6 +105,7 @@ jobs:
           typos: ${{ inputs.typos }}
           ast-grep: ${{ inputs.ast-grep }}
           run-events-file: ${{ inputs.run-events-file }}
+          cloud-url: ${{ vars.CENTINELA_CLOUD_URL }}
           shared-memory-repo: ${{ vars.CENTINELA_MEMORY_REPO }}
           allow-learning-prs: 'true'
           app-client-id: ${{ vars.CENTINELA_APP_CLIENT_ID }}

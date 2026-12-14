@@ -806,10 +806,14 @@ export function buildPrompt({
   };
 }
 
-/** The GitHub Actions OIDC token for the Claude API, exchanged by the SDK for a short-lived token. */
-export async function actionsIdentityToken(env = process.env, fetchImpl = fetch) {
+/** A GitHub Actions OIDC token for `audience`; the SDK exchanges the Claude API one by default. */
+export async function actionsIdentityToken(
+  env = process.env,
+  fetchImpl = fetch,
+  audience = 'https://api.anthropic.com'
+) {
   if (!env.ACTIONS_ID_TOKEN_REQUEST_URL || !env.ACTIONS_ID_TOKEN_REQUEST_TOKEN) return null;
-  const url = `${env.ACTIONS_ID_TOKEN_REQUEST_URL}&audience=${encodeURIComponent('https://api.anthropic.com')}`;
+  const url = `${env.ACTIONS_ID_TOKEN_REQUEST_URL}&audience=${encodeURIComponent(audience)}`;
   const response = await fetchImpl(url, {
     headers: { authorization: `Bearer ${env.ACTIONS_ID_TOKEN_REQUEST_TOKEN}` },
     signal: AbortSignal.timeout(20_000),

@@ -5,6 +5,7 @@
  */
 export * from './ai.mjs';
 export * from './checks.mjs';
+export * from './cloud.mjs';
 export * from './commands.mjs';
 export * from './config.mjs';
 export * from './conversation.mjs';
