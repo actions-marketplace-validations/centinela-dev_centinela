@@ -216,6 +216,7 @@ Centinela uses Node.js built-ins plus the official Claude SDK, which is installe
 
 Set the `run-events-file` input (or `CENTINELA_RUN_EVENTS_FILE`) to a path and Centinela appends one JSON line each time a run publishes a result: the deterministic checks, the AI review or the AI issue triage.
 An AI issue triage whose model call fails publishes nothing, but still reports its outcome and cost.
+An issue that passes the checks reports too, even though Centinela leaves no comment on it; the daily backfill skips those.
 Dry runs and skipped contributions report nothing.
 
 ```yaml
@@ -237,7 +238,7 @@ jobs:
 
 Each line follows [`schema/run-event.schema.json`](./schema/run-event.schema.json): repository and pull request numbers, outcome, counts per group, rule ids, a repository-scoped fingerprint per finding, the labels Centinela set, engine version, tokens and estimated cost.
 It never carries code, comment text, file paths or logins, so you can upload the file as an artifact or feed a dashboard without exposing the contribution.
-Set the `cloud-url` input (or `CENTINELA_CLOUD_URL`; with the reusable workflow, the repository or organization variable of that name) to send the same events to a Centinela Cloud server.
+Set the `cloud-url` input (or `CENTINELA_CLOUD_URL`; with the reusable workflow, [examples/centinela.yml](./examples/centinela.yml) or a workflow from `centinela init`, the repository or organization variable of that name) to send the same events to a Centinela Cloud server.
 The job signs in with its own GitHub Actions identity, so it needs `id-token: write` and no extra secret; the token's audience is the origin of the URL; it is off unless you set it. That token also names the repository, branch and actor, so the server sees them even though the event does not.
 From code, pass `onRunComplete(event)` to `triagePullRequest`, `triageIssue` or `runAiReview`; a reporter that throws is logged and never fails the review.
 

@@ -2,6 +2,7 @@ import { strict as assert } from 'node:assert';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { combineReporters } from '../src/centinela.mjs';
+import { scaffoldForRepo } from '../src/cli-init.mjs';
 import { cloudReporter } from '../src/lib/cloud.mjs';
 
 const env = {
@@ -109,14 +110,22 @@ test('one failing reporter does not keep the event from the others', async () =>
   assert.deepEqual(seen, [9]);
 });
 
-test('the Action and the reusable workflow pass the cloud URL through', () => {
+test('the Action and every workflow Centinela offers pass the cloud URL through', () => {
   const read = file => readFileSync(new URL(`../${file}`, import.meta.url), 'utf8');
   const action = read('action.yml');
   assert.match(action, /^ {2}cloud-url:$/m);
   assert.match(action, /CENTINELA_CLOUD_URL_INPUT: \$\{\{ inputs\.cloud-url \}\}/);
   assert.match(action, /then export CENTINELA_CLOUD_URL="\$CENTINELA_CLOUD_URL_INPUT"; fi/);
-  const workflow = read('.github/workflows/reusable-centinela.yml');
-  const steps = workflow.match(/uses: centinela-dev\/centinela@/g);
-  const passed = workflow.match(/cloud-url: \$\{\{ vars\.CENTINELA_CLOUD_URL \}\}/g);
-  assert.equal(passed?.length, steps.length);
+  const workflows = {
+    reusable: read('.github/workflows/reusable-centinela.yml'),
+    example: read('examples/centinela.yml'),
+    'github-models': scaffoldForRepo({ dir: '.', provider: 'github-models' }).workflow,
+  };
+  for (const [name, workflow] of Object.entries(workflows)) {
+    const steps = workflow.match(/uses: centinela-dev\/centinela@/g);
+    const passed = workflow.match(/cloud-url: \$\{\{ vars\.CENTINELA_CLOUD_URL \}\}/g);
+    const identity = workflow.match(/^ {6}id-token: write$/gm);
+    assert.equal(passed?.length, steps.length, name);
+    assert.equal(identity?.length, steps.length, name);
+  }
 });

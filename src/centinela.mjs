@@ -1022,6 +1022,7 @@ export async function triageIssue({
   model = null,
   log,
   onRunComplete = null,
+  reportClean = true,
   repositoryIds = null,
   engineVersion = null,
   clock = Date.now,
@@ -1104,7 +1105,7 @@ export async function triageIssue({
       if (findings.length || existing) await client.upsertComment(number, existing, body);
       await syncLabels(client, number, labels, wanted, [needsInfo.name]);
       log(`#${number} reviewed (${findings.length} findings)`);
-      if (findings.length || existing || labelsChanged) {
+      if (reportClean || findings.length || existing || labelsChanged) {
         await reportRun(
           { onRunComplete, log },
           {
@@ -2184,7 +2185,8 @@ export async function runBackfill(options, { limit = 10, scan = 50 } = {}) {
       continue;
     if (ownComment(await client.comments(item.number), botLogin)) continue;
     const triage = item.pull_request ? triagePullRequest : triageIssue;
-    await triage({ ...options, number: item.number, action: null }).catch(error =>
+    // A clean issue keeps no marker, so every pass sees it as new: reporting it would repeat daily.
+    await triage({ ...options, number: item.number, action: null, reportClean: false }).catch(error =>
       log(`#${item.number} backfill failed: ${error.message}`)
     );
     reviewed++;
@@ -2262,6 +2264,12 @@ export function relevantEvent(target, config) {
   return [config.optInLabel, config.overrideLabel, config.issues.bugLabel].includes(
     target.eventLabel
   );
+}
+
+/** A clean issue reports a run unless the label event cannot change its review. */
+export function reportsCleanIssue({ action, eventLabel }, config) {
+  if (action !== 'labeled' && action !== 'unlabeled') return true;
+  return eventLabel === config.issues.bugLabel;
 }
 
 /** Runs a maintainer label-triggered action and removes the label afterwards. */
@@ -2361,7 +2369,7 @@ export async function main(argv = process.argv.slice(2), env = process.env, log 
     target.eventLabel === config.labels.aiTriage?.name
   )
     return runLabeledAction(options, config.labels.aiTriage.name, () =>
-      triageIssue({ ...options, runAi: true, env })
+      triageIssue({ ...options, runAi: true, env, reportClean: reportsCleanIssue(target, config) })
     );
   if (target.action === 'labeled' && target.eventLabel === config.labels.learn?.name)
     return runLabeledAction(options, config.labels.learn.name, () =>
@@ -2369,7 +2377,7 @@ export async function main(argv = process.argv.slice(2), env = process.env, log 
     );
   return target.kind === 'pr'
     ? triagePullRequest({ ...options, env })
-    : triageIssue({ ...options, env });
+    : triageIssue({ ...options, env, reportClean: reportsCleanIssue(target, config) });
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

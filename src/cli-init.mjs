@@ -164,10 +164,12 @@ jobs:
       pull-requests: write
       statuses: write
       checks: read
+      id-token: write
       models: read
     steps:
       - uses: centinela-dev/centinela@v1
         with:
+          cloud-url: \${{ vars.CENTINELA_CLOUD_URL }}
           ai-provider: github-models
           github-models-token: \${{ secrets.GITHUB_TOKEN }}
 `;

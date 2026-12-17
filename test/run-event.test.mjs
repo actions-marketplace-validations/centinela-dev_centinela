@@ -9,6 +9,7 @@ import { buildRunEvent, RUN_EVENT_SCHEMA, summarizeUsage } from '../src/lib/run-
 import {
   engineVersion,
   runAiReview,
+  runBackfill,
   runEventSink,
   triageIssue,
   triagePullRequest,
@@ -812,7 +813,7 @@ test('auto-triggered ai-review from triagePullRequest preserves author.maintaine
   assert.equal(events[1].outcome, 'ok');
 });
 
-test('clean deterministic issues emit no duplicate events unless a comment or label changes, and oversized ai-review reports too-large', async () => {
+test('clean issues report on each review but not in a backfill, and oversized ai-review reports too-large', async () => {
   const events = [];
   const cleanIssue = {
     number: 44,
@@ -838,13 +839,23 @@ test('clean deterministic issues emit no duplicate events unless a comment or la
     onRunComplete: event => events.push(event),
   };
   await triageIssue(issueOpts);
-  await triageIssue(issueOpts);
-  assert.equal(events.length, 0, 'clean issues with no comment or label change emit nothing');
+  assert.equal(events.length, 1, 'a clean issue is ready for a maintainer, so it reports');
+  assert.deepEqual(
+    [events[0].kind, events[0].phase, events[0].state, events[0].status, events[0].findings],
+    ['issue', 'triage', 'success', [], []]
+  );
+  assert.deepEqual(violations(schema, events[0]), []);
+  assert.deepEqual(client.writes, [], 'it still publishes nothing on GitHub');
+
+  client.openItems = async () => [cleanIssue];
+  await runBackfill({ ...issueOpts, botLogin: 'centinela[bot]' });
+  assert.equal(events.length, 1, 'a backfill cannot tell a clean issue was already reported');
+  events.length = 0;
 
   const clearedClient = fakeClient({
     issue: { ...cleanIssue, labels: [{ name: config.labels.needsInfo.name }] },
   });
-  await triageIssue({ ...issueOpts, client: clearedClient });
+  await triageIssue({ ...issueOpts, client: clearedClient, reportClean: false });
   assert.equal(events.length, 1, 'removing needs-info publishes a label change and reports once');
   assert.equal(events[0].state, 'success');
   assert.deepEqual(events[0].status, []);
