@@ -1022,6 +1022,7 @@ export async function triageIssue({
   model = null,
   log,
   onRunComplete = null,
+  reportClean = true,
   repositoryIds = null,
   engineVersion = null,
   clock = Date.now,
@@ -1104,7 +1105,7 @@ export async function triageIssue({
       if (findings.length || existing) await client.upsertComment(number, existing, body);
       await syncLabels(client, number, labels, wanted, [needsInfo.name]);
       log(`#${number} reviewed (${findings.length} findings)`);
-      if (findings.length || existing || labelsChanged) {
+      if (reportClean || findings.length || existing || labelsChanged) {
         await reportRun(
           { onRunComplete, log },
           {
@@ -2184,7 +2185,8 @@ export async function runBackfill(options, { limit = 10, scan = 50 } = {}) {
       continue;
     if (ownComment(await client.comments(item.number), botLogin)) continue;
     const triage = item.pull_request ? triagePullRequest : triageIssue;
-    await triage({ ...options, number: item.number, action: null }).catch(error =>
+    // A clean issue keeps no marker, so every pass sees it as new: reporting it would repeat daily.
+    await triage({ ...options, number: item.number, action: null, reportClean: false }).catch(error =>
       log(`#${item.number} backfill failed: ${error.message}`)
     );
     reviewed++;
