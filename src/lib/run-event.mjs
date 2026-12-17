@@ -103,6 +103,7 @@ export function buildRunEvent({
   number,
   headSha = null,
   repository = null,
+  defaultBranch = null,
   engine = {},
   author = {},
   language = null,
@@ -154,6 +155,7 @@ export function buildRunEvent({
     repository: repo,
     number,
     headSha: typeof headSha === 'string' && SHA_RE.test(headSha) ? headSha : null,
+    defaultBranch: typeof defaultBranch === 'boolean' ? defaultBranch : null,
     engine: { version: shortText(safeEngine.version), rules: shortText(safeEngine.rules) },
     author: {
       firstTime: isFirstTimer(safeAuthor.association),

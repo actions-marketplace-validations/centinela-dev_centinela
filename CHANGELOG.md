@@ -4,7 +4,11 @@ All notable changes to Centinela are documented in this file.
 
 ## [Unreleased]
 
+### Added
+- **Default branch in run events (`src/lib/run-event.mjs`):** the optional `defaultBranch` field says whether the project config came from the repository's default branch, so a consumer can tell a run on a release branch apart. It never names the branch.
+
 ### Fixed
+- **Run event delivery (`src/lib/cloud.mjs`):** an event the server could not take (no answer, `429` or `5xx`) is sent up to three times, waiting what the server asks for up to 10 seconds. During an outage only the first event of a run waits.
 - **Authorship false positive (`src/lib/checks.mjs`):** `"author"`, `"contributors"` and `"maintainers"` keys raise the `authorship` finding only in `package.json`, `manifest.json`, `plugin.json` and `marketplace.json`, so a JSON Schema property or an API payload no longer asks for a maintainer review. Copyright lines are still flagged in any file.
 
 ## [1.14.0] - 2026-12-17

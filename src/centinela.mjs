@@ -125,12 +125,21 @@ async function reportRun({ onRunComplete, log }, input) {
 }
 
 /** The fields every run event shares: who authored the contribution and how the repo is configured. */
-const runContext = ({ item, config, version, engineVersion, repositoryIds, maintainer = false }) => ({
+const runContext = ({
+  item,
+  config,
+  version,
+  engineVersion,
+  repositoryIds,
+  defaultBranch,
+  maintainer = false,
+}) => ({
   number: item.number,
   repository:
     item.base?.repo?.id && item.base?.repo?.owner?.id
       ? { id: item.base.repo.id, ownerId: item.base.repo.owner.id }
       : repositoryIds,
+  defaultBranch,
   engine: { version: engineVersion, rules: version },
   author: {
     association: item.author_association,
@@ -393,6 +402,17 @@ export function parseTarget(argv, env) {
   };
 }
 
+/** Whether the run reads its config from the default branch, or null when nothing says so. */
+export function configOnDefaultBranch({ ref, configFile }, env) {
+  if (configFile) return null;
+  if (!ref) return true;
+  const event = JSON.parse(readFileSync(env.GITHUB_EVENT_PATH, 'utf8'));
+  const base = event.pull_request?.base?.ref;
+  const branch = base ? `refs/heads/${base}` : env.GITHUB_REF;
+  const main = event.repository?.default_branch;
+  return branch && main ? branch === `refs/heads/${main}` : null;
+}
+
 export function shouldSkip({
   author,
   association,
@@ -535,6 +555,7 @@ export async function triagePullRequest({
   log,
   onRunComplete = null,
   repositoryIds = null,
+  defaultBranch = null,
   engineVersion = null,
   clock = Date.now,
 }) {
@@ -943,6 +964,7 @@ export async function triagePullRequest({
         version,
         engineVersion,
         repositoryIds,
+        defaultBranch,
         maintainer: authorIsMaintainer,
       }),
       phase: 'triage',
@@ -992,6 +1014,7 @@ export async function triagePullRequest({
           log,
           onRunComplete,
           repositoryIds,
+          defaultBranch,
           engineVersion,
           authorIsMaintainer,
           clock,
@@ -1024,6 +1047,7 @@ export async function triageIssue({
   onRunComplete = null,
   reportClean = true,
   repositoryIds = null,
+  defaultBranch = null,
   engineVersion = null,
   clock = Date.now,
 }) {
@@ -1044,6 +1068,7 @@ export async function triageIssue({
     version,
     engineVersion,
     repositoryIds,
+    defaultBranch,
     maintainer: authorIsMaintainer,
   });
   const skip = shouldSkip({
@@ -1781,6 +1806,7 @@ export async function runAiReview({
         version: options.version,
         engineVersion: options.engineVersion,
         repositoryIds: options.repositoryIds,
+        defaultBranch: options.defaultBranch,
         maintainer: authorIsMaintainer,
       }),
       phase: 'ai-review',
@@ -2340,6 +2366,7 @@ export async function main(argv = process.argv.slice(2), env = process.env, log 
     log: writeSummary,
     onRunComplete: combineReporters([runEventSink(env), cloudReporter(env)]),
     repositoryIds: { id: env.GITHUB_REPOSITORY_ID, ownerId: env.GITHUB_REPOSITORY_OWNER_ID },
+    defaultBranch: configOnDefaultBranch(target, env),
     engineVersion: engineVersion(),
   };
   if (target.kind === 'learn') {

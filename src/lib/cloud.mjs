@@ -16,26 +16,56 @@ function cloudTarget(baseUrl) {
   };
 }
 
-/** A run event reporter for `CENTINELA_CLOUD_URL`, or null when it is unset. */
-export function cloudReporter(env = {}, fetchImpl = fetch) {
-  const baseUrl =
-    typeof env.CENTINELA_CLOUD_URL === 'string' ? env.CENTINELA_CLOUD_URL.trim() : '';
-  if (!baseUrl) return null;
-  return async event => {
-    const { endpoint, audience } = cloudTarget(baseUrl);
-    const token = await actionsIdentityToken(env, fetchImpl, audience);
-    if (!token) throw new Error('Centinela Cloud needs the id-token: write permission');
-    const response = await fetchImpl(endpoint, {
+const ATTEMPTS = 3;
+const RETRY_MS = 2_000;
+const MAX_RETRY_MS = 10_000;
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+/** Sends one event; a failure comes back with whether, and how soon, the server may accept it. */
+async function deliver(fetchImpl, endpoint, token, body) {
+  let response;
+  try {
+    response = await fetchImpl(endpoint, {
       method: 'POST',
       headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
-      body: JSON.stringify(event),
+      body,
       // A redirect would hand the token to another host.
       redirect: 'error',
       signal: AbortSignal.timeout(10_000),
     });
-    if (response.ok) return;
-    const { error = '' } = (await response.json().catch(() => null)) ?? {};
-    const reason = /^[a-z-]{1,40}$/.test(error) ? ` (${error})` : '';
-    throw new Error(`Centinela Cloud answered ${response.status}${reason}`);
+  } catch (error) {
+    return { error, retryMs: RETRY_MS };
+  }
+  if (response.ok) return null;
+  const { error = '' } = (await response.json().catch(() => null)) ?? {};
+  const reason = /^[a-z-]{1,40}$/.test(error) ? ` (${error})` : '';
+  const temporary = response.status === 429 || response.status >= 500;
+  const asked = Number(response.headers.get('retry-after')) * 1_000;
+  return {
+    error: new Error(`Centinela Cloud answered ${response.status}${reason}`),
+    retryMs: temporary ? Math.min(asked > 0 ? asked : RETRY_MS, MAX_RETRY_MS) : null,
+  };
+}
+
+/** A run event reporter for `CENTINELA_CLOUD_URL`, or null when it is unset. */
+export function cloudReporter(env = {}, fetchImpl = fetch, wait = sleep) {
+  const baseUrl =
+    typeof env.CENTINELA_CLOUD_URL === 'string' ? env.CENTINELA_CLOUD_URL.trim() : '';
+  if (!baseUrl) return null;
+  let down = false;
+  return async event => {
+    const { endpoint, audience } = cloudTarget(baseUrl);
+    const token = await actionsIdentityToken(env, fetchImpl, audience);
+    if (!token) throw new Error('Centinela Cloud needs the id-token: write permission');
+    const body = JSON.stringify(event);
+    // The server ignores an event it already stored. During an outage only the first event waits,
+    // so a run with many cannot use up the job's time.
+    for (let left = down ? 0 : ATTEMPTS - 1; ; left--) {
+      const failure = await deliver(fetchImpl, endpoint, token, body);
+      down = Boolean(failure?.retryMs);
+      if (!failure) return;
+      if (!down || left <= 0) throw failure.error;
+      await wait(failure.retryMs);
+    }
   };
 }

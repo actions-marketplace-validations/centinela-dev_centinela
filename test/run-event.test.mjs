@@ -1,5 +1,5 @@
 import { strict as assert } from 'node:assert';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
@@ -7,7 +7,9 @@ import { parseConfig } from '../src/lib/config.mjs';
 import { sha256 } from '../src/lib/core.mjs';
 import { buildRunEvent, RUN_EVENT_SCHEMA, summarizeUsage } from '../src/lib/run-event.mjs';
 import {
+  configOnDefaultBranch,
   engineVersion,
+  main,
   runAiReview,
   runBackfill,
   runEventSink,
@@ -137,8 +139,39 @@ test('a run event carries counts and rule ids but no prose, paths or logins', ()
     assert.ok(!wire.includes(secret), `the event leaks ${secret}`);
   }
   // The schema names exactly the fields the builder emits, so neither can drift alone.
-  assert.deepEqual(Object.keys(event).sort(), [...schema.required].sort());
-  assert.deepEqual(Object.keys(schema.properties).sort(), [...schema.required].sort());
+  assert.deepEqual(Object.keys(event).sort(), Object.keys(schema.properties).sort());
+  // Optional, so events from engines that do not send it stay valid.
+  assert.deepEqual(
+    Object.keys(schema.properties).filter(key => !schema.required.includes(key)),
+    ['defaultBranch']
+  );
+});
+
+test('a run knows whether its config came from the default branch', () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'centinela-branch-'));
+  const file = path.join(dir, 'event.json');
+  const onDefault = (event, env = {}, target = { ref: 'b1' }) => {
+    writeFileSync(file, JSON.stringify(event));
+    return configOnDefaultBranch(target, { GITHUB_EVENT_PATH: file, ...env });
+  };
+  const repository = { default_branch: 'main' };
+  const against = ref => ({ repository, pull_request: { base: { ref } } });
+  try {
+    assert.equal(onDefault(against('main')), true);
+    // Runs of pull_request_target report the default branch in GITHUB_REF whatever the base is.
+    assert.equal(onDefault(against('release/1.x'), { GITHUB_REF: 'refs/heads/main' }), false);
+    // A command on that pull request reads the config of the branch the workflow runs on.
+    const comment = { repository, issue: { number: 9, pull_request: {} } };
+    assert.equal(onDefault(comment, { GITHUB_REF: 'refs/heads/main' }), true);
+    assert.equal(onDefault({ repository }, { GITHUB_REF: 'refs/heads/release/1.x' }), false);
+    assert.equal(onDefault({ repository }), null);
+    assert.equal(onDefault({ pull_request: { base: { ref: 'main' } } }), null);
+    // Without a ref, as in the daily run, the config is read from the default branch.
+    assert.equal(configOnDefaultBranch({ ref: null }, {}), true);
+    assert.equal(configOnDefaultBranch({ ref: null, configFile: 'local.json' }, {}), null);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test('a run event degrades unknown inputs to null and rejects impossible ones', () => {
@@ -294,6 +327,7 @@ test('a published pull request review reports one triage event, and only when it
     version: 'v1',
     botLogin: 'centinela[bot]',
     engineVersion: '9.9.9',
+    defaultBranch: false,
     env: {},
     log: () => {},
     onRunComplete: event => events.push(event),
@@ -313,6 +347,7 @@ test('a published pull request review reports one triage event, and only when it
   assert.equal(event.durationMs, 400);
   assert.deepEqual(event.repository, { id: 4242, ownerId: 99 });
   assert.deepEqual(event.engine, { version: '9.9.9', rules: 'v1' });
+  assert.equal(event.defaultBranch, false);
   assert.equal(event.author.firstTime, true);
   assert.equal(event.headSha, 'a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2');
   assert.equal(event.state, client.writes.find(w => w[0] === 'status')[2]);
@@ -324,6 +359,61 @@ test('a published pull request review reports one triage event, and only when it
 
   await triagePullRequest({ ...options, client, dryRun: false });
   assert.equal(events.length, 1, 'an unchanged pull request is not reviewed again');
+});
+
+test('an Actions run reports its repository and where its config came from', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'centinela-main-'));
+  const eventFile = path.join(dir, 'event.json');
+  const runsFile = path.join(dir, 'runs.jsonl');
+  const issue = {
+    number: 9,
+    state: 'open',
+    title: 'Export the daily report as CSV',
+    body: '## Problem\n\nThe daily report can only be read on screen, so the totals are copied by hand.\n',
+    user: { login: 'ana', type: 'User' },
+    author_association: 'NONE',
+    labels: [],
+  };
+  writeFileSync(
+    eventFile,
+    JSON.stringify({ action: 'opened', issue, repository: { default_branch: 'main' } })
+  );
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async (url, { method = 'GET' } = {}) => {
+    const { pathname } = new URL(url);
+    if (method !== 'GET') return Response.json({});
+    if (pathname === '/repos/o/r/issues/9') return Response.json(issue);
+    if (pathname === '/repos/o/r/issues/9/comments') return Response.json([]);
+    if (pathname === '/repos/o/r') return Response.json({ default_branch: 'main' });
+    return Response.json({ message: 'Not Found' }, { status: 404 });
+  };
+  try {
+    const run = branch =>
+      main(
+        [],
+        {
+          GITHUB_EVENT_NAME: 'issues',
+          GITHUB_EVENT_PATH: eventFile,
+          GITHUB_REF: `refs/heads/${branch}`,
+          GITHUB_SHA: 'b1',
+          GITHUB_REPOSITORY: 'o/r',
+          GITHUB_REPOSITORY_ID: '4242',
+          GITHUB_REPOSITORY_OWNER_ID: '99',
+          GITHUB_TOKEN: 'ghs_test',
+          CENTINELA_RUN_EVENTS_FILE: runsFile,
+        },
+        () => {}
+      );
+    await run('main');
+    await run('release/1.x');
+    const runs = readFileSync(runsFile, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+    assert.deepEqual(runs.map(event => violations(schema, event)), [[], []]);
+    assert.deepEqual(runs.map(event => event.defaultBranch), [true, false]);
+    assert.deepEqual(runs[0].repository, { id: 4242, ownerId: 99 });
+  } finally {
+    globalThis.fetch = realFetch;
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test('a failing reporter never fails the review', async () => {
@@ -389,6 +479,7 @@ test('an issue that lacks information reports needs-info with the repository ids
     env: {},
     log: () => {},
     repositoryIds: { id: '4242', ownerId: '99' },
+    defaultBranch: true,
     onRunComplete: event => events.push(event),
   });
   assert.ok(result.findings.some(f => f.severity === 'blocking'), 'the fixture issue is incomplete');
@@ -399,6 +490,7 @@ test('an issue that lacks information reports needs-info with the repository ids
   assert.equal(event.phase, 'triage');
   assert.equal(event.headSha, null);
   assert.deepEqual(event.repository, { id: 4242, ownerId: 99 });
+  assert.equal(event.defaultBranch, true);
   assert.deepEqual(event.status, ['needs-info']);
   assert.equal(event.state, 'failure');
   assert.ok(!JSON.stringify(event).includes('mkato'));
@@ -449,6 +541,7 @@ test('an AI review reports its findings by category and what the model calls cos
       repo: 'o/r',
       version: 'v1',
       botLogin: null,
+      defaultBranch: false,
       log: () => {},
       onRunComplete: event => events.push(event),
     },
@@ -459,6 +552,7 @@ test('an AI review reports its findings by category and what the model calls cos
   const [event] = events;
   assert.deepEqual(violations(schema, event), []);
   assert.equal(event.phase, 'ai-review');
+  assert.equal(event.defaultBranch, false);
   assert.equal(event.state, null);
   assert.ok(event.usage.input >= 900);
   assert.ok(event.usage.models.includes('claude-opus-5-5'));
