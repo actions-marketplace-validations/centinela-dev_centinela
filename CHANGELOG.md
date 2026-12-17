@@ -4,6 +4,8 @@ All notable changes to Centinela are documented in this file.
 
 ## [Unreleased]
 
+## [1.14.0] - 2026-12-17
+
 ### Added
 - **Run events (`src/lib/run-event.mjs`, `schema/run-event.schema.json`):** every published run (deterministic triage, AI review, AI issue triage), and every AI issue triage whose model call fails, can report a metadata-only event through an injectable `onRunComplete(event)` reporter. The `run-events-file` Action input / `CENTINELA_RUN_EVENTS_FILE` appends each event as one JSON line. Events carry outcome, counts, rule ids, repository-scoped finding fingerprints, status, engine version, tokens and estimated cost, and never code, prose, file paths or logins.
 - **Run events in the reusable workflow (`.github/workflows/reusable-centinela.yml`):** a `run-events-file` input passes the path to both Centinela steps and uploads the file as the `centinela-run-events` artifact.
