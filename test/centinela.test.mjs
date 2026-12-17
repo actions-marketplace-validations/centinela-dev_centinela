@@ -45,6 +45,7 @@ import {
   triageIssue,
   triagePullRequest,
   relevantEvent,
+  reportsCleanIssue,
   runAiReview,
   runBackfill,
   runCommand,
@@ -873,6 +874,19 @@ test('only the opt-in, approval and bug labels trigger a review', () => {
   assert.ok(relevantEvent({ action: 'opened' }, config));
   assert.ok(relevantEvent({ action: 'labeled', eventLabel: 'triage: approved' }, config));
   assert.ok(!relevantEvent({ action: 'labeled', eventLabel: 'size/XS' }, config));
+});
+
+test('a clean issue reports on content events and bug-label changes, not other label events', () => {
+  for (const action of ['opened', 'reopened', 'edited', null]) {
+    assert.ok(reportsCleanIssue({ action }, config), action);
+  }
+  const bug = config.issues.bugLabel;
+  for (const action of ['labeled', 'unlabeled']) {
+    assert.ok(reportsCleanIssue({ action, eventLabel: bug }, config), `${action} ${bug}`);
+    for (const eventLabel of [config.optInLabel, config.overrideLabel, config.labels.aiTriage.name]) {
+      assert.ok(!reportsCleanIssue({ action, eventLabel }, config), `${action} ${eventLabel}`);
+    }
+  }
 });
 
 test('the comment links the project security policy and rules', () => {

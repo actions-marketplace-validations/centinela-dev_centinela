@@ -2266,6 +2266,12 @@ export function relevantEvent(target, config) {
   );
 }
 
+/** A clean issue reports a run unless the label event cannot change its review. */
+export function reportsCleanIssue({ action, eventLabel }, config) {
+  if (action !== 'labeled' && action !== 'unlabeled') return true;
+  return eventLabel === config.issues.bugLabel;
+}
+
 /** Runs a maintainer label-triggered action and removes the label afterwards. */
 export async function runLabeledAction(options, labelName, fn) {
   const { client, number, dryRun, log } = options;
@@ -2363,7 +2369,7 @@ export async function main(argv = process.argv.slice(2), env = process.env, log 
     target.eventLabel === config.labels.aiTriage?.name
   )
     return runLabeledAction(options, config.labels.aiTriage.name, () =>
-      triageIssue({ ...options, runAi: true, env })
+      triageIssue({ ...options, runAi: true, env, reportClean: reportsCleanIssue(target, config) })
     );
   if (target.action === 'labeled' && target.eventLabel === config.labels.learn?.name)
     return runLabeledAction(options, config.labels.learn.name, () =>
@@ -2371,7 +2377,7 @@ export async function main(argv = process.argv.slice(2), env = process.env, log 
     );
   return target.kind === 'pr'
     ? triagePullRequest({ ...options, env })
-    : triageIssue({ ...options, env });
+    : triageIssue({ ...options, env, reportClean: reportsCleanIssue(target, config) });
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
