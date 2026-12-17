@@ -246,6 +246,35 @@ test('risky changes are flagged for a maintainer or blocked', () => {
   ]);
 });
 
+test('authorship covers package manifests and copyright lines, not author keys in other files', () => {
+  const flagged = (filename, line) =>
+    ids(checkSensitive({ config, files: [file(filename, [line])] })).includes(
+      'authorship:maintainer'
+    );
+  for (const [filename, line] of [
+    ['package.json', '  "author": "someone",'],
+    ['package.json', '  "author": {'],
+    ['package.json', '  "contributors": ['],
+    ['packages/api/package.json', '  "maintainers": [{ "name": "someone" }],'],
+    ['extension/manifest.json', '  "author": "someone",'],
+    ['.claude-plugin/plugin.json', '  "author": {'],
+    ['.claude-plugin/marketplace.json', '      "author": {'],
+    ['LICENSE', 'Copyright (c) 2026 Someone'],
+    ['src/app.ts', '// © 2026 Someone'],
+    ['schema/event.schema.json', '  "description": "Copyright © Someone",'],
+  ]) {
+    assert.ok(flagged(filename, line), `${filename}: ${line}`);
+  }
+  for (const [filename, line] of [
+    ['schema/event.schema.json', '    "author": {'],
+    ['openapi.json', '  "contributors": ['],
+    ['test/api.test.ts', 'const pull = { "author": { "login": "someone" } };'],
+    ['src/my-package.json', '  "author": "someone",'],
+  ]) {
+    assert.ok(!flagged(filename, line), `${filename}: ${line}`);
+  }
+});
+
 test('identity trusts a maintainer only when that maintainer signed the commit', () => {
   const me = 'johnny4young';
   const commits = [

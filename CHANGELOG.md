@@ -4,6 +4,9 @@ All notable changes to Centinela are documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+- **Authorship false positive (`src/lib/checks.mjs`):** `"author"`, `"contributors"` and `"maintainers"` keys raise the `authorship` finding only in `package.json`, `manifest.json`, `plugin.json` and `marketplace.json`, so a JSON Schema property or an API payload no longer asks for a maintainer review. Copyright lines are still flagged in any file.
+
 ## [1.14.0] - 2026-12-17
 
 ### Added

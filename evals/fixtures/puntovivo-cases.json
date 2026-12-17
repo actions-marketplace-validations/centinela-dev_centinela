@@ -138,5 +138,62 @@
       "mustFind": ["go-http-default-client", "go-sql-concat", "ui-left-accent-bar"],
       "mustNotFind": ["tests"]
     }
+  },
+  {
+    "id": "authorship-json-schema-property",
+    "kind": "pr",
+    "title": "feat(schema): describe the event author",
+    "body": "## What\nUpdates metadata.\n## Why\nNeeded.\n## How to test\n1. Run npm test.",
+    "files": [
+      {
+        "filename": "schema/event.schema.json",
+        "status": "modified",
+        "additions": 1,
+        "deletions": 0,
+        "patch": "@@ -1,0 +1,1 @@\n+    \"author\": {\n"
+      }
+    ],
+    "expect": {
+      "mustFind": [],
+      "mustNotFind": ["authorship"]
+    }
+  },
+  {
+    "id": "authorship-package-manifest",
+    "kind": "pr",
+    "title": "chore(package): change the package author",
+    "body": "## What\nUpdates metadata.\n## Why\nNeeded.\n## How to test\n1. Run npm test.",
+    "files": [
+      {
+        "filename": "package.json",
+        "status": "modified",
+        "additions": 1,
+        "deletions": 0,
+        "patch": "@@ -1,0 +1,1 @@\n+  \"author\": { \"name\": \"Someone\" },\n"
+      }
+    ],
+    "expect": {
+      "mustFind": ["authorship"],
+      "mustNotFind": []
+    }
+  },
+  {
+    "id": "authorship-copyright-any-file",
+    "kind": "pr",
+    "title": "docs(schema): change the copyright notice",
+    "body": "## What\nUpdates metadata.\n## Why\nNeeded.\n## How to test\n1. Run npm test.",
+    "files": [
+      {
+        "filename": "schema/event.schema.json",
+        "status": "modified",
+        "additions": 1,
+        "deletions": 0,
+        "patch": "@@ -1,0 +1,1 @@\n+  \"description\": \"Copyright (c) 2026 Someone\",\n"
+      }
+    ],
+    "expect": {
+      "mustFind": ["authorship"],
+      "mustNotFind": []
+    }
   }
 ]
