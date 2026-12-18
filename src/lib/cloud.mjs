@@ -21,6 +21,16 @@ const RETRY_MS = 2_000;
 const MAX_RETRY_MS = 10_000;
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
+// Other 5xx answers, such as a misconfigured server, will not change on a second try.
+const TEMPORARY = new Set([408, 429, 502, 503, 504]);
+
+/** The wait a `Retry-After` header asks for, in seconds or as a date; 0 when absent or unreadable. */
+function askedMs(value) {
+  const seconds = Number(value);
+  const ms = value?.trim() && Number.isFinite(seconds) ? seconds * 1_000 : Date.parse(value) - Date.now();
+  return ms > 0 ? ms : 0;
+}
+
 /** Sends one event; a failure comes back with whether, and how soon, the server may accept it. */
 async function deliver(fetchImpl, endpoint, token, body) {
   let response;
@@ -29,8 +39,8 @@ async function deliver(fetchImpl, endpoint, token, body) {
       method: 'POST',
       headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
       body,
-      // A redirect would hand the token to another host.
-      redirect: 'error',
+      // A redirect would hand the token to another host; it comes back as an answer instead.
+      redirect: 'manual',
       signal: AbortSignal.timeout(10_000),
     });
   } catch (error) {
@@ -39,11 +49,11 @@ async function deliver(fetchImpl, endpoint, token, body) {
   if (response.ok) return null;
   const { error = '' } = (await response.json().catch(() => null)) ?? {};
   const reason = /^[a-z-]{1,40}$/.test(error) ? ` (${error})` : '';
-  const temporary = response.status === 429 || response.status >= 500;
-  const asked = Number(response.headers.get('retry-after')) * 1_000;
   return {
     error: new Error(`Centinela Cloud answered ${response.status}${reason}`),
-    retryMs: temporary ? Math.min(asked > 0 ? asked : RETRY_MS, MAX_RETRY_MS) : null,
+    retryMs: TEMPORARY.has(response.status)
+      ? Math.min(askedMs(response.headers.get('retry-after')) || RETRY_MS, MAX_RETRY_MS)
+      : null,
   };
 }
 

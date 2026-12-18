@@ -166,6 +166,19 @@ test('a run knows whether its config came from the default branch', () => {
     assert.equal(onDefault({ repository }, { GITHUB_REF: 'refs/heads/release/1.x' }), false);
     assert.equal(onDefault({ repository }), null);
     assert.equal(onDefault({ pull_request: { base: { ref: 'main' } } }), null);
+    // Reviews and their comments name the base like any pull request event.
+    for (const event of ['pull_request_review', 'pull_request_review_comment']) {
+      assert.equal(onDefault(against('main'), { GITHUB_EVENT_NAME: event }), true, event);
+      assert.equal(onDefault(against('release/1.x'), { GITHUB_EVENT_NAME: event }), false, event);
+    }
+    // A manual run reads the config of the branch it was started from.
+    const manual = { repository, inputs: { mode: 'review', number: '9' } };
+    assert.equal(onDefault(manual, { GITHUB_REF: 'refs/heads/main' }, { ref: 'c1' }), true);
+    assert.equal(onDefault(manual, { GITHUB_REF: 'refs/heads/release/1.x' }, { ref: 'c1' }), false);
+    // A missing or unreadable event never stops a review.
+    assert.equal(configOnDefaultBranch({ ref: 'b1' }, { GITHUB_EVENT_PATH: path.join(dir, 'none.json') }), null);
+    writeFileSync(file, '{');
+    assert.equal(configOnDefaultBranch({ ref: 'b1' }, { GITHUB_EVENT_PATH: file }), null);
     // Without a ref, as in the daily run, the config is read from the default branch.
     assert.equal(configOnDefaultBranch({ ref: null }, {}), true);
     assert.equal(configOnDefaultBranch({ ref: null, configFile: 'local.json' }, {}), null);

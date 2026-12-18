@@ -38,7 +38,7 @@ test('the cloud reporter posts the event with a token minted for Centinela Cloud
   assert.equal(post.method, 'POST');
   assert.equal(post.headers.authorization, 'Bearer signed-identity');
   assert.equal(post.body, '{"schema":1,"number":9}');
-  assert.equal(post.redirect, 'error');
+  assert.equal(post.redirect, 'manual');
   assert.ok(post.signal instanceof AbortSignal);
 });
 
@@ -87,8 +87,22 @@ test('the wait the server asks for is honored up to a limit', async () => {
   assert.deepEqual(waits, [5_000, 10_000]);
 });
 
-test('a refused event is not sent again', async () => {
-  for (const status of [400, 401, 403, 413, 422]) {
+test('the wait may be given as a date', async () => {
+  const at = new Date(Date.now() + 6_500).toUTCString();
+  const { report, waits } = flaky([unavailable({ 'retry-after': at })]);
+  await report({});
+  assert.equal(waits.length, 1);
+  assert.ok(waits[0] > 5_000 && waits[0] <= 6_500, String(waits[0]));
+});
+
+test('only an answer that may pass is sent again', async () => {
+  for (const status of [408, 429, 502, 503, 504]) {
+    const { report, posts } = flaky([Response.json({}, { status })]);
+    await report({});
+    assert.equal(posts().length, 2, String(status));
+  }
+  // A redirect is an answer too: it is never followed, and it will not change.
+  for (const status of [302, 400, 401, 403, 413, 422, 500, 501, 505]) {
     const { report, posts } = flaky([Response.json({}, { status })]);
     await assert.rejects(report({}), { message: `Centinela Cloud answered ${status}` });
     assert.equal(posts().length, 1, String(status));

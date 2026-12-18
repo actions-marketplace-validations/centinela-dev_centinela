@@ -406,11 +406,15 @@ export function parseTarget(argv, env) {
 export function configOnDefaultBranch({ ref, configFile }, env) {
   if (configFile) return null;
   if (!ref) return true;
-  const event = JSON.parse(readFileSync(env.GITHUB_EVENT_PATH, 'utf8'));
-  const base = event.pull_request?.base?.ref;
-  const branch = base ? `refs/heads/${base}` : env.GITHUB_REF;
-  const main = event.repository?.default_branch;
-  return branch && main ? branch === `refs/heads/${main}` : null;
+  try {
+    const event = JSON.parse(readFileSync(env.GITHUB_EVENT_PATH, 'utf8'));
+    const base = event.pull_request?.base?.ref;
+    const branch = base ? `refs/heads/${base}` : env.GITHUB_REF;
+    const main = event.repository?.default_branch;
+    return branch && main ? branch === `refs/heads/${main}` : null;
+  } catch {
+    return null;
+  }
 }
 
 export function shouldSkip({
