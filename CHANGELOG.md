@@ -4,8 +4,11 @@ All notable changes to Centinela are documented in this file.
 
 ## [Unreleased]
 
+## [1.15.0] - 2026-12-18
+
 ### Added
 - **Default branch in run events (`src/lib/run-event.mjs`):** the optional `defaultBranch` field says whether the project config came from the repository's default branch, so a consumer can tell a run on a release branch apart. It never names the branch.
+- **Event policy for public repositories (`src/cli-doctor.mjs`, `src/cli-init.mjs`, READMEs):** GitHub blocks `pull_request_target` in public repositories unless an Actions policy allows it, and a blocked run ends in `startup_failure` with no logs. Both READMEs explain how to allow it for the Centinela workflow only, with a ready-to-run `gh api` command. `centinela init` and `examples/centinela.yml` point to that section. `centinela doctor` adds an `event-policy` check that, through read-only `gh api` calls, warns when a public repository has no active policy allowing the event, when a policy leaves out an event the workflow uses, or when the latest run ended in `startup_failure`; it warns instead of passing when it cannot read the policies. New `--repo owner/name` and `--offline` flags.
 
 ### Fixed
 - **Glob matching (`src/lib/core.mjs`):** `{a,b}` alternation (nested too) now matches in every configured path glob (`paths.*`, `size.ignore`, rule `paths` / `exclude`, `ai.pathInstructions`); it was treated as literal text, so such a glob never matched a file. A glob with more than 4 brace groups or 16 options, or an unclosed `{`, keeps its braces literal, and `[` / `]` stay literal so route paths like `app/[id]/page.tsx` still match. Adjacent `*` collapse into one, which removes a backtracking blow-up. Review comment paths harvested into learnings escape `{` and `}` (`escapeGlob`), and `\{` / `\}` match a literal brace.
