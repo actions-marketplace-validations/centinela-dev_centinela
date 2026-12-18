@@ -62,6 +62,7 @@ test('workflowEvents reads block, flow and scalar triggers and ignores comments'
   assert.deepEqual(workflowEvents('on: [pull_request_target, issues]\n'), ['pull_request_target', 'issues']);
   assert.deepEqual(workflowEvents('"on": pull_request\n'), ['pull_request']);
   assert.deepEqual(workflowEvents('on:\n  # pull_request_target:\n  pull_request:\n'), ['pull_request']);
+  assert.deepEqual(workflowEvents("on:\n  schedule:\n  - cron: '0 9 * * *'\n  issues:\n"), ['schedule', 'issues'], 'a list under an event is not an event');
 });
 
 test('policyCoversWorkflow follows include, exclude, globs and ~ALL', () => {
@@ -71,6 +72,8 @@ test('policyCoversWorkflow follows include, exclude, globs and ~ALL', () => {
   assert.equal(policyCoversWorkflow(at(['.github/workflows/*.yml']), REL), true);
   assert.equal(policyCoversWorkflow(at(['.github/workflows/other.yml']), REL), false);
   assert.equal(policyCoversWorkflow(at([], [REL]), REL), false, 'exclude wins');
+  assert.equal(policyCoversWorkflow(at(['.github/workflows/{centinela,other}.yml']), REL), true, 'braces');
+  assert.equal(policyCoversWorkflow(at(['.github/workflows/[cx]entinela.yml']), REL), true, 'brackets');
 });
 
 test('event-policy skips workflows without pull_request_target and passes private repositories', () => {
@@ -98,12 +101,31 @@ test('event-policy warns when no policy allows the event or a policy leaves out 
   assert.match(narrow.detail, /policy "Org" does not list `schedule`/);
 });
 
-test('event-policy warns when the latest completed run ended in startup_failure, and not for an older one', () => {
-  const runs = workflow_runs => run(withPolicies([policy()], { [RUNS]: { workflow_runs } }));
-  const blocked = runs([{ status: 'in_progress' }, { status: 'completed', conclusion: 'startup_failure', created_at: '2026-12-17T19:51:56Z' }]);
+test('event-policy flags a latest startup_failure run as a warning, or as a note once a policy allows the event', () => {
+  const failed = [{ status: 'in_progress' }, { status: 'completed', conclusion: 'startup_failure', created_at: '2026-12-17T19:51:56Z' }];
+  const blocked = run(withPolicies([], { [RUNS]: { workflow_runs: failed } }));
   assert.equal(blocked.status, 'warn');
-  assert.match(blocked.detail, /latest pull_request_target run \(2026-12-17\) ended in startup_failure/);
-  assert.equal(runs([{ status: 'completed', conclusion: 'success' }, { status: 'completed', conclusion: 'startup_failure' }]).status, 'ok');
+  assert.match(blocked.detail, /latest pull_request_target run \(2026-12-17\) ended in startup_failure, which may mean GitHub blocked it/);
+  const fixed = run(withPolicies([policy()], { [RUNS]: { workflow_runs: failed } }));
+  assert.equal(fixed.status, 'ok', fixed.detail);
+  assert.match(fixed.detail, /ended in startup_failure; if GitHub blocked it, edit the pull request description to start a new run/);
+  const older = run(withPolicies([policy()], { [RUNS]: { workflow_runs: [{ status: 'completed', conclusion: 'success' }, failed[1]] } }));
+  assert.doesNotMatch(older.detail, /startup_failure/);
+});
+
+test('event-policy survives unexpected policy shapes and prints policy names safely', () => {
+  for (const [routes, pattern] of [
+    [withPolicies([{ id: 9, name: 'Org rule', enforcement: 'active' }], { [`${REPO}/actions/policies/9`]: null }), /could not read policy "Org rule" \(unexpected response\)/],
+    [withPolicies([policy({ conditions: { workflow_path: { include: [REL], exclude: 'x' } }, rules: 'x' })]), /no active Actions policy allows/],
+    [{ ...publicRepo, [POLICIES]: { policies: 'x' } }, /unexpected Actions policies response from o\/r/],
+  ]) {
+    const result = run(routes);
+    assert.equal(result.status, 'warn', result.detail);
+    assert.match(result.detail, pattern);
+  }
+  const forged = run(withPolicies([policy({ name: 'x\n✔ event-policy: ok\u001b[2K' })]));
+  assert.doesNotMatch(forged.detail, /[\n\u001b]/);
+  assert.match(forged.detail, /policy "x\\n✔ event-policy: ok\\u001b\[2K" allows/);
 });
 
 test('event-policy never passes when it cannot verify the repository, the policies or the runs', () => {
@@ -166,6 +188,7 @@ test('init points pull_request_target workflows to the event policy section and 
       const logs = [];
       runInitCli([`--dir=${dir}`, `--mode=${mode}`], msg => logs.push(msg));
       assert.equal(logs.some(msg => msg.includes(EVENT_POLICY_WARNING)), expected, `${mode} warning`);
+      assert.equal(logs.at(-1), 'Pass --write to write these files.', `${mode} ends with the --write hint`);
     }
     const example = await readFile(new URL('../examples/centinela.yml', import.meta.url), 'utf8');
     assert.ok(example.includes(EVENT_POLICY_DOCS));

@@ -324,10 +324,12 @@ export function runInitCli(argv = process.argv.slice(2), log = console.log) {
     extendsRef: values.extends ?? null,
     schedule: Boolean(values.schedule),
   });
+  const policyWarning = /^\s+pull_request_target:/m.test(plan.workflow) ? `\n${EVENT_POLICY_WARNING}` : null;
   if (!write) {
     log(`Detected stack packs: ${plan.packs.join(', ') || 'none'}`);
     log('\n--- .github/centinela.json ---\n' + JSON.stringify(plan.config, null, 2));
     log('\n--- .github/workflows/centinela.yml ---\n' + plan.workflow);
+    if (policyWarning) log(policyWarning);
     log('Pass --write to write these files.');
   } else {
     mkdirSync(path.join(dir, '.github/workflows'), { recursive: true });
@@ -337,8 +339,8 @@ export function runInitCli(argv = process.argv.slice(2), log = console.log) {
     );
     writeFileSync(path.join(dir, '.github/workflows/centinela.yml'), plan.workflow);
     log(`Wrote .github/centinela.json and .github/workflows/centinela.yml (${plan.packs.join(', ') || 'generic'})`);
+    if (policyWarning) log(policyWarning);
   }
-  if (/^\s+pull_request_target:/m.test(plan.workflow)) log(`\n${EVENT_POLICY_WARNING}`);
   return plan;
 }
 

@@ -9,7 +9,6 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { parseConfig, resolveConfig } from './lib/config.mjs';
-import { globToRegExp } from './lib/core.mjs';
 import { invalidProviderSetting, resolveProvider } from './lib/providers.mjs';
 
 const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
@@ -176,12 +175,16 @@ export function workflowEvents(text = '') {
   }
   const events = [];
   let indent = null;
+  let list = null;
   for (const line of lines.slice(idx + 1)) {
     if (!line.trim()) continue;
     const lead = line.search(/\S/);
-    if (lead === 0 && !line.startsWith('-')) break;
+    const item = line.trim().startsWith('-');
+    if (lead === 0 && !item) break;
     indent ??= lead;
-    const match = lead === indent && line.trim().match(/^(?:-\s*)?([^\s:]+)/);
+    list ??= item;
+    // In a block map, a `- ` line at the keys' indent belongs to the event above it.
+    const match = lead === indent && item === list && line.trim().match(/^(?:-\s*)?([^\s:]+)/);
     if (match) events.push(unquote(match[1]));
   }
   return events;
@@ -193,9 +196,10 @@ const REPO_PATTERN = /^[A-Za-z0-9-]+\/(?!\.\.?$)[A-Za-z0-9._-]+$/;
 export function policyCoversWorkflow(policy, rel) {
   const condition = policy?.conditions?.workflow_path;
   if (!condition) return true;
-  const matches = glob => glob === '~ALL' || globToRegExp(String(glob)).test(rel);
-  if ((condition.exclude ?? []).some(matches)) return false;
-  const include = condition.include ?? [];
+  const matches = glob => glob === '~ALL' || path.posix.matchesGlob(rel, String(glob));
+  const exclude = Array.isArray(condition.exclude) ? condition.exclude : [];
+  const include = Array.isArray(condition.include) ? condition.include : [];
+  if (exclude.some(matches)) return false;
   return include.length === 0 || include.some(matches);
 }
 
@@ -238,9 +242,19 @@ export function checkEventPolicy({ workflow, gh }) {
 
   const problems = [];
   const allowedBy = [];
+  // JSON quoting keeps API-supplied names on one line, without terminal escapes.
+  const label = policy => JSON.stringify(String(policy.name ?? policy.id));
+  let list = null;
   try {
-    const list = gh('repos/{owner}/{repo}/actions/policies?per_page=100');
-    if (!Array.isArray(list?.policies)) throw new Error('unexpected Actions policies response');
+    list = gh('repos/{owner}/{repo}/actions/policies?per_page=100');
+  } catch (error) {
+    problems.push(
+      `could not read the Actions policies of ${repo} (${ghFailure(error)}; reading them needs admin access), so whether pull_request_target is allowed is unknown`
+    );
+  }
+  if (list && !Array.isArray(list.policies)) {
+    problems.push(`unexpected Actions policies response from ${repo}, so whether pull_request_target is allowed is unknown`);
+  } else if (list) {
     if (list.total_count > list.policies.length) {
       problems.push(`read ${list.policies.length} of ${list.total_count} Actions policies, so whether another one restricts ${workflow.rel} is unknown`);
     }
@@ -252,22 +266,25 @@ export function checkEventPolicy({ workflow, gh }) {
         try {
           policy = gh(`repos/{owner}/{repo}/actions/policies/${encodeURIComponent(String(summary.id))}`);
         } catch (error) {
-          unreadable.push(`"${summary.name ?? summary.id}" (${ghFailure(error)})`);
+          unreadable.push(`${label(summary)} (${ghFailure(error)})`);
+          continue;
+        }
+        if (!policy || typeof policy !== 'object') {
+          unreadable.push(`${label(summary)} (unexpected response)`);
           continue;
         }
       }
       if (!policyCoversWorkflow(policy, workflow.rel)) continue;
-      const allowLists = (policy.rules ?? [])
+      const allowLists = (Array.isArray(policy.rules) ? policy.rules : [])
         .filter(rule => rule?.type === 'restrict_action_events')
         .map(rule => rule.parameters?.allowed_events)
         .filter(Array.isArray);
       if (!allowLists.length) continue;
-      const label = `"${policy.name ?? policy.id}"`;
-      if (allowLists.every(allowed => allowed.includes('pull_request_target'))) allowedBy.push(label);
+      if (allowLists.every(allowed => allowed.includes('pull_request_target'))) allowedBy.push(label(policy));
       const missing = events.filter(event => allowLists.some(allowed => !allowed.includes(event)));
       if (missing.length) {
         problems.push(
-          `policy ${label} does not list ${missing.map(event => `\`${event}\``).join(', ')}, so those runs of ${workflow.rel} are blocked too (it must list every event the workflow uses)`
+          `policy ${label(policy)} does not list ${missing.map(event => `\`${event}\``).join(', ')}, so those runs of ${workflow.rel} are blocked too (it must list every event the workflow uses)`
         );
       }
     }
@@ -275,10 +292,6 @@ export function checkEventPolicy({ workflow, gh }) {
     else if (!allowedBy.length) {
       problems.push(`${repo} is public and no active Actions policy allows pull_request_target for ${workflow.rel}, so GitHub blocks pull request reviews`);
     }
-  } catch (error) {
-    problems.push(
-      `could not read the Actions policies of ${repo} (${ghFailure(error)}; reading them needs admin access), so whether pull_request_target is allowed is unknown`
-    );
   }
 
   let runsNote = '';
@@ -287,9 +300,10 @@ export function checkEventPolicy({ workflow, gh }) {
     const runs = gh(`repos/{owner}/{repo}/actions/workflows/${file}/runs?event=pull_request_target&per_page=20`)?.workflow_runs ?? [];
     const latest = runs.find(run => run?.status === 'completed');
     if (latest?.conclusion === 'startup_failure') {
-      problems.push(
-        `the latest pull_request_target run (${String(latest.created_at ?? '').slice(0, 10)}) ended in startup_failure, which is how a blocked event shows up`
-      );
+      const when = `latest pull_request_target run (${String(latest.created_at ?? '').slice(0, 10)}) ended in startup_failure`;
+      // Once a policy allows the event, only a new run shows whether the old failure was the block.
+      if (problems.length) problems.push(`the ${when}, which may mean GitHub blocked it`);
+      else runsNote = ` The ${when}; if GitHub blocked it, edit the pull request description to start a new run.`;
     }
   } catch (error) {
     // 404 means the workflow is not on the default branch yet, so there are no runs to read.
