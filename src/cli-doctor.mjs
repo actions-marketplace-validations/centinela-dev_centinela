@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * Local environment and repository diagnostics CLI:
- *   centinela doctor [--dir .] [--config <path>] [--json]
+ *   centinela doctor [--dir .] [--config <path>] [--repo owner/name] [--offline] [--json]
  */
 import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
@@ -14,11 +14,17 @@ import { invalidProviderSetting, resolveProvider } from './lib/providers.mjs';
 const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
 
 export const DOCTOR_USAGE = `Usage:
-  centinela doctor [--dir .] [--config <path>] [--json]`;
+  centinela doctor [--dir .] [--config <path>] [--repo owner/name] [--offline] [--json]`;
+
+export const EVENT_POLICY_DOCS =
+  'https://github.com/centinela-dev/centinela#public-repositories-allow-pull_request_target';
+const GH_TIMEOUT_MS = 10000;
 
 const DOCTOR_CLI_OPTIONS = {
   dir: { type: 'string' },
   config: { type: 'string' },
+  repo: { type: 'string' },
+  offline: { type: 'boolean', default: false },
   json: { type: 'boolean', default: false },
   help: { type: 'boolean', short: 'h', default: false },
 };
@@ -97,21 +103,23 @@ function checkWorkflowFile({ root, config }) {
         break;
       }
     } catch (error) {
-      return { name: 'workflow', status: 'fail', detail: `could not inspect ${name}: ${error.message}` };
+      return { check: { name: 'workflow', status: 'fail', detail: `could not inspect ${name}: ${error.message}` } };
     }
   }
   if (!wfPath) {
     return {
-      name: 'workflow',
-      status: 'warn',
-      detail: 'No .github/workflows/centinela.yml found (run `centinela init --write` to scaffold one).',
+      check: {
+        name: 'workflow',
+        status: 'warn',
+        detail: 'No .github/workflows/centinela.yml found (run `centinela init --write` to scaffold one).',
+      },
     };
   }
   let rawText;
   try {
     rawText = readFileSync(wfPath, 'utf8');
   } catch (error) {
-    return { name: 'workflow', status: 'fail', detail: `could not read workflow: ${error.message}` };
+    return { check: { name: 'workflow', status: 'fail', detail: `could not read workflow: ${error.message}` } };
   }
   const text = stripYamlComments(rawText);
   const rel = path.relative(root, wfPath).split(path.sep).join('/');
@@ -143,14 +151,217 @@ function checkWorkflowFile({ root, config }) {
       warnings.push('`rules.astGrep` is configured but workflow does not pass `ast-grep: \'true\'`');
     }
   }
+  const workflow = { rel, text };
   if (errors.length) {
-    return { name: 'workflow', status: 'fail', detail: `${rel}: ${[...errors, ...warnings].join('; ')}` };
+    return { workflow, check: { name: 'workflow', status: 'fail', detail: `${rel}: ${[...errors, ...warnings].join('; ')}` } };
   }
   if (warnings.length) {
-    return { name: 'workflow', status: 'warn', detail: `${rel}: ${warnings.join('; ')}` };
+    return { workflow, check: { name: 'workflow', status: 'warn', detail: `${rel}: ${warnings.join('; ')}` } };
   }
-  return { name: 'workflow', status: 'ok', detail: `${rel} looks aligned with config.` };
+  return { workflow, check: { name: 'workflow', status: 'ok', detail: `${rel} looks aligned with config.` } };
 }
+
+/** Splits a YAML flow collection body on top-level commas only. */
+function splitFlow(body) {
+  const parts = [];
+  let depth = 0;
+  let current = '';
+  for (const ch of body) {
+    if (ch === '[' || ch === '{') depth++;
+    else if (ch === ']' || ch === '}') depth--;
+    if (ch === ',' && depth === 0) {
+      parts.push(current);
+      current = '';
+    } else current += ch;
+  }
+  parts.push(current);
+  return parts;
+}
+
+/** Lists the trigger events of a workflow's `on:` key (scalar, flow list/map, or block map/list). */
+export function workflowEvents(text = '') {
+  const lines = stripYamlComments(text).split(/\r?\n/);
+  const onKey = /^(?:on|"on"|'on')\s*:/;
+  const idx = lines.findIndex(line => onKey.test(line));
+  if (idx === -1) return [];
+  const unquote = value => value.trim().replace(/^['"]|['"]$/g, '');
+  const inline = lines[idx].replace(onKey, '').trim();
+  if (inline) {
+    const body = /^[[{]/.test(inline) ? inline.slice(1, -1) : inline;
+    return [...new Set(splitFlow(body).map(part => unquote(part.split(':')[0])).filter(Boolean))];
+  }
+  const events = [];
+  let indent = null;
+  for (const line of lines.slice(idx + 1)) {
+    if (!line.trim()) continue;
+    const lead = line.match(/^\s*/)[0].length;
+    if (lead === 0) break;
+    indent ??= lead;
+    if (lead !== indent) continue;
+    const match = line.trim().match(/^(?:-\s*)?([^\s:]+)/);
+    if (match) events.push(unquote(match[1]));
+  }
+  return [...new Set(events)];
+}
+
+/** Parses a GitHub remote URL (https, ssh:// or scp-like) into `{ host, repo }`. */
+export function parseGitHubRemote(url = '') {
+  const raw = String(url).trim();
+  const scp = raw.match(/^[^@\s/]+@([^:/\s]+):([^/\s]+)\/([^/\s]+?)(?:\.git)?\/?$/);
+  if (scp) return { host: scp[1], repo: `${scp[2]}/${scp[3]}` };
+  if (!/^[a-z+]+:\/\//i.test(raw)) return null;
+  try {
+    const parsed = new URL(raw);
+    const parts = parsed.pathname.replace(/^\/|\/$/g, '').replace(/\.git$/, '').split('/');
+    if (parts.length !== 2 || parts.some(part => !part)) return null;
+    return { host: parsed.hostname, repo: parts.join('/') };
+  } catch {
+    return null;
+  }
+}
+
+function globToRegExp(glob) {
+  let re = '';
+  for (let i = 0; i < glob.length; i++) {
+    const ch = glob[i];
+    if (ch === '*' && glob[i + 1] === '*') {
+      if (glob[i + 2] === '/') {
+        re += '(?:.*/)?';
+        i += 2;
+      } else {
+        re += '.*';
+        i += 1;
+      }
+    } else if (ch === '*') re += '[^/]*';
+    else if (ch === '?') re += '[^/]';
+    else re += ch.replace(/[.+^${}()|[\]\\]/g, '\\$&');
+  }
+  return new RegExp(`^${re}$`);
+}
+
+/** True when a policy's `workflow_path` condition applies to the workflow file (empty include means every workflow). */
+export function policyCoversWorkflow(policy, rel) {
+  const condition = policy?.conditions?.workflow_path;
+  if (!condition) return true;
+  const matches = glob => glob === '~ALL' || globToRegExp(String(glob)).test(rel);
+  if ((condition.exclude ?? []).some(matches)) return false;
+  const include = condition.include ?? [];
+  return include.length === 0 || include.some(matches);
+}
+
+function ghFailure(error) {
+  if (error?.code === 'ENOENT') return '`gh` is not installed';
+  const stderr = String(error?.stderr ?? '');
+  const http = stderr.match(/HTTP (\d{3})/);
+  if (http) return `GitHub answered HTTP ${http[1]}`;
+  if (/auth login|not logged/i.test(stderr)) return '`gh` is not signed in';
+  return '`gh api` failed';
+}
+
+/**
+ * Public repositories block `pull_request_target` unless an Actions policy allows it; a blocked run ends in
+ * `startup_failure` with no logs. Never reports a pass it could not verify.
+ */
+export function checkEventPolicy({ workflow, repo, gh }) {
+  const name = 'event-policy';
+  const events = workflowEvents(workflow?.text ?? '');
+  if (!events.includes('pull_request_target')) return null;
+  const see = `See ${EVENT_POLICY_DOCS}`;
+  if (!repo) {
+    return {
+      name,
+      status: 'warn',
+      detail: `could not tell which GitHub repository this is; pass --repo owner/name to check whether GitHub blocks pull_request_target. ${see}`,
+    };
+  }
+  let meta;
+  try {
+    meta = gh(`repos/${repo}`);
+  } catch (error) {
+    return {
+      name,
+      status: 'warn',
+      detail: `could not read ${repo} (${ghFailure(error)}), so whether GitHub blocks pull_request_target is unknown. ${see}`,
+    };
+  }
+  if (meta?.visibility !== 'public') {
+    return {
+      name,
+      status: 'ok',
+      detail: `${repo} is ${meta?.visibility ?? 'private'}; GitHub blocks pull_request_target by default only in public repositories.`,
+    };
+  }
+
+  const problems = [];
+  const allowedBy = [];
+  let policies = null;
+  try {
+    policies = gh(`repos/${repo}/actions/policies?per_page=100`)?.policies ?? [];
+  } catch (error) {
+    problems.push(
+      `could not read the Actions policies of ${repo} (${ghFailure(error)}; reading them needs admin access), so whether pull_request_target is allowed is unknown`
+    );
+  }
+  if (policies) {
+    const unreadable = [];
+    const covering = [];
+    for (const policy of policies.filter(p => p?.enforcement === 'active')) {
+      let full = policy;
+      if (!Array.isArray(policy.rules)) {
+        try {
+          full = gh(`repos/${repo}/actions/policies/${policy.id}`);
+        } catch {
+          unreadable.push(`"${policy.name ?? policy.id}"`);
+          continue;
+        }
+      }
+      if (policyCoversWorkflow(full, workflow.rel)) covering.push(full);
+    }
+    for (const policy of covering) {
+      const rule = (policy.rules ?? []).find(r => r?.type === 'restrict_action_events');
+      const allowed = rule?.parameters?.allowed_events;
+      if (!Array.isArray(allowed)) continue;
+      if (allowed.includes('pull_request_target')) allowedBy.push(`"${policy.name}"`);
+      const missing = events.filter(event => !allowed.includes(event));
+      if (missing.length) {
+        problems.push(
+          `policy "${policy.name}" does not list ${missing.map(e => `\`${e}\``).join(', ')}, so those runs of ${workflow.rel} are blocked too (it must list every event the workflow uses)`
+        );
+      }
+    }
+    if (!allowedBy.length) {
+      problems.push(
+        unreadable.length
+          ? `could not read policy ${unreadable.join(', ')}, and no other active policy allows pull_request_target for ${workflow.rel}`
+          : `${repo} is public and no active Actions policy allows pull_request_target for ${workflow.rel}, so GitHub blocks pull request reviews`
+      );
+    }
+  }
+
+  let runsNote = '';
+  try {
+    const file = workflow.rel.split('/').pop();
+    const runs = gh(`repos/${repo}/actions/workflows/${file}/runs?event=pull_request_target&per_page=20`)?.workflow_runs ?? [];
+    const latest = runs.find(run => run?.status === 'completed');
+    if (latest?.conclusion === 'startup_failure') {
+      problems.push(
+        `the latest pull_request_target run (${String(latest.created_at ?? '').slice(0, 10)}) ended in startup_failure, which is how a blocked event shows up`
+      );
+    }
+  } catch (error) {
+    // 404 means the workflow is not on the default branch yet, so there are no runs to read.
+    if (!/HTTP 404/.test(String(error?.stderr ?? ''))) runsNote = ` Recent runs not checked (${ghFailure(error)}).`;
+  }
+
+  if (problems.length) return { name, status: 'warn', detail: `${problems.join('; ')}. ${see}` };
+  return {
+    name,
+    status: 'ok',
+    detail: `${repo} is public and policy ${allowedBy.join(', ')} allows pull_request_target for ${workflow.rel}.${runsNote}`,
+  };
+}
+
+
 
 /**
  * Runs deterministic diagnostics for a repository and local environment without reading or printing secrets.
@@ -161,6 +372,8 @@ export function diagnoseRepo({
   env = process.env,
   nodeVersion = process.versions.node,
   execImpl = defaultExec,
+  repo = null,
+  offline = false,
 } = {}) {
   const checks = [];
   const runExec = (bin, args, opts = {}) => execImpl(bin, args, { env, ...opts });
@@ -325,7 +538,25 @@ export function diagnoseRepo({
   }
 
   // 7. Workflow alignment check.
-  checks.push(checkWorkflowFile({ root: repoRoot, config }));
+  const { check: workflowCheck, workflow } = checkWorkflowFile({ root: repoRoot, config });
+  checks.push(workflowCheck);
+
+  // 8. Event policy for pull_request_target (read-only GitHub API calls through `gh`).
+  if (workflow && !offline) {
+    let target = null;
+    if (repo) {
+      target = { host: null, repo };
+    } else {
+      const remote = probeBinary('git', ['remote', 'get-url', 'origin'], (bin, args) =>
+        runExec(bin, args, { cwd: repoRoot })
+      );
+      if (remote.ok) target = parseGitHubRemote(remote.output);
+    }
+    const hostArgs = target?.host && target.host !== 'github.com' ? ['--hostname', target.host] : [];
+    const gh = apiPath => JSON.parse(runExec('gh', ['api', ...hostArgs, apiPath], { timeout: GH_TIMEOUT_MS }));
+    const policyCheck = checkEventPolicy({ workflow, repo: target?.repo ?? null, gh });
+    if (policyCheck) checks.push(policyCheck);
+  }
 
   const ok = checks.every(c => c.status !== 'fail');
   return { version: pkg.version, ok, checks };
@@ -367,9 +598,14 @@ export function runDoctorCli(argv = process.argv.slice(2), log = console.log, ex
     log(DOCTOR_USAGE);
     return 0;
   }
+  if (values.repo !== undefined && !/^[\w.-]+\/[\w.-]+$/.test(values.repo)) {
+    throw new Error(`centinela doctor: invalid --repo "${values.repo}" (expected owner/name)`);
+  }
   const report = diagnoseRepo({
     dir: values.dir || '.',
     configFile: values.config ?? null,
+    repo: values.repo ?? null,
+    offline: Boolean(values.offline),
     ...extra,
   });
   log(formatDoctorReport(report, Boolean(values.json)));

@@ -9,8 +9,11 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFi
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
+import { EVENT_POLICY_DOCS } from './cli-doctor.mjs';
 import { resolveConfig } from './lib/config.mjs';
 import { detectPacks } from './lib/packs.mjs';
+
+export const EVENT_POLICY_WARNING = `Public repositories: GitHub blocks pull_request_target unless an Actions policy allows it (Settings > Actions > Policies). Run \`centinela doctor\` after pushing the workflow. See ${EVENT_POLICY_DOCS}`;
 
 export const SCHEMA_URL =
   'https://raw.githubusercontent.com/centinela-dev/centinela/v1/schema/centinela.schema.json';
@@ -109,8 +112,12 @@ function buildWorkflow({ mode = 'external', provider = 'auto', schedule = false 
   const scheduleBlock = schedule
     ? `  schedule:\n    - cron: '23 9 * * *'\n`
     : '';
+  const policyComment =
+    prEvent === 'pull_request_target'
+      ? `\n# Public repositories need an Actions policy that allows pull_request_target:\n# ${EVENT_POLICY_DOCS}\n`
+      : '';
   const triggerBlock = `name: Centinela
-
+${policyComment}
 on:
   ${prEvent}:
     types: [opened, reopened, synchronize, edited, ready_for_review, labeled, unlabeled]
@@ -331,6 +338,7 @@ export function runInitCli(argv = process.argv.slice(2), log = console.log) {
     writeFileSync(path.join(dir, '.github/workflows/centinela.yml'), plan.workflow);
     log(`Wrote .github/centinela.json and .github/workflows/centinela.yml (${plan.packs.join(', ') || 'generic'})`);
   }
+  if (/^\s+pull_request_target:/m.test(plan.workflow)) log(`\n${EVENT_POLICY_WARNING}`);
   return plan;
 }
 

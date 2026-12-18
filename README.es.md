@@ -89,7 +89,7 @@ npx github:centinela-dev/centinela review --staged --format prompt
 
 También puede instalarlo globalmente (`npm i -g github:centinela-dev/centinela`) para ejecutar `centinela init`, `centinela doctor` y `centinela review` directamente.
 
-Ejecute `centinela doctor` para diagnosticar versión de Node, configuración, credenciales BYOK locales, binarios `typos`/`ast-grep` y alineación del workflow. Ejecute `centinela review` localmente antes de abrir un PR (`--staged` lee solo el índice de git, `--base main` compara contra una rama, `--ai` activa revisión con IA BYOK y `--format prompt` genera un prompt estructurado para agentes como Claude Code, Cursor o Antigravity).
+Ejecute `centinela doctor` para diagnosticar versión de Node, configuración, credenciales BYOK locales, binarios `typos`/`ast-grep`, alineación del workflow y, en repositorios públicos, la [política de eventos](#repositorios-públicos-permitir-pull_request_target) (solo lectura con `gh`; `--offline` la omite). Ejecute `centinela review` localmente antes de abrir un PR (`--staged` lee solo el índice de git, `--base main` compara contra una rama, `--ai` activa revisión con IA BYOK y `--format prompt` genera un prompt estructurado para agentes como Claude Code, Cursor o Antigravity).
 
 Use `--mode team` para repositorios privados o internos (genera un workflow más seguro con `pull_request`), `--mode external` para contribuciones externas o `--mode all` para ambos. Agregue `--schedule` si desea recordatorios diarios. Con `pull_request`, el workflow se lee de la rama de la pull request, así que `team` confía en que ningún autor del mismo repositorio lo edite.
 
@@ -109,6 +109,28 @@ O configúrelo manualmente:
 4. Después de la primera ejecución, marque el estado `centinela` como chequeo obligatorio en las reglas de la rama.
 
 Con `mode: "external"` (por defecto), las contribuciones de mantenedores se omiten salvo que lleven la etiqueta `triage`. Use `"mode": "team"` o `"mode": "all"` para revisar automáticamente las PRs internas del equipo (con `pullRequest.relaxForTeam: true`, las faltas de plantilla o capturas bajan a sugerencia para miembros con permiso `write+`). Los borradores y los bots siempre se omiten.
+
+### Repositorios públicos: permitir pull_request_target
+
+GitHub bloquea `pull_request_target` en repositorios públicos salvo que una política de Actions lo permita. Una ejecución bloqueada termina en `startup_failure`, sin jobs ni logs, y no se puede volver a ejecutar, así que las pull requests no reciben revisión. Los repositorios privados no se ven afectados.
+
+Permítalo solo para el workflow de Centinela en **Settings → Actions → Policies**, o ejecute esto con acceso de administrador al repositorio:
+
+```bash
+gh api -X POST repos/OWNER/REPO/actions/policies --input - <<'JSON'
+{
+  "name": "Allow Centinela events",
+  "enforcement": "active",
+  "conditions": { "workflow_path": { "include": [".github/workflows/centinela.yml"], "exclude": [] } },
+  "rules": [{ "type": "restrict_action_events", "parameters": { "allowed_events": [
+    "pull_request_target", "issues", "issue_comment", "pull_request_review_comment",
+    "pull_request_review", "schedule", "workflow_dispatch"
+  ] } }]
+}
+JSON
+```
+
+La política es una lista de permitidos para ese archivo: debe incluir todos los eventos que usa el workflow, o esas ejecuciones también se bloquean. Las organizaciones también pueden tener sus propias políticas. `centinela doctor` revisa la política y las últimas ejecuciones. Después de una ejecución bloqueada, edite la descripción de la pull request para iniciar una nueva.
 
 ## Configuración
 

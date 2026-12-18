@@ -2,6 +2,8 @@ name: Centinela
 
 # Copy to .github/workflows/centinela.yml. pull_request_target runs this file
 # from the base branch with a write token: never add a checkout of PR code here.
+# Public repositories also need an Actions policy that allows it:
+# https://github.com/centinela-dev/centinela#public-repositories-allow-pull_request_target
 on:
   pull_request_target:
     types: [opened, reopened, synchronize, edited, ready_for_review, labeled, unlabeled]

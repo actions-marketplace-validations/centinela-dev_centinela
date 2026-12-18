@@ -98,7 +98,7 @@ npx github:centinela-dev/centinela review --staged --format prompt
 
 Or install globally (`npm i -g github:centinela-dev/centinela`) to run `centinela init`, `centinela doctor`, and `centinela review` directly.
 
-Run `centinela doctor` to verify Node version, config schema, local BYOK credentials, `typos`/`ast-grep` binaries, and workflow alignment. Run `centinela review` locally before opening a PR (`--staged` reads directly from the git index, `--base main` diffs against a branch, `--ai` enables BYOK AI review, and `--format prompt` outputs a structured prompt for coding agents such as Claude Code, Cursor or Antigravity).
+Run `centinela doctor` to verify Node version, config schema, local BYOK credentials, `typos`/`ast-grep` binaries, workflow alignment, and, in public repositories, the [event policy](#public-repositories-allow-pull_request_target) (read-only through `gh`; `--offline` skips it). Run `centinela review` locally before opening a PR (`--staged` reads directly from the git index, `--base main` diffs against a branch, `--ai` enables BYOK AI review, and `--format prompt` outputs a structured prompt for coding agents such as Claude Code, Cursor or Antigravity).
 
 Use `--mode team` for private/internal repositories (generates a safer `pull_request` workflow), `--mode external` for outside-contributor triage, or `--mode all` for both. Add `--schedule` if you also want daily stale reminders and backfill. With `pull_request`, the workflow file comes from the pull request branch, so `team` trusts every same-repo author not to edit it.
 
@@ -118,6 +118,28 @@ Or set it up manually:
 4. After the first run, make the `centinela` status a required check in the branch rules.
 
 In default `mode: "external"`, maintainer contributions are skipped unless they carry the `triage` label. Set `"mode": "team"` or `"mode": "all"` to review internal team PRs automatically (with `pullRequest.relaxForTeam: true` relaxing missing template/screenshot blockers to suggestions for verified `write+` team members). Drafts and bots are always skipped.
+
+### Public repositories: allow pull_request_target
+
+GitHub blocks `pull_request_target` in public repositories unless an Actions policy allows it. A blocked run ends in `startup_failure` with no jobs or logs and cannot be rerun, so pull requests get no review. Private repositories are not affected.
+
+Allow it only for the Centinela workflow in **Settings → Actions → Policies**, or run this with admin access to the repository:
+
+```bash
+gh api -X POST repos/OWNER/REPO/actions/policies --input - <<'JSON'
+{
+  "name": "Allow Centinela events",
+  "enforcement": "active",
+  "conditions": { "workflow_path": { "include": [".github/workflows/centinela.yml"], "exclude": [] } },
+  "rules": [{ "type": "restrict_action_events", "parameters": { "allowed_events": [
+    "pull_request_target", "issues", "issue_comment", "pull_request_review_comment",
+    "pull_request_review", "schedule", "workflow_dispatch"
+  ] } }]
+}
+JSON
+```
+
+The policy is an allowlist for that file: it must list every event the workflow uses, or those runs are blocked too. Organizations can have their own policies as well. `centinela doctor` checks the policy and the latest runs. After a blocked run, edit the pull request description to start a new one.
 
 ## Configuration
 
