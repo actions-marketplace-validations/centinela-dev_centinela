@@ -4,8 +4,16 @@ All notable changes to Centinela are documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+- **Glob budget fails closed (`src/lib/core.mjs`):** a glob over the `*` budget no longer turns its `*` and `?` into literal text, which silently stopped a broad `paths.sensitive` glob from matching and skipped the maintainer gate. Such a glob now uses a linear matcher with its wildcards, brace alternation and escapes intact, so it stays correct and cannot backtrack. Stars are counted per brace alternative (the largest one) instead of summed, so `{a*,b*,c*,d*}` stays on the RegExp path.
+- **Glob matching (`src/lib/core.mjs`):** `{a,b}` alternation (nested too) now matches in every configured path glob (`paths.*`, `size.ignore`, rule `paths` / `exclude`, `ai.pathInstructions`); it was treated as literal text, so such a glob never matched a file. `[` / `]` stay literal so route paths like `app/[id]/page.tsx` still match, and an unclosed `{` or a single-option `{a}` stays literal. A backslash makes the next character literal, and review comment paths harvested into learnings are escaped with `escapeGlob`, so a file name with `*`, `?`, `{`, `}` or `\` matches only itself.
+- **Glob matching cannot stall or fail open (`src/lib/core.mjs`):** every glob runs on a linear matcher instead of a backtracking RegExp, so no glob (many `*`, repeated `**/` segments, many brace groups) can stall a run, and no star or brace budget can turn wildcards or `{a,b}` into literal text, which would stop a broad `paths.sensitive` glob from matching and skip the maintainer gate. `*`, `**` and `?` also span newlines in file names, so `secrets/**` cannot be bypassed with one. `globToRegExp` now returns an object with `test(file)` instead of a RegExp.
+
+## [1.15.0] - 2026-12-18
+
 ### Added
 - **Default branch in run events (`src/lib/run-event.mjs`):** the optional `defaultBranch` field says whether the project config came from the repository's default branch, so a consumer can tell a run on a release branch apart. It never names the branch.
+- **Event policy for public repositories (`src/cli-doctor.mjs`, `src/cli-init.mjs`, READMEs):** GitHub blocks `pull_request_target` in public repositories unless an Actions policy allows it, and a blocked run ends in `startup_failure` with no logs. Both READMEs explain how to allow it for the Centinela workflow only, with a ready-to-run `gh api` command. `centinela init` and `examples/centinela.yml` point to that section. `centinela doctor` adds an `event-policy` check that, through read-only `gh api` calls, warns when a public repository has no active policy allowing the event, when a policy leaves out an event the workflow uses, or when the latest run ended in `startup_failure`; it warns instead of passing when it cannot read the policies. New `--repo owner/name` and `--offline` flags.
 
 ### Fixed
 - **Run event delivery (`src/lib/cloud.mjs`):** an event the server could not take (no answer, `408`, `429`, `502`, `503` or `504`) is sent up to three times, waiting what the server asks for, and not retrying when it asks for more than 10 seconds. During an outage only the first event of a run waits between tries; the rest get one attempt each until the server answers.

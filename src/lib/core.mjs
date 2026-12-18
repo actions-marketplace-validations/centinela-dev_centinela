@@ -6,23 +6,122 @@ const FIRST_TIMERS = new Set(['FIRST_TIME_CONTRIBUTOR', 'FIRST_TIMER']);
 /** Whether GitHub's author association marks a first contribution to the repository. */
 export const isFirstTimer = association => FIRST_TIMERS.has(association);
 
-export function globToRegExp(glob) {
-  let source = '';
-  for (let i = 0; i < glob.length; i++) {
-    const char = glob[i];
-    if (char === '*' && glob[i + 1] === '*') {
-      const slash = glob[i + 2] === '/';
-      source += slash ? '(?:.*/)?' : '.*';
-      i += slash ? 2 : 1;
-    } else if (char === '*') {
-      source += '[^/]*';
-    } else if (char === '?') {
-      source += '[^/]';
-    } else {
-      source += char.replace(/[.+^${}()|[\]\\]/g, '\\$&');
+const isEscape = (text, i) => text[i] === '\\' && i + 1 < text.length;
+const runEnd = (glob, from) => {
+  let end = from;
+  while ((glob[end] === '*' || glob[end] === '?') && !(end > from && glob.startsWith('**/', end))) end++;
+  return end;
+};
+
+/** Index of the `}` closing the `{` at `open`, or -1. */
+function closingBrace(glob, open) {
+  let depth = 0;
+  for (let i = open; i < glob.length; i++) {
+    if (isEscape(glob, i)) i++;
+    else if (glob[i] === '{') depth++;
+    else if (glob[i] === '}' && --depth === 0) return i;
+  }
+  return -1;
+}
+
+/** Comma-separated alternatives of a brace body, ignoring commas inside nested braces. */
+function alternatives(body) {
+  const parts = [];
+  let depth = 0;
+  let from = 0;
+  for (let i = 0; i < body.length; i++) {
+    if (isEscape(body, i)) i++;
+    else if (body[i] === '{') depth++;
+    else if (body[i] === '}') depth--;
+    else if (body[i] === ',' && depth === 0) {
+      parts.push(body.slice(from, i));
+      from = i + 1;
     }
   }
-  return new RegExp(`^${source}$`);
+  parts.push(body.slice(from));
+  return parts;
+}
+
+/** Escapes a real file name so it matches only itself: no wildcard, alternation or escape survives. */
+export const escapeGlob = name => name.replace(/[*?{}\\]/g, '\\$&');
+
+/** Tokens of a glob: literal characters, `one`, `star`, `deep`, `dirs` and `{ options }` for `{a,b}`. */
+function tokenize(glob) {
+  const tokens = [];
+  for (let i = 0; i < glob.length; i++) {
+    const char = glob[i];
+    if (char === '*' && glob[i + 1] === '*' && glob[i + 2] === '/') {
+      tokens.push('dirs');
+      i += 2;
+    } else if (char === '*' || char === '?') {
+      const end = runEnd(glob, i);
+      for (; i < end; i++) {
+        if (glob[i] === '?') tokens.push('one');
+        else if (glob[i + 1] === '*' && i + 1 < end) {
+          tokens.push('deep');
+          i++;
+        } else tokens.push('star');
+      }
+      i = end - 1;
+    } else if (isEscape(glob, i)) {
+      tokens.push(glob[++i]);
+    } else if (char === '{' && closingBrace(glob, i) > 0) {
+      const end = closingBrace(glob, i);
+      const options = alternatives(glob.slice(i + 1, end));
+      if (options.length > 1) {
+        tokens.push({ options: options.map(tokenize) });
+        i = end;
+      } else tokens.push(char);
+    } else {
+      tokens.push(char);
+    }
+  }
+  return tokens;
+}
+
+/** Positions reachable from the `from` set after `tokens`, in O(tokens x length) with no backtracking. */
+function advance(tokens, file, from) {
+  const n = file.length;
+  let at = from;
+  for (const token of tokens) {
+    let out = new Uint8Array(n + 1);
+    if (typeof token === 'object') {
+      for (const option of token.options) {
+        const reached = advance(option, file, at);
+        for (let j = 0; j <= n; j++) out[j] |= reached[j];
+      }
+    } else if (token === 'star' || token === 'deep') {
+      for (let j = 0; j <= n; j++) out[j] = at[j] || (j > 0 && out[j - 1] && (token === 'deep' || file[j - 1] !== '/'));
+    } else if (token === 'dirs') {
+      let seen = 0;
+      for (let j = 0; j <= n; j++) {
+        out[j] = at[j] || (j > 0 && file[j - 1] === '/' && seen);
+        seen ||= at[j];
+      }
+    } else {
+      for (let j = 0; j < n; j++) {
+        if (at[j] && (token === 'one' ? file[j] !== '/' : file[j] === token)) out[j + 1] = 1;
+      }
+    }
+    at = out;
+  }
+  return at;
+}
+
+/**
+ * Glob to a matcher with `test(file)`: `*`, `**`, `?` and `{a,b}` alternation (nested too); a backslash makes the
+ * next character literal. Unclosed braces and `{a}` stay literal. It never backtracks, so no glob can stall a run
+ * or lose its wildcards, and `*` and `**` also span newlines in file names.
+ */
+export function globToRegExp(glob) {
+  const tokens = tokenize(glob);
+  return {
+    test(file) {
+      const start = new Uint8Array(file.length + 1);
+      start[0] = 1;
+      return advance(tokens, file, start)[file.length] === 1;
+    },
+  };
 }
 
 export function matcher(globs = []) {

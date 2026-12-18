@@ -21,6 +21,8 @@ import {
   fingerprint,
   markerFor,
   matcher,
+  globToRegExp,
+  escapeGlob,
   parseMarker,
   readMarker,
   reviewKey,
@@ -91,6 +93,114 @@ test('glob matcher handles ** and * segments', () => {
   assert.ok(is('scripts/triage.test.mjs'));
   assert.ok(is('LICENSE.md'));
   assert.ok(!is('apps/web/vite.config.ts'));
+});
+
+test('glob matcher expands {a,b} alternation, nested and with ** segments', () => {
+  const is = matcher(['**/*.{ts,tsx}', 'src/{api,{web,cli}}/**', 'docs/{a}.md', 'lib/{x,y.js', 'dup/{*,*}.js']);
+  assert.ok(is('src/app/view.tsx'));
+  assert.ok(is('view.ts'));
+  assert.ok(!is('view.js'));
+  assert.ok(is('src/api/a/b.js'));
+  assert.ok(is('src/cli/b.js'));
+  assert.ok(!is('src/db/b.js'));
+  assert.ok(is('docs/{a}.md'));
+  assert.ok(!is('docs/a.md'));
+  assert.ok(is('lib/{x,y.js'));
+  assert.ok(is('dup/any.js'));
+  assert.ok(!matcher(['a/{b,}/c.js'])('a/c.js'));
+  assert.ok(matcher(['a/{b,}/c.js'])('a/b/c.js'));
+});
+
+test('glob matcher keeps brackets literal so framework route paths still match', () => {
+  const is = matcher(['app/[locale]/**', 'pages/[id].tsx', 'file[!-_].txt']);
+  assert.ok(is('app/[locale]/page.tsx'));
+  assert.ok(!is('app/l/page.tsx'));
+  assert.ok(is('pages/[id].tsx'));
+  assert.ok(!is('pages/i.tsx'));
+  assert.ok(is('file[!-_].txt'));
+  assert.ok(!is('fileA.txt'));
+});
+
+test('glob matcher stays fast on nested brace and star input', () => {
+  const started = Date.now();
+  assert.equal(globToRegExp('{*,*}'.repeat(20) + 'x').test('a'.repeat(28)), false);
+  assert.equal(globToRegExp('{*,*a}'.repeat(4) + 'x').test('a'.repeat(28)), false);
+  assert.equal(globToRegExp('*'.repeat(30) + 'x').test('a'.repeat(40)), false);
+  assert.ok(Date.now() - started < 1000);
+  assert.ok(globToRegExp('{a,b}'.repeat(5)).test('abbab') && !globToRegExp('{a,b}'.repeat(5)).test('{a,b}{a,b}{a,b}{a,b}{a,b}'));
+});
+
+test('glob matcher stays fast on mixed star and question-mark runs', () => {
+  const inputs = ['a'.repeat(28), 'a/'.repeat(14), 'a'.repeat(100)];
+  const globs = ['*?'.repeat(20), '?*'.repeat(20), '**?'.repeat(15), '?**'.repeat(15), '*a?**'.repeat(8), '***'.repeat(10), '*a'.repeat(12)];
+  const started = Date.now();
+  for (const glob of globs) for (const input of inputs) globToRegExp(`${glob}x`).test(input);
+  assert.ok(Date.now() - started < 1000);
+  const is = matcher(['a?*c.js', 'a/**?/z', '?**.md', 'a***b']);
+  assert.ok(is('abxc.js') && !is('ac.js') && !is('a/c.js'));
+  assert.ok(is('a/b/c/z') && is('x/y.md') && is('a/x/b') && !is('/.md'));
+});
+
+test('glob over the star budget keeps its wildcards active', () => {
+  const sensitive = '**/*a*b*c*d*e*f*g*h*.env';
+  assert.ok(matcher([sensitive])('src/xaxbxcxdxexfxgxh.env'));
+  assert.ok(matcher([sensitive])('x/y/a1b2c3d4e5f6g7h8.env'));
+  assert.ok(!matcher([sensitive])('src/abcdefgh.json'));
+  assert.ok(matcher(['*a*a*a*a*a*a*a*b?'])('xaxaxaxaxaxaxaxbz'));
+  assert.ok(!matcher(['*a*a*a*a*a*a*a*b?'])('a/a/a/a/a/a/a/bz'));
+  assert.ok(matcher(['src/**/*a*a*a*a*a*a*a*.js'])('src/lib/deep/qaaaaaaaq.js'));
+  assert.ok(matcher(['src/*a*a*a*a*a*a*a*.js'])('src/aaaaaaa.js') && !matcher(['src/*a*a*a*a*a*a*a*.js'])('src/a/aaaaaa.js'));
+});
+
+test('glob over the star budget still expands braces and honors escapes', () => {
+  const is = matcher(['{api,web}/*a*b*c*d*e*f*g*.ts', `${escapeGlob('x*y')}/*a*a*a*a*a*a*a*`]);
+  assert.ok(is('api/1a2b3c4d5e6f7g8.ts') && is('web/abcdefg.ts'));
+  assert.ok(!is('db/abcdefg.ts'));
+  assert.ok(is('x*y/aaaaaaa') && !is('xzy/aaaaaaa'));
+});
+
+test('glob keeps brace alternation active however many groups and options it has', () => {
+  const many = matcher(['{a,b}/{c,d}/{e,f}/*x*x*x*x*x*x*x', '{a*,b*,c*,d*}/{e*,f*,g*,h*}.js', '{a,b,c,d,e}{a,b,c,d,e}{a,b,c,d,e}.ts']);
+  assert.ok(many('a/c/e/xxxxxxx') && many('b/d/f/1x2x3x4x5x6x7x'));
+  assert.ok(!many('a/c/g/xxxxxxx') && !many('a/c/e/xxxxxx'));
+  assert.ok(many('a1/h2.js') && many('d/e.js') && !many('x/e.js'));
+  assert.ok(many('abc.ts') && !many('abf.ts'));
+  const wide = matcher(['{a*,b*,c*,d*}/**/*.{ts,tsx}']);
+  assert.ok(wide('b1/x/y/z.tsx') && !wide('e1/x.ts'));
+});
+
+test('glob stays fast on repeated ** segments and many stars', () => {
+  const started = Date.now();
+  assert.equal(globToRegExp('**/a/'.repeat(8) + 'b').test('a/'.repeat(60) + 'c'), false);
+  assert.equal(globToRegExp('*a*a*a*a*a*ax').test('a'.repeat(120)), false);
+  assert.ok(globToRegExp('**/a/'.repeat(8) + 'b').test('a/'.repeat(60) + 'b'));
+  assert.ok(globToRegExp('*a*a*a*a*a*ax').test('a'.repeat(120) + 'x'));
+  assert.ok(Date.now() - started < 1000);
+});
+
+test('glob wildcards span newlines in file names so a sensitive glob cannot be bypassed', () => {
+  const is = matcher(['secrets/**', 'keys/*', 'a?b', 'conf/**/*.env']);
+  assert.ok(is('secrets/a\nb') && is('secrets/x/a\nb/c'));
+  assert.ok(is('keys/a\nb') && is('a\nb') && is('conf/a\nb/c.env'));
+  assert.ok(!is('keys/a\nb/c'));
+});
+
+test('glob over the star budget stays linear on adversarial input', () => {
+  const started = Date.now();
+  const inputs = ['a'.repeat(200), 'a/'.repeat(100), `${'a'.repeat(300)}b`];
+  const globs = ['*a'.repeat(40) + 'x', '**/*a'.repeat(20) + 'x', '*?'.repeat(40) + 'x', '{a*,*a}'.repeat(2) + '*a'.repeat(8) + 'x'];
+  for (const glob of globs) for (const input of inputs) assert.equal(globToRegExp(glob).test(input), false);
+  assert.ok(globToRegExp('*a'.repeat(40)).test('a'.repeat(200)));
+  assert.ok(Date.now() - started < 1000);
+});
+
+test('glob matcher treats escaped characters as literal text', () => {
+  const is = matcher([`src/${escapeGlob('{a,b}')}/**`, escapeGlob('a/*b?/c\\d.ts'), 'x\\y*']);
+  assert.ok(is('src/{a,b}/x.js'));
+  assert.ok(!is('src/a/x.js'));
+  assert.ok(is('a/*b?/c\\d.ts'));
+  assert.ok(!is('a/xbz/c\\d.ts') && !is('a/*b?/cd.ts') && !is('a/*b?/c/d.ts'));
+  assert.ok(is('xyzzy') && !is('x\\y'));
 });
 
 test('added lines keep their line numbers in the new file', () => {
