@@ -49,6 +49,10 @@
     },
     "number": { "type": "integer", "minimum": 1 },
     "headSha": { "type": ["string", "null"], "pattern": "^[a-f0-9]{7,64}$" },
+    "defaultBranch": {
+      "type": ["boolean", "null"],
+      "description": "Whether the project config came from the repository's default branch; null when unknown. Absent before 1.15.0."
+    },
     "engine": {
       "type": "object",
       "additionalProperties": false,

@@ -45,7 +45,15 @@ const SUSPICIOUS = [
   },
 ];
 const LIFECYCLE = /"(pre|post)?install"\s*:|"prepare"\s*:|"prepublish(Only)?"\s*:/;
-const AUTHORSHIP = /"(author|contributors|maintainers)"\s*:|copyright\s*(\(c\)|©)|©\s*\d{4}/i;
+const COPYRIGHT = /copyright\s*(\(c\)|©)|©\s*\d{4}/i;
+// Elsewhere these keys are ordinary data, such as a JSON Schema property or an API payload.
+const AUTHOR_KEY = /"(author|contributors|maintainers)"\s*:/i;
+const AUTHOR_MANIFEST = matcher([
+  '**/package.json',
+  '**/manifest.json',
+  '**/plugin.json',
+  '**/marketplace.json',
+]);
 const OBFUSCATION_EXEMPT = matcher([
   '**/package-lock.json',
   '**/pnpm-lock.yaml',
@@ -243,11 +251,12 @@ export function checkSensitive(ctx) {
     }
     const lines = addedLines(file.patch);
     const isManifest = file.filename === 'package.json' || file.filename.endsWith('/package.json');
+    const hasAuthorKeys = AUTHOR_MANIFEST(file.filename);
     for (const { line, text } of lines) {
       if (isManifest && LIFECYCLE.test(text)) {
         results.push(finding('lifecycle-script', 'maintainer', {}, { file: file.filename, line }));
       }
-      if (AUTHORSHIP.test(text)) {
+      if (COPYRIGHT.test(text) || (hasAuthorKeys && AUTHOR_KEY.test(text))) {
         results.push(finding('authorship', 'maintainer', {}, { file: file.filename, line }));
       }
       for (const rule of SUSPICIOUS) {
