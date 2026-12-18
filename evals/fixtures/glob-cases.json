@@ -1,0 +1,71 @@
+[
+  {
+    "id": "glob-brace-ui-paths-need-screenshots",
+    "kind": "pr",
+    "number": 1,
+    "config": {
+      "paths": { "ui": ["src/**/*.{tsx,vue}"] }
+    },
+    "title": "feat(orders): show the supplier column",
+    "body": "## What\nAdds a column.\n## Why\nSuppliers need it.\n## How to test\n1. Open orders.",
+    "files": [
+      {
+        "filename": "src/orders/Table.vue",
+        "status": "modified",
+        "additions": 4,
+        "deletions": 0,
+        "patch": "@@ -1,0 +1,1 @@\n+<td>supplier</td>\n"
+      }
+    ],
+    "expect": {
+      "mustFind": ["screenshots"],
+      "mustNotFind": ["title"]
+    }
+  },
+  {
+    "id": "glob-brace-ui-paths-ignore-other-extensions",
+    "kind": "pr",
+    "number": 2,
+    "config": {
+      "paths": { "ui": ["src/**/*.{tsx,vue}"] }
+    },
+    "title": "feat(orders): export the supplier list",
+    "body": "## What\nAdds an export.\n## Why\nSuppliers need it.\n## How to test\n1. Run the export.",
+    "files": [
+      {
+        "filename": "src/orders/export.js",
+        "status": "modified",
+        "additions": 4,
+        "deletions": 0,
+        "patch": "@@ -1,0 +1,1 @@\n+export const rows = [];\n"
+      }
+    ],
+    "expect": {
+      "mustFind": [],
+      "mustNotFind": ["screenshots"]
+    }
+  },
+  {
+    "id": "glob-bracket-route-ui-paths-need-screenshots",
+    "kind": "pr",
+    "number": 3,
+    "config": {
+      "paths": { "ui": ["views/[locale]/page.html"] }
+    },
+    "title": "feat(pages): add the localized page",
+    "body": "## What\nAdds a page.\n## Why\nThe flow needs it.\n## How to test\n1. Open the page.",
+    "files": [
+      {
+        "filename": "views/[locale]/page.html",
+        "status": "added",
+        "additions": 4,
+        "deletions": 0,
+        "patch": "@@ -0,0 +1,1 @@\n+<main></main>\n"
+      }
+    ],
+    "expect": {
+      "mustFind": ["screenshots"],
+      "mustNotFind": ["title"]
+    }
+  }
+]

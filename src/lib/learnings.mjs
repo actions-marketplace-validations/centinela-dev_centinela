@@ -1,4 +1,4 @@
-import { matcher, sha256 } from './core.mjs';
+import { escapeGlob, matcher, sha256 } from './core.mjs';
 import { parseRemoteRef } from './config.mjs';
 
 export const EMPTY_LEARNINGS = {
@@ -422,6 +422,12 @@ function safeJsonFence(value) {
   const json = JSON.stringify(value, null, 2);
   const fence = json.includes('```') ? '````' : '```';
   return `${fence}json\n${json}\n${fence}`;
+}
+
+/** The directory of a reviewed file as a glob, with the real name escaped. */
+function commentPathGlob(file) {
+  const slash = file.lastIndexOf('/');
+  return slash < 0 ? escapeGlob(file) : `${escapeGlob(file.slice(0, slash))}/**`;
 }
 
 function isSafeGlob(value) {
@@ -1433,7 +1439,7 @@ export function planLearningUpdates({
       : (signals.maintainerComments ?? []).map(c => ({
           id: LEARNING_ID(`${c.path ?? ''}:${c.body}`),
           rule: c.body.replace(/\s+/g, ' ').slice(0, 220),
-          paths: c.path ? [c.path.replace(/\/[^/]+$/, '/**')] : [],
+          paths: c.path ? [commentPathGlob(c.path)] : [],
           category: 'convention',
           severity: 'maintainer',
           origin: { repo: repoShort, pr: c.pr },

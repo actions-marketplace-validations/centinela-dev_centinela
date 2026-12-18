@@ -4,6 +4,9 @@ All notable changes to Centinela are documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+- **Glob matching (`src/lib/core.mjs`):** `{a,b}` alternation (nested too) now matches in every configured path glob (`paths.*`, `size.ignore`, rule `paths` / `exclude`, `ai.pathInstructions`); it was treated as literal text, so such a glob never matched a file. A glob with more than 4 brace groups, 16 options or 6 `*` runs, or an unclosed `{`, keeps those characters literal, and `[` / `]` stay literal so route paths like `app/[id]/page.tsx` still match. Adjacent `*` and `?` merge into one quantifier, which removes a backtracking blow-up. A backslash makes the next character literal, and review comment paths harvested into learnings are escaped with `escapeGlob`, so a file name with `*`, `?`, `{`, `}` or `\` matches only itself.
+
 ## [1.15.0] - 2026-12-18
 
 ### Added

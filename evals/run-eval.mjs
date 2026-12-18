@@ -132,6 +132,7 @@ export function evaluateCase(entry) {
 const DEFAULT_FIXTURES = [
   path.join(here, 'fixtures/puntovivo-cases.json'),
   path.join(here, 'fixtures/regression-learning-cases.json'),
+  path.join(here, 'fixtures/glob-cases.json'),
 ];
 
 export function runSuite(fixturePath = DEFAULT_FIXTURES) {

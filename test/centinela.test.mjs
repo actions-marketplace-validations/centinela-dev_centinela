@@ -21,6 +21,8 @@ import {
   fingerprint,
   markerFor,
   matcher,
+  globToRegExp,
+  escapeGlob,
   parseMarker,
   readMarker,
   reviewKey,
@@ -91,6 +93,61 @@ test('glob matcher handles ** and * segments', () => {
   assert.ok(is('scripts/triage.test.mjs'));
   assert.ok(is('LICENSE.md'));
   assert.ok(!is('apps/web/vite.config.ts'));
+});
+
+test('glob matcher expands {a,b} alternation, nested and with ** segments', () => {
+  const is = matcher(['**/*.{ts,tsx}', 'src/{api,{web,cli}}/**', 'docs/{a}.md', 'lib/{x,y.js', 'dup/{*,*}.js']);
+  assert.ok(is('src/app/view.tsx'));
+  assert.ok(is('view.ts'));
+  assert.ok(!is('view.js'));
+  assert.ok(is('src/api/a/b.js'));
+  assert.ok(is('src/cli/b.js'));
+  assert.ok(!is('src/db/b.js'));
+  assert.ok(is('docs/{a}.md'));
+  assert.ok(!is('docs/a.md'));
+  assert.ok(is('lib/{x,y.js'));
+  assert.ok(is('dup/any.js'));
+  assert.ok(!matcher(['a/{b,}/c.js'])('a/c.js'));
+  assert.ok(matcher(['a/{b,}/c.js'])('a/b/c.js'));
+});
+
+test('glob matcher keeps brackets literal so framework route paths still match', () => {
+  const is = matcher(['app/[locale]/**', 'pages/[id].tsx', 'file[!-_].txt']);
+  assert.ok(is('app/[locale]/page.tsx'));
+  assert.ok(!is('app/l/page.tsx'));
+  assert.ok(is('pages/[id].tsx'));
+  assert.ok(!is('pages/i.tsx'));
+  assert.ok(is('file[!-_].txt'));
+  assert.ok(!is('fileA.txt'));
+});
+
+test('glob matcher stays fast on nested brace and star input', () => {
+  const started = Date.now();
+  assert.equal(globToRegExp('{*,*}'.repeat(20) + 'x').test('a'.repeat(28)), false);
+  assert.equal(globToRegExp('{*,*a}'.repeat(4) + 'x').test('a'.repeat(28)), false);
+  assert.equal(globToRegExp('*'.repeat(30) + 'x').test('a'.repeat(40)), false);
+  assert.ok(Date.now() - started < 1000);
+  assert.ok(globToRegExp('{a,b}'.repeat(5)).test('{a,b}{a,b}{a,b}{a,b}{a,b}'));
+});
+
+test('glob matcher stays fast on mixed star and question-mark runs', () => {
+  const inputs = ['a'.repeat(28), 'a/'.repeat(14), 'a'.repeat(100)];
+  const globs = ['*?'.repeat(20), '?*'.repeat(20), '**?'.repeat(15), '?**'.repeat(15), '*a?**'.repeat(8), '***'.repeat(10), '*a'.repeat(12)];
+  const started = Date.now();
+  for (const glob of globs) for (const input of inputs) globToRegExp(`${glob}x`).test(input);
+  assert.ok(Date.now() - started < 1000);
+  const is = matcher(['a?*c.js', 'a/**?/z', '?**.md', 'a***b']);
+  assert.ok(is('abxc.js') && !is('ac.js') && !is('a/c.js'));
+  assert.ok(is('a/b/c/z') && is('x/y.md') && is('a/x/b') && !is('/.md'));
+});
+
+test('glob matcher treats escaped characters as literal text', () => {
+  const is = matcher([`src/${escapeGlob('{a,b}')}/**`, escapeGlob('a/*b?/c\\d.ts'), 'x\\y*']);
+  assert.ok(is('src/{a,b}/x.js'));
+  assert.ok(!is('src/a/x.js'));
+  assert.ok(is('a/*b?/c\\d.ts'));
+  assert.ok(!is('a/xbz/c\\d.ts') && !is('a/*b?/cd.ts') && !is('a/*b?/c/d.ts'));
+  assert.ok(is('xyzzy') && !is('x\\y'));
 });
 
 test('added lines keep their line numbers in the new file', () => {
