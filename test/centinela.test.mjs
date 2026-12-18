@@ -127,7 +127,7 @@ test('glob matcher stays fast on nested brace and star input', () => {
   assert.equal(globToRegExp('{*,*a}'.repeat(4) + 'x').test('a'.repeat(28)), false);
   assert.equal(globToRegExp('*'.repeat(30) + 'x').test('a'.repeat(40)), false);
   assert.ok(Date.now() - started < 1000);
-  assert.ok(globToRegExp('{a,b}'.repeat(5)).test('{a,b}{a,b}{a,b}{a,b}{a,b}'));
+  assert.ok(globToRegExp('{a,b}'.repeat(5)).test('abbab') && !globToRegExp('{a,b}'.repeat(5)).test('{a,b}{a,b}{a,b}{a,b}{a,b}'));
 });
 
 test('glob matcher stays fast on mixed star and question-mark runs', () => {
@@ -159,13 +159,30 @@ test('glob over the star budget still expands braces and honors escapes', () => 
   assert.ok(is('x*y/aaaaaaa') && !is('xzy/aaaaaaa'));
 });
 
-test('glob counts stars per brace alternative, not across them', () => {
-  const glob = globToRegExp('{a*,b*,c*,d*}/{e*,f*,g*,h*}.js');
-  assert.ok(glob instanceof RegExp);
-  assert.ok(glob.test('a1/h2.js') && glob.test('d/e.js') && !glob.test('x/e.js'));
+test('glob keeps brace alternation active however many groups and options it has', () => {
+  const many = matcher(['{a,b}/{c,d}/{e,f}/*x*x*x*x*x*x*x', '{a*,b*,c*,d*}/{e*,f*,g*,h*}.js', '{a,b,c,d,e}{a,b,c,d,e}{a,b,c,d,e}.ts']);
+  assert.ok(many('a/c/e/xxxxxxx') && many('b/d/f/1x2x3x4x5x6x7x'));
+  assert.ok(!many('a/c/g/xxxxxxx') && !many('a/c/e/xxxxxx'));
+  assert.ok(many('a1/h2.js') && many('d/e.js') && !many('x/e.js'));
+  assert.ok(many('abc.ts') && !many('abf.ts'));
   const wide = matcher(['{a*,b*,c*,d*}/**/*.{ts,tsx}']);
   assert.ok(wide('b1/x/y/z.tsx') && !wide('e1/x.ts'));
-  assert.ok(globToRegExp('{a*,b*,c*,d*,e*,f*,g*,h*}x') instanceof RegExp);
+});
+
+test('glob stays fast on repeated ** segments and many stars', () => {
+  const started = Date.now();
+  assert.equal(globToRegExp('**/a/'.repeat(8) + 'b').test('a/'.repeat(60) + 'c'), false);
+  assert.equal(globToRegExp('*a*a*a*a*a*ax').test('a'.repeat(120)), false);
+  assert.ok(globToRegExp('**/a/'.repeat(8) + 'b').test('a/'.repeat(60) + 'b'));
+  assert.ok(globToRegExp('*a*a*a*a*a*ax').test('a'.repeat(120) + 'x'));
+  assert.ok(Date.now() - started < 1000);
+});
+
+test('glob wildcards span newlines in file names so a sensitive glob cannot be bypassed', () => {
+  const is = matcher(['secrets/**', 'keys/*', 'a?b', 'conf/**/*.env']);
+  assert.ok(is('secrets/a\nb') && is('secrets/x/a\nb/c'));
+  assert.ok(is('keys/a\nb') && is('a\nb') && is('conf/a\nb/c.env'));
+  assert.ok(!is('keys/a\nb/c'));
 });
 
 test('glob over the star budget stays linear on adversarial input', () => {

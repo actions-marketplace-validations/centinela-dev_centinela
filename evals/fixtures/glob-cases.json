@@ -117,5 +117,55 @@
       "mustFind": [],
       "mustNotFind": ["sensitive-paths"]
     }
+  },
+  {
+    "id": "glob-many-brace-groups-sensitive-path-still-gated",
+    "kind": "pr",
+    "number": 6,
+    "config": {
+      "paths": {
+        "sensitive": ["{a,b}/{c,d}/{e,f}/*x*x*x*x*x*x*x"]
+      }
+    },
+    "title": "chore(config): rotate the service settings",
+    "body": "## What\nUpdates settings.\n## Why\nRotation is due.\n## How to test\n1. Run the service.",
+    "files": [
+      {
+        "filename": "a/c/e/xxxxxxx",
+        "status": "modified",
+        "additions": 1,
+        "deletions": 0,
+        "patch": "@@ -1,0 +1,1 @@\n+KEY=value\n"
+      }
+    ],
+    "expect": {
+      "mustFind": ["sensitive-paths"],
+      "mustNotFind": []
+    }
+  },
+  {
+    "id": "glob-sensitive-path-with-newline-still-gated",
+    "kind": "pr",
+    "number": 7,
+    "config": {
+      "paths": {
+        "sensitive": ["secrets/**"]
+      }
+    },
+    "title": "chore(config): rotate the service settings",
+    "body": "## What\nUpdates settings.\n## Why\nRotation is due.\n## How to test\n1. Run the service.",
+    "files": [
+      {
+        "filename": "secrets/a\nb",
+        "status": "modified",
+        "additions": 1,
+        "deletions": 0,
+        "patch": "@@ -1,0 +1,1 @@\n+KEY=value\n"
+      }
+    ],
+    "expect": {
+      "mustFind": ["sensitive-paths"],
+      "mustNotFind": []
+    }
   }
 ]
