@@ -130,10 +130,24 @@ test('glob matcher stays fast on nested brace and star input', () => {
   assert.ok(globToRegExp('{a,b}'.repeat(5)).test('{a,b}{a,b}{a,b}{a,b}{a,b}'));
 });
 
-test('glob matcher treats escaped braces as literal text', () => {
-  const is = matcher([`src/${escapeGlob('{a,b}')}/**`]);
+test('glob matcher stays fast on mixed star and question-mark runs', () => {
+  const inputs = ['a'.repeat(28), 'a/'.repeat(14), 'a'.repeat(100)];
+  const globs = ['*?'.repeat(20), '?*'.repeat(20), '**?'.repeat(15), '?**'.repeat(15), '*a?**'.repeat(8), '***'.repeat(10), '*a'.repeat(12)];
+  const started = Date.now();
+  for (const glob of globs) for (const input of inputs) globToRegExp(`${glob}x`).test(input);
+  assert.ok(Date.now() - started < 1000);
+  const is = matcher(['a?*c.js', 'a/**?/z', '?**.md', 'a***b']);
+  assert.ok(is('abxc.js') && !is('ac.js') && !is('a/c.js'));
+  assert.ok(is('a/b/c/z') && is('x/y.md') && is('a/x/b') && !is('/.md'));
+});
+
+test('glob matcher treats escaped characters as literal text', () => {
+  const is = matcher([`src/${escapeGlob('{a,b}')}/**`, escapeGlob('a/*b?/c\\d.ts'), 'x\\y*']);
   assert.ok(is('src/{a,b}/x.js'));
   assert.ok(!is('src/a/x.js'));
+  assert.ok(is('a/*b?/c\\d.ts'));
+  assert.ok(!is('a/xbz/c\\d.ts') && !is('a/*b?/cd.ts') && !is('a/*b?/c/d.ts'));
+  assert.ok(is('xyzzy') && !is('x\\y'));
 });
 
 test('added lines keep their line numbers in the new file', () => {

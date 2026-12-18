@@ -556,12 +556,12 @@ test('self-learning planner retires noisy rules, flags deterministic promotions,
   assert.equal(plan.addedShared[0].targetKey, 'stacks/node-server.json');
 });
 
-test('harvested review comment paths never expand a file name containing braces', () => {
+test('harvested review comment paths stay literal for a file name containing glob characters', () => {
   const plan = planLearningUpdates({
     currentLocal: { rules: [] },
     signals: {
       maintainerComments: [
-        { pr: 9, path: 'app/{a,b}/view.ts', body: 'Please add eq(orders.tenantId, ctx.tenantId) to every query.' },
+        { pr: 9, path: 'a/*b?/{a,b}/c\\d.ts', body: 'Please add eq(orders.tenantId, ctx.tenantId) to every query.' },
       ],
       feedback: [],
     },
@@ -571,8 +571,9 @@ test('harvested review comment paths never expand a file name containing braces'
     config: resolveConfig({}),
   });
   const [{ paths }] = plan.addedLocal;
-  assert.ok(matcher(paths)('app/{a,b}/other.ts'));
-  assert.ok(!matcher(paths)('app/a/other.ts'));
+  assert.ok(matcher(paths)('a/*b?/{a,b}/other.ts'));
+  assert.ok(!matcher(paths)('a/xbz/{a,b}/other.ts'));
+  assert.ok(!matcher(paths)('a/*b?/a/other.ts'));
 });
 
 test('smart AI issue triage detects already-fixed PRs and applies safe auto-labels', async () => {

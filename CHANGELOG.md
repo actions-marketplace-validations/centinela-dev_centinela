@@ -4,6 +4,9 @@ All notable changes to Centinela are documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+- **Glob matching (`src/lib/core.mjs`):** `{a,b}` alternation (nested too) now matches in every configured path glob (`paths.*`, `size.ignore`, rule `paths` / `exclude`, `ai.pathInstructions`); it was treated as literal text, so such a glob never matched a file. A glob with more than 4 brace groups, 16 options or 6 `*` runs, or an unclosed `{`, keeps those characters literal, and `[` / `]` stay literal so route paths like `app/[id]/page.tsx` still match. Adjacent `*` and `?` merge into one quantifier, which removes a backtracking blow-up. A backslash makes the next character literal, and review comment paths harvested into learnings are escaped with `escapeGlob`, so a file name with `*`, `?`, `{`, `}` or `\` matches only itself.
+
 ## [1.15.0] - 2026-12-18
 
 ### Added
@@ -11,7 +14,6 @@ All notable changes to Centinela are documented in this file.
 - **Event policy for public repositories (`src/cli-doctor.mjs`, `src/cli-init.mjs`, READMEs):** GitHub blocks `pull_request_target` in public repositories unless an Actions policy allows it, and a blocked run ends in `startup_failure` with no logs. Both READMEs explain how to allow it for the Centinela workflow only, with a ready-to-run `gh api` command. `centinela init` and `examples/centinela.yml` point to that section. `centinela doctor` adds an `event-policy` check that, through read-only `gh api` calls, warns when a public repository has no active policy allowing the event, when a policy leaves out an event the workflow uses, or when the latest run ended in `startup_failure`; it warns instead of passing when it cannot read the policies. New `--repo owner/name` and `--offline` flags.
 
 ### Fixed
-- **Glob matching (`src/lib/core.mjs`):** `{a,b}` alternation (nested too) now matches in every configured path glob (`paths.*`, `size.ignore`, rule `paths` / `exclude`, `ai.pathInstructions`); it was treated as literal text, so such a glob never matched a file. A glob with more than 4 brace groups or 16 options, or an unclosed `{`, keeps its braces literal, and `[` / `]` stay literal so route paths like `app/[id]/page.tsx` still match. Adjacent `*` collapse into one, which removes a backtracking blow-up. Review comment paths harvested into learnings escape `{` and `}` (`escapeGlob`), and `\{` / `\}` match a literal brace.
 - **Run event delivery (`src/lib/cloud.mjs`):** an event the server could not take (no answer, `408`, `429`, `502`, `503` or `504`) is sent up to three times, waiting what the server asks for, and not retrying when it asks for more than 10 seconds. During an outage only the first event of a run waits between tries; the rest get one attempt each until the server answers.
 - **Authorship false positive (`src/lib/checks.mjs`):** `"author"`, `"contributors"` and `"maintainers"` keys raise the `authorship` finding only in `package.json`, `manifest.json`, `plugin.json` and `marketplace.json`, so a JSON Schema property or an API payload no longer asks for a maintainer review. Copyright lines are still flagged in any file.
 

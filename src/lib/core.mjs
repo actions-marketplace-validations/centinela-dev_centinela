@@ -8,14 +8,17 @@ export const isFirstTimer = association => FIRST_TIMERS.has(association);
 
 const MAX_BRACE_GROUPS = 4;
 const MAX_BRACE_OPTIONS = 16;
+const MAX_STARS = 6;
 
-const isEscapedBrace = (text, i) => text[i] === '\\' && (text[i + 1] === '{' || text[i + 1] === '}');
+const isEscape = (text, i) => text[i] === '\\' && i + 1 < text.length;
+const literal = char => char.replace(/[.+*?^${}()|[\]\\]/g, '\\$&');
+const isStar = token => token === '.*' || token === '[^/]*';
 
 /** Index of the `}` closing the `{` at `open`, or -1. */
 function closingBrace(glob, open) {
   let depth = 0;
   for (let i = open; i < glob.length; i++) {
-    if (isEscapedBrace(glob, i)) i++;
+    if (isEscape(glob, i)) i++;
     else if (glob[i] === '{') depth++;
     else if (glob[i] === '}' && --depth === 0) return i;
   }
@@ -28,7 +31,7 @@ function alternatives(body) {
   let depth = 0;
   let from = 0;
   for (let i = 0; i < body.length; i++) {
-    if (isEscapedBrace(body, i)) i++;
+    if (isEscape(body, i)) i++;
     else if (body[i] === '{') depth++;
     else if (body[i] === '}') depth--;
     else if (body[i] === ',' && depth === 0) {
@@ -40,62 +43,88 @@ function alternatives(body) {
   return parts;
 }
 
-const STARS = ['[^/]*', '.*'];
+/** A run of `*` and `?` as one expression with its unbounded quantifiers merged, and how many remain. */
+function wildcardRun(run) {
+  if (!run.includes('**')) {
+    const fixed = [...run].filter(char => char === '?').length;
+    return run.includes('*')
+      ? { source: `[^/]{${fixed},}`, stars: 1 }
+      : { source: '[^/]'.repeat(fixed), stars: 0 };
+  }
+  const tokens = [];
+  for (let i = 0; i < run.length; i++) {
+    const double = run[i] === '*' && run[i + 1] === '*';
+    if (double) i++;
+    const token = run[i] === '?' ? '[^/]' : double ? '.*' : '[^/]*';
+    const last = tokens.at(-1);
+    if (isStar(token) && isStar(last)) tokens[tokens.length - 1] = token === '.*' || last === '.*' ? '.*' : last;
+    else tokens.push(token);
+  }
+  return { source: tokens.join(''), stars: tokens.filter(isStar).length };
+}
 
-class BraceBudgetError extends Error {}
+class BudgetError extends Error {
+  constructor(kind) {
+    super(kind);
+    this.kind = kind;
+  }
+}
 
-function translate(glob, budget) {
+function translate(glob, state) {
   let source = '';
   for (let i = 0; i < glob.length; i++) {
     const char = glob[i];
-    if (char === '*' && glob[i + 1] === '*') {
-      const slash = glob[i + 2] === '/';
-      const part = slash ? '(?:.*/)?' : '.*';
-      if (!source.endsWith(part)) source += part;
-      i += slash ? 2 : 1;
-    } else if (char === '*') {
-      if (!source.endsWith('[^/]*')) source += '[^/]*';
-    } else if (char === '?') {
-      source += '[^/]';
-    } else if (isEscapedBrace(glob, i)) {
-      source += `\\${glob[++i]}`;
-    } else if (budget && char === '{' && closingBrace(glob, i) > 0) {
+    if (state.stars && char === '*' && glob[i + 1] === '*' && glob[i + 2] === '/') {
+      if (!source.endsWith('(?:.*/)?')) source += '(?:.*/)?';
+      i += 2;
+    } else if (state.stars && (char === '*' || char === '?')) {
+      let end = i;
+      while ((glob[end] === '*' || glob[end] === '?') && !(end > i && glob.startsWith('**/', end))) end++;
+      const run = wildcardRun(glob.slice(i, end));
+      state.starCount += run.stars;
+      if (state.starCount > MAX_STARS) throw new BudgetError('stars');
+      source += run.source;
+      i = end - 1;
+    } else if (isEscape(glob, i)) {
+      source += literal(glob[++i]);
+    } else if (state.braces && char === '{' && closingBrace(glob, i) > 0) {
       const end = closingBrace(glob, i);
       const options = alternatives(glob.slice(i + 1, end));
       if (options.length > 1) {
-        budget.groups++;
-        budget.options += options.length;
-        if (budget.groups > MAX_BRACE_GROUPS || budget.options > MAX_BRACE_OPTIONS) throw new BraceBudgetError();
-        const unique = [...new Set(options)].map(option => translate(option, budget));
-        if (unique.length > 1) source += `(?:${unique.join('|')})`;
-        else source += STARS.reduce((rest, star) => (source.endsWith(star) && rest.startsWith(star) ? rest.slice(star.length) : rest), unique[0]);
+        state.groups++;
+        state.options += options.length;
+        if (state.groups > MAX_BRACE_GROUPS || state.options > MAX_BRACE_OPTIONS) throw new BudgetError('braces');
+        const unique = [...new Set(options)].map(option => translate(option, state));
+        source += unique.length > 1 ? `(?:${unique.join('|')})` : unique[0];
         i = end;
       } else {
         source += '\\{';
       }
     } else {
-      source += char.replace(/[.+^${}()|[\]\\]/g, '\\$&');
+      source += literal(char);
     }
   }
   return source;
 }
 
-/** Escapes a real file name so `{` and `}` in it never expand as alternation. */
-export const escapeGlob = name => name.replace(/[{}]/g, '\\$&');
+/** Escapes a real file name so it matches only itself: no wildcard, alternation or escape survives. */
+export const escapeGlob = name => name.replace(/[*?{}\\]/g, '\\$&');
 
 /**
- * Glob to RegExp: `*`, `**`, `?` and `{a,b}` alternation (`\{` and `\}` are literal). An unclosed `{`
- * or a glob with too many brace groups or options keeps its braces literal.
+ * Glob to RegExp: `*`, `**`, `?` and `{a,b}` alternation; a backslash makes the next character literal.
+ * Unclosed braces, too many brace groups or options, or too many `*` keep those characters literal.
  */
 export function globToRegExp(glob) {
-  let source;
-  try {
-    source = translate(glob, { groups: 0, options: 0 });
-  } catch (error) {
-    if (!(error instanceof BraceBudgetError)) throw error;
-    source = translate(glob, null);
+  const state = { braces: true, stars: true };
+  for (;;) {
+    try {
+      Object.assign(state, { groups: 0, options: 0, starCount: 0 });
+      return new RegExp(`^${translate(glob, state)}$`);
+    } catch (error) {
+      if (!(error instanceof BudgetError)) throw error;
+      state[error.kind] = false;
+    }
   }
-  return new RegExp(`^${source}$`);
 }
 
 export function matcher(globs = []) {
