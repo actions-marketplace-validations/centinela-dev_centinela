@@ -24,7 +24,7 @@ Usage:
                  [--formality usted|tu] [--output auto|en|es] [--maintainer <login>]
                  [--shared <owner/repo@ref>] [--extends <owner/repo/path.json@ref>] [--schedule] [--write]
   centinela review [--dir .] [--staged | --base <ref>] [--format text|json|prompt] [--ai] [--config <path>] [--no-fail]
-  centinela doctor [--dir .] [--config <path>] [--json]
+  centinela doctor [--dir .] [--config <path>] [--repo owner/name] [--offline] [--json]
   centinela check-config [path]   Validate .github/centinela.json (or a given file)
   centinela --version
   centinela --help`;
