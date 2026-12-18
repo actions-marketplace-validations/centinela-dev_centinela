@@ -1,4 +1,4 @@
-import { matcher, sha256 } from './core.mjs';
+import { escapeGlob, matcher, sha256 } from './core.mjs';
 import { parseRemoteRef } from './config.mjs';
 
 export const EMPTY_LEARNINGS = {
@@ -1433,7 +1433,7 @@ export function planLearningUpdates({
       : (signals.maintainerComments ?? []).map(c => ({
           id: LEARNING_ID(`${c.path ?? ''}:${c.body}`),
           rule: c.body.replace(/\s+/g, ' ').slice(0, 220),
-          paths: c.path ? [c.path.replace(/\/[^/]+$/, '/**')] : [],
+          paths: c.path ? [escapeGlob(c.path.replace(/\/[^/]+$/, '/**'))] : [],
           category: 'convention',
           severity: 'maintainer',
           origin: { repo: repoShort, pr: c.pr },

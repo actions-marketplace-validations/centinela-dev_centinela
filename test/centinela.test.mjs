@@ -21,6 +21,8 @@ import {
   fingerprint,
   markerFor,
   matcher,
+  globToRegExp,
+  escapeGlob,
   parseMarker,
   readMarker,
   reviewKey,
@@ -94,7 +96,7 @@ test('glob matcher handles ** and * segments', () => {
 });
 
 test('glob matcher expands {a,b} alternation, nested and with ** segments', () => {
-  const is = matcher(['**/*.{ts,tsx}', 'src/{api,{web,cli}}/**', 'docs/{a}.md', 'lib/{x,y.js']);
+  const is = matcher(['**/*.{ts,tsx}', 'src/{api,{web,cli}}/**', 'docs/{a}.md', 'lib/{x,y.js', 'dup/{*,*}.js']);
   assert.ok(is('src/app/view.tsx'));
   assert.ok(is('view.ts'));
   assert.ok(!is('view.js'));
@@ -104,24 +106,34 @@ test('glob matcher expands {a,b} alternation, nested and with ** segments', () =
   assert.ok(is('docs/{a}.md'));
   assert.ok(!is('docs/a.md'));
   assert.ok(is('lib/{x,y.js'));
-  assert.ok(matcher(['a/{b,}/c.js'])('a/c.js') === false);
+  assert.ok(is('dup/any.js'));
+  assert.ok(!matcher(['a/{b,}/c.js'])('a/c.js'));
   assert.ok(matcher(['a/{b,}/c.js'])('a/b/c.js'));
 });
 
-test('glob matcher supports [abc], ranges and [!abc] classes without crossing slashes', () => {
-  const is = matcher(['v[0-9].txt', 'img[!0-9].png', 'k[^a].js', 'a[b/].js', 'x[]y].js', 'open[.js', 'bad[z-a].js']);
-  assert.ok(is('v7.txt'));
-  assert.ok(!is('vx.txt'));
-  assert.ok(is('imgx.png'));
-  assert.ok(!is('img5.png'));
-  assert.ok(is('kb.js'));
-  assert.ok(!is('ka.js'));
-  assert.ok(is('ab.js'));
-  assert.ok(!is('a/.js'));
-  assert.ok(is('x].js'));
-  assert.ok(is('open[.js'));
-  assert.ok(is('bad[z-a].js'));
-  assert.ok(!matcher(['k[!a].js'])('k/.js'));
+test('glob matcher keeps brackets literal so framework route paths still match', () => {
+  const is = matcher(['app/[locale]/**', 'pages/[id].tsx', 'file[!-_].txt']);
+  assert.ok(is('app/[locale]/page.tsx'));
+  assert.ok(!is('app/l/page.tsx'));
+  assert.ok(is('pages/[id].tsx'));
+  assert.ok(!is('pages/i.tsx'));
+  assert.ok(is('file[!-_].txt'));
+  assert.ok(!is('fileA.txt'));
+});
+
+test('glob matcher stays fast on nested brace and star input', () => {
+  const started = Date.now();
+  assert.equal(globToRegExp('{*,*}'.repeat(20) + 'x').test('a'.repeat(28)), false);
+  assert.equal(globToRegExp('{*,*a}'.repeat(4) + 'x').test('a'.repeat(28)), false);
+  assert.equal(globToRegExp('*'.repeat(30) + 'x').test('a'.repeat(40)), false);
+  assert.ok(Date.now() - started < 1000);
+  assert.ok(globToRegExp('{a,b}'.repeat(5)).test('{a,b}{a,b}{a,b}{a,b}{a,b}'));
+});
+
+test('glob matcher treats escaped braces as literal text', () => {
+  const is = matcher([`src/${escapeGlob('{a,b}')}/**`]);
+  assert.ok(is('src/{a,b}/x.js'));
+  assert.ok(!is('src/a/x.js'));
 });
 
 test('added lines keep their line numbers in the new file', () => {

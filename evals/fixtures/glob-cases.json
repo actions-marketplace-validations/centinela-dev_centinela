@@ -46,17 +46,17 @@
     }
   },
   {
-    "id": "glob-class-ui-paths-need-screenshots",
+    "id": "glob-bracket-route-ui-paths-need-screenshots",
     "kind": "pr",
     "number": 3,
     "config": {
-      "paths": { "ui": ["views/page[0-9].html"] }
+      "paths": { "ui": ["views/[locale]/page.html"] }
     },
-    "title": "feat(pages): add the third page",
-    "body": "## What\nAdds a page.\n## Why\nThe flow needs it.\n## How to test\n1. Open page 3.",
+    "title": "feat(pages): add the localized page",
+    "body": "## What\nAdds a page.\n## Why\nThe flow needs it.\n## How to test\n1. Open the page.",
     "files": [
       {
-        "filename": "views/page3.html",
+        "filename": "views/[locale]/page.html",
         "status": "added",
         "additions": 4,
         "deletions": 0,

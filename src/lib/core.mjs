@@ -6,11 +6,17 @@ const FIRST_TIMERS = new Set(['FIRST_TIME_CONTRIBUTOR', 'FIRST_TIMER']);
 /** Whether GitHub's author association marks a first contribution to the repository. */
 export const isFirstTimer = association => FIRST_TIMERS.has(association);
 
+const MAX_BRACE_GROUPS = 4;
+const MAX_BRACE_OPTIONS = 16;
+
+const isEscapedBrace = (text, i) => text[i] === '\\' && (text[i + 1] === '{' || text[i + 1] === '}');
+
 /** Index of the `}` closing the `{` at `open`, or -1. */
 function closingBrace(glob, open) {
   let depth = 0;
   for (let i = open; i < glob.length; i++) {
-    if (glob[i] === '{') depth++;
+    if (isEscapedBrace(glob, i)) i++;
+    else if (glob[i] === '{') depth++;
     else if (glob[i] === '}' && --depth === 0) return i;
   }
   return -1;
@@ -22,7 +28,8 @@ function alternatives(body) {
   let depth = 0;
   let from = 0;
   for (let i = 0; i < body.length; i++) {
-    if (body[i] === '{') depth++;
+    if (isEscapedBrace(body, i)) i++;
+    else if (body[i] === '{') depth++;
     else if (body[i] === '}') depth--;
     else if (body[i] === ',' && depth === 0) {
       parts.push(body.slice(from, i));
@@ -33,48 +40,39 @@ function alternatives(body) {
   return parts;
 }
 
-/** A `[...]` class starting at `open` as regex source plus its end index, or null when it is not a valid class. */
-function characterClass(glob, open) {
-  let from = open + 1;
-  const negated = glob[from] === '!' || glob[from] === '^';
-  if (negated) from++;
-  const close = glob.indexOf(']', from + 1);
-  if (close < 0) return null;
-  const body = glob.slice(from, close).replace(/[\\[\]^]/g, '\\$&');
-  const source = negated ? `[^/${body}]` : `(?!/)[${body}]`;
-  try {
-    new RegExp(source);
-  } catch {
-    return null;
-  }
-  return { source, end: close };
-}
+const STARS = ['[^/]*', '.*'];
 
-function translate(glob) {
+class BraceBudgetError extends Error {}
+
+function translate(glob, budget) {
   let source = '';
   for (let i = 0; i < glob.length; i++) {
     const char = glob[i];
     if (char === '*' && glob[i + 1] === '*') {
       const slash = glob[i + 2] === '/';
-      source += slash ? '(?:.*/)?' : '.*';
+      const part = slash ? '(?:.*/)?' : '.*';
+      if (!source.endsWith(part)) source += part;
       i += slash ? 2 : 1;
     } else if (char === '*') {
-      source += '[^/]*';
+      if (!source.endsWith('[^/]*')) source += '[^/]*';
     } else if (char === '?') {
       source += '[^/]';
-    } else if (char === '{' && closingBrace(glob, i) > 0) {
+    } else if (isEscapedBrace(glob, i)) {
+      source += `\\${glob[++i]}`;
+    } else if (budget && char === '{' && closingBrace(glob, i) > 0) {
       const end = closingBrace(glob, i);
       const options = alternatives(glob.slice(i + 1, end));
       if (options.length > 1) {
-        source += `(?:${options.map(translate).join('|')})`;
+        budget.groups++;
+        budget.options += options.length;
+        if (budget.groups > MAX_BRACE_GROUPS || budget.options > MAX_BRACE_OPTIONS) throw new BraceBudgetError();
+        const unique = [...new Set(options)].map(option => translate(option, budget));
+        if (unique.length > 1) source += `(?:${unique.join('|')})`;
+        else source += STARS.reduce((rest, star) => (source.endsWith(star) && rest.startsWith(star) ? rest.slice(star.length) : rest), unique[0]);
         i = end;
       } else {
         source += '\\{';
       }
-    } else if (char === '[') {
-      const found = characterClass(glob, i);
-      source += found ? found.source : '\\[';
-      if (found) i = found.end;
     } else {
       source += char.replace(/[.+^${}()|[\]\\]/g, '\\$&');
     }
@@ -82,9 +80,22 @@ function translate(glob) {
   return source;
 }
 
-/** Glob to RegExp: `*`, `**`, `?`, `{a,b}` alternation and `[abc]` / `[!abc]` classes; an unclosed `{` or `[` stays literal. */
+/** Escapes a real file name so `{` and `}` in it never expand as alternation. */
+export const escapeGlob = name => name.replace(/[{}]/g, '\\$&');
+
+/**
+ * Glob to RegExp: `*`, `**`, `?` and `{a,b}` alternation (`\{` and `\}` are literal). An unclosed `{`
+ * or a glob with too many brace groups or options keeps its braces literal.
+ */
 export function globToRegExp(glob) {
-  return new RegExp(`^${translate(glob)}$`);
+  let source;
+  try {
+    source = translate(glob, { groups: 0, options: 0 });
+  } catch (error) {
+    if (!(error instanceof BraceBudgetError)) throw error;
+    source = translate(glob, null);
+  }
+  return new RegExp(`^${source}$`);
 }
 
 export function matcher(globs = []) {

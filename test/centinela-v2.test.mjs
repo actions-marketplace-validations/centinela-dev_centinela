@@ -22,6 +22,7 @@ import {
   checkSensitive,
   isCodeBugReport,
 } from '../src/lib/checks.mjs';
+import { matcher } from '../src/lib/core.mjs';
 import { parseRemoteRef, resolveConfig } from '../src/lib/config.mjs';
 import { withThreadComments } from '../src/lib/github.mjs';
 import {
@@ -553,6 +554,25 @@ test('self-learning planner retires noisy rules, flags deterministic promotions,
   assert.equal(plan.addedLocal.length, 1, 'tenantId rule routes to repo scope');
   assert.equal(plan.addedShared.length, 1, 'SQLite blob rule routes to shared stack scope');
   assert.equal(plan.addedShared[0].targetKey, 'stacks/node-server.json');
+});
+
+test('harvested review comment paths never expand a file name containing braces', () => {
+  const plan = planLearningUpdates({
+    currentLocal: { rules: [] },
+    signals: {
+      maintainerComments: [
+        { pr: 9, path: 'app/{a,b}/view.ts', body: 'Please add eq(orders.tenantId, ctx.tenantId) to every query.' },
+      ],
+      feedback: [],
+    },
+    stacks: [],
+    repo: 'owner/repo',
+    isPrivate: false,
+    config: resolveConfig({}),
+  });
+  const [{ paths }] = plan.addedLocal;
+  assert.ok(matcher(paths)('app/{a,b}/other.ts'));
+  assert.ok(!matcher(paths)('app/a/other.ts'));
 });
 
 test('smart AI issue triage detects already-fixed PRs and applies safe auto-labels', async () => {
