@@ -52,7 +52,7 @@ async function deliver(fetchImpl, endpoint, token, body) {
   return {
     error: new Error(`Centinela Cloud answered ${response.status}${reason}`),
     retryMs: TEMPORARY.has(response.status)
-      ? Math.min(askedMs(response.headers.get('retry-after')) || RETRY_MS, MAX_RETRY_MS)
+      ? askedMs(response.headers.get('retry-after')) || RETRY_MS
       : null,
   };
 }
@@ -74,7 +74,8 @@ export function cloudReporter(env = {}, fetchImpl = fetch, wait = sleep) {
       const failure = await deliver(fetchImpl, endpoint, token, body);
       down = Boolean(failure?.retryMs);
       if (!failure) return;
-      if (!down || left <= 0) throw failure.error;
+      // A wait past the limit costs more job time than one event is worth.
+      if (!down || left <= 0 || failure.retryMs > MAX_RETRY_MS) throw failure.error;
       await wait(failure.retryMs);
     }
   };

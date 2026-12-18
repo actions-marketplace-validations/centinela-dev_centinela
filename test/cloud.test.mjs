@@ -78,13 +78,25 @@ test('a delivery the server could not take is sent again, unchanged', async () =
   assert.deepEqual(waits, [2_000, 2_000]);
 });
 
-test('the wait the server asks for is honored up to a limit', async () => {
+test('the wait the server asks for is honored', async () => {
   const { report, waits } = flaky([
     unavailable({ 'retry-after': '5' }),
-    new Response('', { status: 429, headers: { 'retry-after': '3600' } }),
+    new Response('', { status: 429, headers: { 'retry-after': '10' } }),
   ]);
   await report({});
   assert.deepEqual(waits, [5_000, 10_000]);
+});
+
+test('a wait longer than the limit is not worth the job time', async () => {
+  const { report, waits, posts } = flaky([unavailable({ 'retry-after': '30' }), unavailable()]);
+  const down = { message: 'Centinela Cloud answered 503 (unavailable)' };
+  await assert.rejects(report({ number: 1 }), down);
+  assert.equal(posts().length, 1);
+  await assert.rejects(report({ number: 2 }), down);
+  assert.equal(posts().length, 2, 'the server still counts as down');
+  assert.deepEqual(waits, []);
+  await report({ number: 3 });
+  assert.equal(posts().length, 3, 'the server is back');
 });
 
 test('the wait may be given as a date', async () => {
