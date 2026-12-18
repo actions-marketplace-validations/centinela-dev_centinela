@@ -90,6 +90,7 @@ test('event-policy passes when an active policy allows every event, fetching the
   }));
   assert.equal(result.status, 'ok', result.detail);
   assert.match(result.detail, /o\/r is public and policy "Allow Centinela events" allows pull_request_target/);
+  assert.match(result.detail, /Organization policies were not checked\.$/);
 });
 
 test('event-policy warns when no policy allows the event or a policy leaves out one the workflow uses', () => {

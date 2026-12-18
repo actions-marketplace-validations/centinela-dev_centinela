@@ -314,7 +314,7 @@ export function checkEventPolicy({ workflow, gh }) {
   return {
     name,
     status: 'ok',
-    detail: `${repo} is public and policy ${allowedBy.join(', ')} allows pull_request_target for ${workflow.rel}.${runsNote}`,
+    detail: `${repo} is public and policy ${allowedBy.join(', ')} allows pull_request_target for ${workflow.rel}.${runsNote} Organization policies were not checked.`,
   };
 }
 

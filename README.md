@@ -139,7 +139,7 @@ gh api -X POST repos/OWNER/REPO/actions/policies --input - <<'JSON'
 JSON
 ```
 
-The policy is an allowlist for that file: it must list every event the workflow uses, or those runs are blocked too. Organizations can have their own policies as well. `centinela doctor` checks the policy and the latest runs. After a blocked run, edit the pull request description to start a new one.
+The policy is an allowlist for that file: it must list every event the workflow uses, or those runs are blocked too. Organizations can have their own policies as well. `centinela doctor` checks the repository's policies (not the organization's) and the latest runs. After a blocked run, edit the pull request description to start a new one.
 
 ## Configuration
 

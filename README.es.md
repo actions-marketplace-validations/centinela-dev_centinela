@@ -130,7 +130,7 @@ gh api -X POST repos/OWNER/REPO/actions/policies --input - <<'JSON'
 JSON
 ```
 
-La política es una lista de permitidos para ese archivo: debe incluir todos los eventos que usa el workflow, o esas ejecuciones también se bloquean. Las organizaciones también pueden tener sus propias políticas. `centinela doctor` revisa la política y las últimas ejecuciones. Después de una ejecución bloqueada, edite la descripción de la pull request para iniciar una nueva.
+La política es una lista de permitidos para ese archivo: debe incluir todos los eventos que usa el workflow, o esas ejecuciones también se bloquean. Las organizaciones también pueden tener sus propias políticas. `centinela doctor` revisa las políticas del repositorio (no las de la organización) y las últimas ejecuciones. Después de una ejecución bloqueada, edite la descripción de la pull request para iniciar una nueva.
 
 ## Configuración
 
