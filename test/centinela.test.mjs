@@ -93,6 +93,37 @@ test('glob matcher handles ** and * segments', () => {
   assert.ok(!is('apps/web/vite.config.ts'));
 });
 
+test('glob matcher expands {a,b} alternation, nested and with ** segments', () => {
+  const is = matcher(['**/*.{ts,tsx}', 'src/{api,{web,cli}}/**', 'docs/{a}.md', 'lib/{x,y.js']);
+  assert.ok(is('src/app/view.tsx'));
+  assert.ok(is('view.ts'));
+  assert.ok(!is('view.js'));
+  assert.ok(is('src/api/a/b.js'));
+  assert.ok(is('src/cli/b.js'));
+  assert.ok(!is('src/db/b.js'));
+  assert.ok(is('docs/{a}.md'));
+  assert.ok(!is('docs/a.md'));
+  assert.ok(is('lib/{x,y.js'));
+  assert.ok(matcher(['a/{b,}/c.js'])('a/c.js') === false);
+  assert.ok(matcher(['a/{b,}/c.js'])('a/b/c.js'));
+});
+
+test('glob matcher supports [abc], ranges and [!abc] classes without crossing slashes', () => {
+  const is = matcher(['v[0-9].txt', 'img[!0-9].png', 'k[^a].js', 'a[b/].js', 'x[]y].js', 'open[.js', 'bad[z-a].js']);
+  assert.ok(is('v7.txt'));
+  assert.ok(!is('vx.txt'));
+  assert.ok(is('imgx.png'));
+  assert.ok(!is('img5.png'));
+  assert.ok(is('kb.js'));
+  assert.ok(!is('ka.js'));
+  assert.ok(is('ab.js'));
+  assert.ok(!is('a/.js'));
+  assert.ok(is('x].js'));
+  assert.ok(is('open[.js'));
+  assert.ok(is('bad[z-a].js'));
+  assert.ok(!matcher(['k[!a].js'])('k/.js'));
+});
+
 test('added lines keep their line numbers in the new file', () => {
   const lines = addedLines('@@ -10,3 +10,4 @@\n keep\n-old\n+new\n+two\n keep');
   assert.deepEqual(lines, [

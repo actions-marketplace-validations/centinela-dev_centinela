@@ -6,7 +6,51 @@ const FIRST_TIMERS = new Set(['FIRST_TIME_CONTRIBUTOR', 'FIRST_TIMER']);
 /** Whether GitHub's author association marks a first contribution to the repository. */
 export const isFirstTimer = association => FIRST_TIMERS.has(association);
 
-export function globToRegExp(glob) {
+/** Index of the `}` closing the `{` at `open`, or -1. */
+function closingBrace(glob, open) {
+  let depth = 0;
+  for (let i = open; i < glob.length; i++) {
+    if (glob[i] === '{') depth++;
+    else if (glob[i] === '}' && --depth === 0) return i;
+  }
+  return -1;
+}
+
+/** Comma-separated alternatives of a brace body, ignoring commas inside nested braces. */
+function alternatives(body) {
+  const parts = [];
+  let depth = 0;
+  let from = 0;
+  for (let i = 0; i < body.length; i++) {
+    if (body[i] === '{') depth++;
+    else if (body[i] === '}') depth--;
+    else if (body[i] === ',' && depth === 0) {
+      parts.push(body.slice(from, i));
+      from = i + 1;
+    }
+  }
+  parts.push(body.slice(from));
+  return parts;
+}
+
+/** A `[...]` class starting at `open` as regex source plus its end index, or null when it is not a valid class. */
+function characterClass(glob, open) {
+  let from = open + 1;
+  const negated = glob[from] === '!' || glob[from] === '^';
+  if (negated) from++;
+  const close = glob.indexOf(']', from + 1);
+  if (close < 0) return null;
+  const body = glob.slice(from, close).replace(/[\\[\]^]/g, '\\$&');
+  const source = negated ? `[^/${body}]` : `(?!/)[${body}]`;
+  try {
+    new RegExp(source);
+  } catch {
+    return null;
+  }
+  return { source, end: close };
+}
+
+function translate(glob) {
   let source = '';
   for (let i = 0; i < glob.length; i++) {
     const char = glob[i];
@@ -18,11 +62,29 @@ export function globToRegExp(glob) {
       source += '[^/]*';
     } else if (char === '?') {
       source += '[^/]';
+    } else if (char === '{' && closingBrace(glob, i) > 0) {
+      const end = closingBrace(glob, i);
+      const options = alternatives(glob.slice(i + 1, end));
+      if (options.length > 1) {
+        source += `(?:${options.map(translate).join('|')})`;
+        i = end;
+      } else {
+        source += '\\{';
+      }
+    } else if (char === '[') {
+      const found = characterClass(glob, i);
+      source += found ? found.source : '\\[';
+      if (found) i = found.end;
     } else {
       source += char.replace(/[.+^${}()|[\]\\]/g, '\\$&');
     }
   }
-  return new RegExp(`^${source}$`);
+  return source;
+}
+
+/** Glob to RegExp: `*`, `**`, `?`, `{a,b}` alternation and `[abc]` / `[!abc]` classes; an unclosed `{` or `[` stays literal. */
+export function globToRegExp(glob) {
+  return new RegExp(`^${translate(glob)}$`);
 }
 
 export function matcher(globs = []) {
