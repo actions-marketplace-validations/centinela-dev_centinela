@@ -12,6 +12,11 @@ const MAX_STARS = 6;
 
 const isEscape = (text, i) => text[i] === '\\' && i + 1 < text.length;
 const literal = char => char.replace(/[.+*?^${}()|[\]\\]/g, '\\$&');
+const runEnd = (glob, from) => {
+  let end = from;
+  while ((glob[end] === '*' || glob[end] === '?') && !(end > from && glob.startsWith('**/', end))) end++;
+  return end;
+};
 const isStar = token => token === '.*' || token === '[^/]*';
 
 /** Index of the `}` closing the `{` at `open`, or -1. */
@@ -74,12 +79,11 @@ function translate(glob, state) {
   let source = '';
   for (let i = 0; i < glob.length; i++) {
     const char = glob[i];
-    if (state.stars && char === '*' && glob[i + 1] === '*' && glob[i + 2] === '/') {
+    if (char === '*' && glob[i + 1] === '*' && glob[i + 2] === '/') {
       if (!source.endsWith('(?:.*/)?')) source += '(?:.*/)?';
       i += 2;
-    } else if (state.stars && (char === '*' || char === '?')) {
-      let end = i;
-      while ((glob[end] === '*' || glob[end] === '?') && !(end > i && glob.startsWith('**/', end))) end++;
+    } else if (char === '*' || char === '?') {
+      const end = runEnd(glob, i);
       const run = wildcardRun(glob.slice(i, end));
       state.starCount += run.stars;
       if (state.starCount > MAX_STARS) throw new BudgetError('stars');
@@ -94,7 +98,15 @@ function translate(glob, state) {
         state.groups++;
         state.options += options.length;
         if (state.groups > MAX_BRACE_GROUPS || state.options > MAX_BRACE_OPTIONS) throw new BudgetError('braces');
-        const unique = [...new Set(options)].map(option => translate(option, state));
+        const base = state.starCount;
+        let most = base;
+        const unique = [...new Set(options)].map(option => {
+          state.starCount = base;
+          const part = translate(option, state);
+          most = Math.max(most, state.starCount);
+          return part;
+        });
+        state.starCount = most;
         source += unique.length > 1 ? `(?:${unique.join('|')})` : unique[0];
         i = end;
       } else {
@@ -110,19 +122,111 @@ function translate(glob, state) {
 /** Escapes a real file name so it matches only itself: no wildcard, alternation or escape survives. */
 export const escapeGlob = name => name.replace(/[*?{}\\]/g, '\\$&');
 
+// Keeps `*` from merging with a neighbouring `*` or `/` once an alternative is spliced in.
+const JOIN = '\0';
+
+/** Brace-free globs equivalent to `glob`; throws a braces BudgetError when the groups or options go over budget. */
+function expandBraces(glob, state) {
+  for (let i = 0; i < glob.length; i++) {
+    if (isEscape(glob, i)) {
+      i++;
+      continue;
+    }
+    if (glob[i] !== '{') continue;
+    const end = closingBrace(glob, i);
+    const options = end > 0 ? alternatives(glob.slice(i + 1, end)) : [];
+    if (options.length < 2) {
+      glob = `${glob.slice(0, i)}\\${glob.slice(i)}`;
+      i++;
+      continue;
+    }
+    state.groups++;
+    state.options += options.length;
+    if (state.groups > MAX_BRACE_GROUPS || state.options > MAX_BRACE_OPTIONS) throw new BudgetError('braces');
+    const before = glob.slice(0, i);
+    const after = glob.slice(end + 1);
+    return [...new Set(options)].flatMap(option => expandBraces(`${before}${JOIN}${option}${JOIN}${after}`, state));
+  }
+  return [glob];
+}
+
+/** Tokens of a brace-free glob, split into runs exactly as `translate` does. */
+function tokenize(glob) {
+  const tokens = [];
+  for (let i = 0; i < glob.length; i++) {
+    const char = glob[i];
+    if (char === '*' && glob[i + 1] === '*' && glob[i + 2] === '/') {
+      tokens.push('dirs');
+      i += 2;
+    } else if (char === '*' || char === '?') {
+      const end = runEnd(glob, i);
+      for (; i < end; i++) {
+        if (glob[i] === '?') tokens.push('one');
+        else if (glob[i + 1] === '*' && i + 1 < end) {
+          tokens.push('deep');
+          i++;
+        } else tokens.push('star');
+      }
+      i = end - 1;
+    } else if (char !== JOIN) {
+      tokens.push(isEscape(glob, i) ? glob[++i] : char);
+    }
+  }
+  return tokens;
+}
+
+/** Matches one tokenized glob in O(tokens x length), however many wildcards it has. */
+function matchTokens(tokens, file) {
+  const n = file.length;
+  let next = Array.from({ length: n + 1 }, (_, j) => j === n);
+  for (let t = tokens.length - 1; t >= 0; t--) {
+    const token = tokens[t];
+    const cur = new Array(n + 1).fill(false);
+    let seen = false;
+    for (let j = n; j >= 0; j--) {
+      const char = file[j];
+      if (token === 'star') cur[j] = next[j] || (j < n && char !== '/' && cur[j + 1]);
+      else if (token === 'deep') cur[j] = next[j] || (j < n && cur[j + 1]);
+      else if (token === 'dirs') {
+        seen = j < n && ((char === '/' && next[j + 1]) || seen);
+        cur[j] = next[j] || seen;
+      } else if (token === 'one') cur[j] = j < n && char !== '/' && next[j + 1];
+      else cur[j] = j < n && char === token && next[j + 1];
+    }
+    next = cur;
+  }
+  return next[0];
+}
+
+/** Glob with too many `*` for a backtracking RegExp: same meaning, linear matcher, wildcards stay wildcards. */
+function linearMatcher(glob, braces) {
+  let globs = [glob];
+  if (braces) {
+    try {
+      globs = expandBraces(glob, { groups: 0, options: 0 });
+    } catch (error) {
+      if (!(error instanceof BudgetError)) throw error;
+    }
+  }
+  const all = globs.map(tokenize);
+  return { test: file => all.some(tokens => matchTokens(tokens, file)) };
+}
+
 /**
- * Glob to RegExp: `*`, `**`, `?` and `{a,b}` alternation; a backslash makes the next character literal.
- * Unclosed braces, too many brace groups or options, or too many `*` keep those characters literal.
+ * Glob to a RegExp-like matcher with `test(file)`: `*`, `**`, `?` and `{a,b}` alternation; a backslash makes the
+ * next character literal. Unclosed braces, or too many brace groups or options, keep those characters literal.
+ * Too many `*` switch to a linear matcher, so wildcards never become literals.
  */
 export function globToRegExp(glob) {
-  const state = { braces: true, stars: true };
+  const state = { braces: true };
   for (;;) {
     try {
       Object.assign(state, { groups: 0, options: 0, starCount: 0 });
       return new RegExp(`^${translate(glob, state)}$`);
     } catch (error) {
       if (!(error instanceof BudgetError)) throw error;
-      state[error.kind] = false;
+      if (error.kind === 'stars') return linearMatcher(glob, state.braces);
+      state.braces = false;
     }
   }
 }

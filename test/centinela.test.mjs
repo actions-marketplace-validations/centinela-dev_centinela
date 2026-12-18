@@ -141,6 +141,42 @@ test('glob matcher stays fast on mixed star and question-mark runs', () => {
   assert.ok(is('a/b/c/z') && is('x/y.md') && is('a/x/b') && !is('/.md'));
 });
 
+test('glob over the star budget keeps its wildcards active', () => {
+  const sensitive = '**/*a*b*c*d*e*f*g*h*.env';
+  assert.ok(matcher([sensitive])('src/xaxbxcxdxexfxgxh.env'));
+  assert.ok(matcher([sensitive])('x/y/a1b2c3d4e5f6g7h8.env'));
+  assert.ok(!matcher([sensitive])('src/abcdefgh.json'));
+  assert.ok(matcher(['*a*a*a*a*a*a*a*b?'])('xaxaxaxaxaxaxaxbz'));
+  assert.ok(!matcher(['*a*a*a*a*a*a*a*b?'])('a/a/a/a/a/a/a/bz'));
+  assert.ok(matcher(['src/**/*a*a*a*a*a*a*a*.js'])('src/lib/deep/qaaaaaaaq.js'));
+  assert.ok(matcher(['src/*a*a*a*a*a*a*a*.js'])('src/aaaaaaa.js') && !matcher(['src/*a*a*a*a*a*a*a*.js'])('src/a/aaaaaa.js'));
+});
+
+test('glob over the star budget still expands braces and honors escapes', () => {
+  const is = matcher(['{api,web}/*a*b*c*d*e*f*g*.ts', `${escapeGlob('x*y')}/*a*a*a*a*a*a*a*`]);
+  assert.ok(is('api/1a2b3c4d5e6f7g8.ts') && is('web/abcdefg.ts'));
+  assert.ok(!is('db/abcdefg.ts'));
+  assert.ok(is('x*y/aaaaaaa') && !is('xzy/aaaaaaa'));
+});
+
+test('glob counts stars per brace alternative, not across them', () => {
+  const glob = globToRegExp('{a*,b*,c*,d*}/{e*,f*,g*,h*}.js');
+  assert.ok(glob instanceof RegExp);
+  assert.ok(glob.test('a1/h2.js') && glob.test('d/e.js') && !glob.test('x/e.js'));
+  const wide = matcher(['{a*,b*,c*,d*}/**/*.{ts,tsx}']);
+  assert.ok(wide('b1/x/y/z.tsx') && !wide('e1/x.ts'));
+  assert.ok(globToRegExp('{a*,b*,c*,d*,e*,f*,g*,h*}x') instanceof RegExp);
+});
+
+test('glob over the star budget stays linear on adversarial input', () => {
+  const started = Date.now();
+  const inputs = ['a'.repeat(200), 'a/'.repeat(100), `${'a'.repeat(300)}b`];
+  const globs = ['*a'.repeat(40) + 'x', '**/*a'.repeat(20) + 'x', '*?'.repeat(40) + 'x', '{a*,*a}'.repeat(2) + '*a'.repeat(8) + 'x'];
+  for (const glob of globs) for (const input of inputs) assert.equal(globToRegExp(glob).test(input), false);
+  assert.ok(globToRegExp('*a'.repeat(40)).test('a'.repeat(200)));
+  assert.ok(Date.now() - started < 1000);
+});
+
 test('glob matcher treats escaped characters as literal text', () => {
   const is = matcher([`src/${escapeGlob('{a,b}')}/**`, escapeGlob('a/*b?/c\\d.ts'), 'x\\y*']);
   assert.ok(is('src/{a,b}/x.js'));
