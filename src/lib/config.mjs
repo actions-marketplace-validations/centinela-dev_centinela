@@ -1,4 +1,5 @@
 import defaults from '../defaults.json' with { type: 'json' };
+import { checkLinearSafeRegex } from './core.mjs';
 import { AI_PROVIDERS } from './providers.mjs';
 
 export const DEFAULTS = defaults;
@@ -44,7 +45,7 @@ export function parseRemoteRef(spec) {
 
 const ALLOWED_TOP_LEVEL_KEYS = new Set(Object.keys(DEFAULTS));
 
-export function resolveConfig(project = {}) {
+export function resolveConfig(project = {}, { warn = null } = {}) {
   if (!isObject(project)) throw new Error('centinela: the config must be a JSON object');
   const { $schema: _schema, ...rest } = project;
   for (const key of Object.keys(rest)) {
@@ -102,7 +103,9 @@ export function resolveConfig(project = {}) {
   ) {
     throw new Error('centinela: language.reviewLanguage must be a short string or null');
   }
-  config.rules.custom = (config.rules.custom ?? []).map(validateRule);
+  config.rules.custom = (config.rules.custom ?? []).map((rule, index) =>
+    validateRule(rule, index, warn)
+  );
   if (config.rules.astGrep !== undefined) {
     if (!Array.isArray(config.rules.astGrep)) {
       throw new Error('centinela: rules.astGrep must be a list of structural rules');
@@ -232,7 +235,7 @@ function validateStack(stack) {
 }
 
 /** A project rule needs an id, a severity, a message and a pattern or paths. */
-function validateRule(rule, index) {
+function validateRule(rule, index, warn = null) {
   const where = `rules.custom[${index}]`;
   if (!/^[a-z0-9][a-z0-9-]*$/.test(rule?.id ?? ''))
     throw new Error(`centinela: ${where}.id must be lowercase words joined by hyphens`);
@@ -243,11 +246,18 @@ function validateRule(rule, index) {
     throw new Error(`centinela: ${where} needs a pattern, paths or both`);
   for (const key of ['pattern', 'unless']) {
     if (!rule[key]) continue;
+    const flags = key === 'pattern' ? (rule.flags ?? '').replace(/[gy]/g, '') : '';
     try {
-      new RegExp(rule[key], key === 'pattern' ? (rule.flags ?? '').replace(/[gy]/g, '') : '');
+      new RegExp(rule[key], flags);
     } catch (error) {
       throw new Error(
         `centinela: ${where}.${key} is not a valid regular expression: ${error.message}`
+      );
+    }
+    const check = checkLinearSafeRegex(rule[key], flags);
+    if (!check.safe && typeof warn === 'function') {
+      warn(
+        `centinela: warning: ${where}.${key} may cause catastrophic backtracking (${check.reason}); rewrite it without nested quantifiers, overlapping alternations, or backreferences`
       );
     }
   }
@@ -290,10 +300,10 @@ function validateAstGrepRule(rule, index) {
   return rule;
 }
 
-export function parseConfig(text) {
-  if (!text) return resolveConfig({});
+export function parseConfig(text, { warn = null } = {}) {
+  if (!text) return resolveConfig({}, { warn });
   try {
-    return resolveConfig(JSON.parse(text));
+    return resolveConfig(JSON.parse(text), { warn });
   } catch (error) {
     throw new Error(`centinela: invalid config: ${error.message}`);
   }

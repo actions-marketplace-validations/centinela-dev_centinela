@@ -391,13 +391,19 @@ export function diagnoseRepo({
       : path.join(repoRoot, '.github/centinela.json');
     try {
       if (existsSync(targetConfig) && statSync(targetConfig).isFile()) {
-        config = parseConfig(readFileSync(targetConfig, 'utf8'));
+        const configWarnings = [];
+        config = parseConfig(readFileSync(targetConfig, 'utf8'), {
+          warn: msg => configWarnings.push(msg),
+        });
         const relCfg = path.relative(repoRoot, targetConfig) || path.basename(targetConfig);
         checks.push({
           name: 'config',
           status: 'ok',
           detail: `${relCfg} valid (mode=${config.mode}, ai.provider=${config.ai.provider}, ai.profile=${config.ai.profile}, astGrep=${config.rules.astGrep?.length ?? 0})`,
         });
+        for (const msg of configWarnings) {
+          checks.push({ name: 'config-regex', status: 'warn', detail: msg });
+        }
       } else if (explicitConfig) {
         checks.push({ name: 'config', status: 'fail', detail: `config file not found: ${configFile}` });
       } else {

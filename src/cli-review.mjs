@@ -330,13 +330,13 @@ export function createGitLocalSource({ dir = '.', staged = false, base = null } 
   };
 }
 
-function loadLocalConfig({ dir, configFile = null }) {
+function loadLocalConfig({ dir, configFile = null, warn = console.warn }) {
   const target = configFile ? path.resolve(configFile) : path.join(dir, '.github/centinela.json');
   if (configFile && !existsSync(target)) {
     throw new Error(`centinela review: config file not found: ${configFile}`);
   }
-  if (!existsSync(target)) return resolveConfig({});
-  return parseConfig(readFileSync(target, 'utf8'));
+  if (!existsSync(target)) return resolveConfig({}, { warn });
+  return parseConfig(readFileSync(target, 'utf8'), { warn });
 }
 
 function normalizeDeterministicFinding(f) {
@@ -348,7 +348,9 @@ function normalizeDeterministicFinding(f) {
         ? (custom.en ?? Object.values(custom)[0] ?? '')
         : f.id === 'ast-grep-unchecked'
           ? 'Structural rules (ast-grep) could not check this: it is too large, past the 40-file limit, missing from the diff, or ast-grep failed. A maintainer should review it by hand.'
-          : f.id === 'typo'
+          : f.id === 'pattern-line-too-long'
+            ? `Custom pattern rules skipped ${f.params?.count === 1 ? '1 line' : `${f.params?.count} lines`} longer than ${f.params?.maxLength} characters. A maintainer should review the skipped lines by hand.`
+            : f.id === 'typo'
           ? `Possible typo "${f.params?.typo}"${f.params?.corrections?.length ? ` (suggestions: ${f.params.corrections.join(', ')})` : ''}.`
           : `Deterministic rule "${f.id}" matched.`;
   return {
@@ -377,9 +379,10 @@ export async function reviewLocalRepo({
   env = process.env,
   model = null,
   source = null,
+  warn = console.warn,
 } = {}) {
   const localSource = source ?? createGitLocalSource({ dir, staged, base });
-  const config = loadLocalConfig({ dir: localSource.root, configFile });
+  const config = loadLocalConfig({ dir: localSource.root, configFile, warn });
   const files = await localSource.pullFiles();
   if (!files.length) {
     return {
@@ -443,6 +446,7 @@ export async function reviewLocalRepo({
     glossary: null,
     dependencies,
     typos: typos ?? [],
+    warn,
   };
 
   const deterministicRaw = [
@@ -600,13 +604,15 @@ export async function runReviewCli(argv = process.argv.slice(2), log = console.l
   if (!VALID_FORMATS.has(format)) {
     throw new Error(`centinela review: invalid --format "${format}" (expected text, json, or prompt)`);
   }
+  const { warn = console.warn, ...reviewExtra } = extra;
   const result = await reviewLocalRepo({
     dir: path.resolve(values.dir || '.'),
     staged: Boolean(values.staged),
     base: values.base ?? null,
     configFile: values.config ?? null,
     ai: Boolean(values.ai),
-    ...extra,
+    warn,
+    ...reviewExtra,
   });
   log(formatReviewOutput(result, format));
   const hasBlocking = result.findings.some(f => f.severity === 'blocking');

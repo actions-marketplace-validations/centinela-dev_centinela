@@ -313,10 +313,13 @@ export function checkDependencies(ctx) {
   return results;
 }
 
+export const MAX_PATTERN_LINE_LENGTH = 2000;
+
 /** Compile the project's own rules from the config into the shape pack rules use. */
 export function customRules(config) {
   return (config.rules.custom ?? []).map(rule => ({
     ...rule,
+    _custom: true,
     pattern: rule.pattern
       ? new RegExp(rule.pattern, (rule.flags ?? '').replace(/[gy]/g, ''))
       : null,
@@ -329,10 +332,14 @@ export function checkPatterns(ctx) {
   const results = [];
   const isTest = matcher(ctx.config.paths.tests);
   const rules = [...(ctx.rules ?? []), ...customRules(ctx.config)];
+  const warnedLines = new Set();
+  const skippedCustomByFile = new Map();
   for (const rule of rules) {
     const inPaths = rule.paths ? matcher(rule.paths) : () => true;
     const excluded = matcher(rule.exclude ?? []);
     const params = rule.message ? { message: rule.message } : {};
+    // Built-in blocking/maintainer rules run on every line so padding cannot bypass them.
+    const enforceLineLimit = Boolean(rule._custom) || rule.severity === 'suggestion';
     for (const file of ctx.files) {
       const name = file.filename;
       if (file.status === 'removed' || !inPaths(name) || excluded(name)) continue;
@@ -342,11 +349,41 @@ export function checkPatterns(ctx) {
         continue;
       }
       for (const { line, text } of addedLines(file.patch)) {
+        if (enforceLineLimit && text.length > MAX_PATTERN_LINE_LENGTH) {
+          const lineKey = `${name}:${line}`;
+          if (!warnedLines.has(lineKey)) {
+            warnedLines.add(lineKey);
+            if (typeof ctx.warn === 'function') {
+              ctx.warn(
+                `centinela: skipping pattern checks on ${lineKey} (${text.length} chars exceeds ${MAX_PATTERN_LINE_LENGTH}-char limit)`
+              );
+            }
+          }
+          if (rule._custom) {
+            let skipped = skippedCustomByFile.get(name);
+            if (!skipped) {
+              skipped = new Set();
+              skippedCustomByFile.set(name, skipped);
+            }
+            skipped.add(line);
+          }
+          continue;
+        }
         if (rule.pattern.test(text) && !rule.unless?.test(text)) {
           results.push(finding(rule.id, rule.severity, params, { file: name, line }));
         }
       }
     }
+  }
+  for (const [file, lines] of skippedCustomByFile) {
+    results.push(
+      finding(
+        'pattern-line-too-long',
+        'maintainer',
+        { count: lines.size, maxLength: MAX_PATTERN_LINE_LENGTH },
+        { file }
+      )
+    );
   }
   return results;
 }

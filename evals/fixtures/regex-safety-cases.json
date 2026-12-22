@@ -1,0 +1,49 @@
+[
+  {
+    "id": "regex-safety-long-line-keeps-blocking-builtin",
+    "title": "fix(electron): update window config",
+    "body": "Updates browser window options.\n\n## Why\nMatch upstream defaults.\n\n## How to test\nRun app.",
+    "author": "contributor",
+    "packs": ["electron"],
+    "files": [
+      {
+        "filename": "src/main.js",
+        "status": "modified",
+        "patch": "@@ -1,0 +1,1 @@\n+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                sandbox: false"
+      }
+    ],
+    "expect": {
+      "mustFind": ["electron-hardening"],
+      "mustNotFind": ["pattern-line-too-long"]
+    }
+  },
+  {
+    "id": "regex-safety-long-line-skips-custom-rule",
+    "title": "fix(core): update parser",
+    "body": "Updates parser.\n\n## Why\nKeep output consistent.\n\n## How to test\nRun tests.",
+    "author": "contributor",
+    "config": {
+      "rules": {
+        "custom": [
+          {
+            "id": "custom-needle",
+            "severity": "suggestion",
+            "message": "Avoid needle",
+            "pattern": "needle"
+          }
+        ]
+      }
+    },
+    "files": [
+      {
+        "filename": "src/parser.js",
+        "status": "modified",
+        "patch": "@@ -1,0 +1,1 @@\n+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                needle"
+      }
+    ],
+    "expect": {
+      "mustFind": ["pattern-line-too-long"],
+      "mustNotFind": ["custom-needle"]
+    }
+  }
+]

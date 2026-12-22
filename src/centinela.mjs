@@ -155,7 +155,7 @@ const runContext = ({
  * The project config, read from the base branch through the API so a pull request can never
  * change its own rules. Supports `"extends": "owner/repo/path.json[@ref]"` for fleet sharing.
  */
-export async function loadConfig({ client, file, ref }) {
+export async function loadConfig({ client, file, ref, warn = null }) {
   let rawText;
   if (file) {
     rawText = readFileSync(file, 'utf8');
@@ -186,7 +186,7 @@ export async function loadConfig({ client, file, ref }) {
       }
     }
   }
-  return parseConfig(JSON.stringify(parsed));
+  return parseConfig(JSON.stringify(parsed), { warn });
 }
 
 /** Changes whenever Centinela or the project config changes, so open items are reviewed once more. */
@@ -754,6 +754,7 @@ export async function triagePullRequest({
         glossary: learned.glossary,
         dependencies,
         typos: typos ?? [],
+        warn: log,
       }),
       ...(astGrepFindings ?? []),
       ...hygiene.findings,
@@ -2329,6 +2330,7 @@ export async function main(argv = process.argv.slice(2), env = process.env, log 
     client: createClient({ token, repo }),
     file: target.configFile,
     ref: target.ref,
+    warn: log,
   });
   const badProvider = invalidProviderSetting(env);
   if (badProvider && (config.ai?.provider ?? 'auto') === 'auto') {

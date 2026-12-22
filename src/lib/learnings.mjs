@@ -1,4 +1,4 @@
-import { escapeGlob, matcher, sha256 } from './core.mjs';
+import { escapeGlob, isLinearSafeRegex, matcher, sha256 } from './core.mjs';
 import { parseRemoteRef } from './config.mjs';
 
 export const EMPTY_LEARNINGS = {
@@ -444,12 +444,7 @@ function isSafeRegexPattern(pattern) {
   if (typeof pattern !== 'string') return false;
   const trimmed = pattern.trim();
   if (!trimmed || trimmed.length > 200) return false;
-  try {
-    new RegExp(trimmed);
-    return true;
-  } catch {
-    return false;
-  }
+  return isLinearSafeRegex(trimmed);
 }
 
 const REVERT_TITLE = /^revert\b/i;
@@ -1410,7 +1405,13 @@ export function planLearningUpdates({
       entry.status = 'retired';
       retirements.push({ id: entry.id, scope: 'repo', dismissRate: stats.dismissRate });
     }
-    if (entry.status === 'active' && entry.pattern && stats.accepted >= 2 && stats.dismissed === 0) {
+    if (
+      entry.status === 'active' &&
+      entry.pattern &&
+      isSafeRegexPattern(entry.pattern) &&
+      stats.accepted >= 2 &&
+      stats.dismissed === 0
+    ) {
       promotions.push({
         id: entry.id,
         severity: entry.severity,
@@ -1469,7 +1470,7 @@ export function planLearningUpdates({
       category: raw.category ?? 'convention',
       severity: raw.severity === 'maintainer' ? 'maintainer' : 'suggestion',
       rule: raw.rule,
-      pattern: raw.pattern ?? null,
+      pattern: isSafeRegexPattern(raw.pattern) ? raw.pattern.trim() : null,
       origin: raw.origin ?? { repo: repoShort },
       stats: { byRepo: { [repoShort]: { shown: 0, accepted: 1, dismissed: 0 } } },
       status: 'active',

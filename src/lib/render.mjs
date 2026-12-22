@@ -176,6 +176,8 @@ const MESSAGES = {
     },
     'ast-grep-unchecked': () =>
       'Structural rules (ast-grep) could not check this: it is too large, past the 40-file limit, missing from the GitHub diff, or ast-grep failed. A maintainer should review it by hand.',
+    'pattern-line-too-long': p =>
+      `Custom pattern rules skipped ${p.count === 1 ? '1 line' : `${p.count} lines`} longer than ${p.maxLength} characters. A maintainer should review the skipped lines by hand.`,
   },
   es: {
     title: p =>
@@ -310,6 +312,8 @@ const MESSAGES = {
     },
     'ast-grep-unchecked': () =>
       'Las reglas estructurales (ast-grep) no pudieron revisar esto: es muy grande, supera el límite de 40 archivos, no viene en el diff de GitHub o ast-grep falló. Un mantenedor debe revisarlo a mano.',
+    'pattern-line-too-long': p =>
+      `Las reglas personalizadas de patrones omitieron ${p.count === 1 ? '1 línea' : `${p.count} líneas`} de más de ${p.maxLength} caracteres. Un mantenedor debe revisar esas líneas a mano.`,
   },
   esTu: {
     'title-lines': p => `Por favor escribe el título en una sola línea: ${code(p.title)}.`,
@@ -403,6 +407,7 @@ const MESSAGES = {
 // These read the same in tú and usted, so the tú catalog reuses them.
 const ES_NEUTRAL = [
   'ast-grep-unchecked',
+  'pattern-line-too-long',
   'title',
   'dialect',
   'locale-parity',
