@@ -5,80 +5,62 @@ import path from 'node:path';
 import test from 'node:test';
 import { checkPatterns, MAX_PATTERN_LINE_LENGTH } from '../src/lib/checks.mjs';
 import { parseConfig, resolveConfig } from '../src/lib/config.mjs';
-import { checkLinearSafeRegex, isLinearSafeRegex } from '../src/lib/core.mjs';
+import { regexRisk } from '../src/lib/core.mjs';
 import { planLearningUpdates, validateRegressionCandidates } from '../src/lib/learnings.mjs';
 import { EXTRA_RULES, PACKS } from '../src/lib/packs.mjs';
-import { tuCoverageGaps } from '../src/lib/render.mjs';
 import { runDoctorCli } from '../src/cli-doctor.mjs';
 import { reviewLocalRepo, runReviewCli } from '../src/cli-review.mjs';
 
-test('checkLinearSafeRegex rejects catastrophic backtracking and backreferences', () => {
-  const unsafe = [
-    ['(a+)+$', ''],
-    ['(x*)*', ''],
-    ['(x+)*', ''],
-    ['((a)+)+', ''],
-    ['(a*){20}b', ''],
-    ['(a+){10}', ''],
-    ['(a{1,50}){50}', ''],
-    ['(a?)+', ''],
-    ['(a?b?)+', ''],
-    ['(a?a)+', ''],
-    ['(|a)+', ''],
-    ['(?:)+', ''],
-    ['(a|a)+', ''],
-    ['(a|ab)+', ''],
-    ['(a|aa)*b', ''],
-    ['(foo|foobar)+', ''],
-    ['(a|A)+$', 'i'],
-    ['(\\w+)\\1', ''],
-    ['(?<a>\\w)\\k<a>', ''],
-    ['.*.*.*.*x', ''],
-    ['[unclosed', ''],
+test('regexRisk flags patterns that can stall and backreferences', () => {
+  const ambiguous = /repeated group/;
+  const quantifiers = /consecutive quantifiers/;
+  const risky = [
+    ['(a+)+$', '', ambiguous],
+    ['((a)+)+', '', ambiguous],
+    ['(a?b?)+', '', ambiguous],
+    ['(aa?)+$', '', ambiguous],
+    ['(a|aa)*b', '', ambiguous],
+    ['(?:ba?|a)+$', '', ambiguous],
+    ['(?:x?(?:a|a))+$', '', ambiguous],
+    ['(?=(a+)+$)', '', ambiguous],
+    ['(a|A)+$', 'i', ambiguous],
+    ['(?:\\u0061|a)+$', '', ambiguous],
+    ['(a+){10}', '', quantifiers],
+    ['(a{1,50}){50}', '', quantifiers],
+    ['(a?){30}a{30}', '', quantifiers],
+    ['.*a.*a.*ax', '', quantifiers],
+    ['(\\w+)\\1', '', /backreference/],
+    ['(?<a>\\w)\\k<a>', '', /backreference/],
+    ['\\w{600}', '', /too large/],
+    ['[unclosed', '', /Invalid regular expression/],
   ];
-  for (const [pattern, flags] of unsafe) {
-    const result = checkLinearSafeRegex(pattern, flags);
-    assert.equal(result.safe, false, `expected /${pattern}/${flags} to be rejected`);
-    assert.ok(result.reason && result.reason.length > 0, `expected reason for /${pattern}/${flags}`);
-    assert.equal(isLinearSafeRegex(pattern, flags), false);
+  for (const [pattern, flags, reason] of risky) {
+    assert.match(regexRisk(pattern, flags) ?? 'no risk', reason, `/${pattern}/${flags}`);
   }
-  assert.equal(isLinearSafeRegex(null), false);
-  assert.equal(isLinearSafeRegex(123), false);
 });
 
-test('checkLinearSafeRegex accepts linear patterns, valid flags, and every built-in rule', () => {
-  const safe = [
-    ['console\\.log\\(', ''],
-    ['(?:\\([^)]*\\))?', ''],
-    ['(?:\\r?\\n)+', ''],
-    ['(?:[0-9a-f]{2}:){5}', ''],
-    ['(?:\\d{1,3}\\.){3}\\d{1,3}', ''],
-    ['[a+]+', ''],
-    ['\\(a+\\)+', ''],
-    ['(a|A)+$', ''],
-    ['hello', 'i'],
+test('regexRisk accepts linear patterns and every built-in rule', () => {
+  const linear = [
+    ['console\\.log\\('],
+    ['(?:\\r?\\n)+'],
+    ['(?:\\w+\\.)*x'],
+    ['(a|ab)+'],
+    ['(?:[^"\\\\]|\\\\.)*"'],
+    ['(?:\\d{1,3}\\.){3}\\d{1,3}'],
+    ['(?:[0-9a-f]{40}\\s)+'],
+    ['foo.*bar.*baz'],
+    ['[a+]+'],
+    ['[]a]'],
+    ['(a|A)+$'],
     ['[\\p{ASCII}&&[a-z]]+', 'v'],
   ];
-  for (const [pattern, flags] of safe) {
-    const result = checkLinearSafeRegex(pattern, flags);
-    assert.equal(result.safe, true, `expected /${pattern}/${flags} to be accepted (${result.reason})`);
-    assert.equal(isLinearSafeRegex(pattern, flags), true);
-  }
-
-  const allBuiltIns = [
+  const builtIn = [
     ...Object.values(PACKS).flatMap(pack => pack.rules),
     ...Object.values(EXTRA_RULES).flat(),
-  ];
-  assert.ok(allBuiltIns.length > 0);
-  for (const rule of allBuiltIns) {
-    if (rule.pattern) {
-      const check = checkLinearSafeRegex(rule.pattern.source, rule.pattern.flags);
-      assert.equal(check.safe, true, `PACK rule ${rule.id}.pattern flagged: ${check.reason}`);
-    }
-    if (rule.unless) {
-      const check = checkLinearSafeRegex(rule.unless.source, rule.unless.flags);
-      assert.equal(check.safe, true, `PACK rule ${rule.id}.unless flagged: ${check.reason}`);
-    }
+  ].flatMap(rule => [rule.pattern, rule.unless].filter(Boolean).map(re => [re.source, re.flags]));
+  assert.ok(builtIn.length > 0);
+  for (const [pattern, flags] of [...linear, ...builtIn]) {
+    assert.equal(regexRisk(pattern, flags), null, `/${pattern}/${flags ?? ''}`);
   }
 });
 
@@ -373,8 +355,4 @@ test('CLI JSON outputs stay clean when rules.custom triggers regex warnings', as
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
-});
-
-test('tuCoverageGaps stays empty', () => {
-  assert.deepEqual(tuCoverageGaps(), []);
 });

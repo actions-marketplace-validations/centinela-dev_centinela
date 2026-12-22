@@ -1,4 +1,4 @@
-import { escapeGlob, isLinearSafeRegex, matcher, sha256 } from './core.mjs';
+import { escapeGlob, matcher, regexRisk, sha256 } from './core.mjs';
 import { parseRemoteRef } from './config.mjs';
 
 export const EMPTY_LEARNINGS = {
@@ -444,7 +444,7 @@ function isSafeRegexPattern(pattern) {
   if (typeof pattern !== 'string') return false;
   const trimmed = pattern.trim();
   if (!trimmed || trimmed.length > 200) return false;
-  return isLinearSafeRegex(trimmed);
+  return regexRisk(trimmed) === null;
 }
 
 const REVERT_TITLE = /^revert\b/i;

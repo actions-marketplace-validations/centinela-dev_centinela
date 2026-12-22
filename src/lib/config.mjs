@@ -1,5 +1,5 @@
 import defaults from '../defaults.json' with { type: 'json' };
-import { checkLinearSafeRegex } from './core.mjs';
+import { regexRisk } from './core.mjs';
 import { AI_PROVIDERS } from './providers.mjs';
 
 export const DEFAULTS = defaults;
@@ -254,10 +254,10 @@ function validateRule(rule, index, warn = null) {
         `centinela: ${where}.${key} is not a valid regular expression: ${error.message}`
       );
     }
-    const check = checkLinearSafeRegex(rule[key], flags);
-    if (!check.safe && typeof warn === 'function') {
+    const risk = regexRisk(rule[key], flags);
+    if (risk && typeof warn === 'function') {
       warn(
-        `centinela: warning: ${where}.${key} may cause catastrophic backtracking (${check.reason}); rewrite it without nested quantifiers, overlapping alternations, or backreferences`
+        `centinela: warning: ${where}.${key} may cause catastrophic backtracking (${risk}); rewrite it without nested quantifiers, overlapping alternations, or backreferences`
       );
     }
   }

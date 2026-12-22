@@ -604,15 +604,13 @@ export async function runReviewCli(argv = process.argv.slice(2), log = console.l
   if (!VALID_FORMATS.has(format)) {
     throw new Error(`centinela review: invalid --format "${format}" (expected text, json, or prompt)`);
   }
-  const { warn = console.warn, ...reviewExtra } = extra;
   const result = await reviewLocalRepo({
     dir: path.resolve(values.dir || '.'),
     staged: Boolean(values.staged),
     base: values.base ?? null,
     configFile: values.config ?? null,
     ai: Boolean(values.ai),
-    warn,
-    ...reviewExtra,
+    ...extra,
   });
   log(formatReviewOutput(result, format));
   const hasBlocking = result.findings.some(f => f.severity === 'blocking');
