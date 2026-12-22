@@ -4,6 +4,9 @@ All notable changes to Centinela are documented in this file.
 
 ## [Unreleased]
 
+### Added
+- **Cloud server as a reusable workflow input (`.github/workflows/reusable-centinela.yml`):** callers can pass `cloud-url` under `with:`; when it is empty, both jobs use the `CENTINELA_CLOUD_URL` variable as before.
+
 ### Fixed
 - **Glob budget fails closed (`src/lib/core.mjs`):** a glob over the `*` budget no longer turns its `*` and `?` into literal text, which silently stopped a broad `paths.sensitive` glob from matching and skipped the maintainer gate. Such a glob now uses a linear matcher with its wildcards, brace alternation and escapes intact, so it stays correct and cannot backtrack. Stars are counted per brace alternative (the largest one) instead of summed, so `{a*,b*,c*,d*}` stays on the RegExp path.
 - **Glob matching (`src/lib/core.mjs`):** `{a,b}` alternation (nested too) now matches in every configured path glob (`paths.*`, `size.ignore`, rule `paths` / `exclude`, `ai.pathInstructions`); it was treated as literal text, so such a glob never matched a file. `[` / `]` stay literal so route paths like `app/[id]/page.tsx` still match, and an unclosed `{` or a single-option `{a}` stays literal. A backslash makes the next character literal, and review comment paths harvested into learnings are escaped with `escapeGlob`, so a file name with `*`, `?`, `{`, `}` or `\` matches only itself.
