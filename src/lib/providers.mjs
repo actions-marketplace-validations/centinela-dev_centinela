@@ -60,11 +60,20 @@ export const PROVIDER_CAPABILITIES = {
 
 /** USD per 1M tokens (input / output); used for operator telemetry and USD spending caps. */
 const MODEL_PRICING = [
-  [/opus-5-5|opus-5\.5/i, { in: 4, out: 20, cacheRead: 0.05 }],
-  [/sonnet-5-5|sonnet-5\.5/i, { in: 2, out: 10, cacheRead: 0.05 }],
-  [/opus/i, { in: 15, out: 75, cacheRead: 0.1 }],
+  [/(?:fable|mythos)-5[-.]2/i, { in: 8, out: 40, cacheRead: 0.025 }],
+  [/(?:fable|mythos)-5[-.]1/i, { in: 10, out: 50, cacheRead: 0.025 }],
+  [/(?:fable|mythos)-5/i, { in: 10, out: 50, cacheRead: 0.1 }],
+  [/opus-5[-.][56]/i, { in: 4, out: 20, cacheRead: 0.05 }],
+  [/opus-4[-.]1|opus-4-(?:0|20\d{6})|3-opus/i, { in: 15, out: 75, cacheRead: 0.1 }],
+  [/opus/i, { in: 5, out: 25, cacheRead: 0.1 }],
+  [/sonnet-5[-.][56]/i, { in: 2, out: 10, cacheRead: 0.05 }],
+  [/sonnet-5/i, { in: 2, out: 10, cacheRead: 0.1 }],
   [/sonnet/i, { in: 3, out: 15, cacheRead: 0.1 }],
-  [/haiku/i, { in: 0.8, out: 4, cacheRead: 0.1 }],
+  [
+    /haiku-5[-.]5/i,
+    { in: 0.1, out: 0.5, cacheRead: 0.1, long: { over: 100_000, in: 0.5, out: 2.5 } },
+  ],
+  [/haiku/i, { in: 1, out: 5, cacheRead: 0.1 }],
   [/gpt-4\.1-mini|gpt-4o-mini/i, { in: 0.4, out: 1.6, cacheRead: 0.5 }],
   [/gpt-5|gpt-4\.1|gpt-4o/i, { in: 2.5, out: 10, cacheRead: 0.5 }],
   [/gemini.*flash-lite/i, { in: 0.1, out: 0.4, cacheRead: 0.25 }],
@@ -81,8 +90,10 @@ export function estimateCostUsd({ model = '', usage = null, provider = null } = 
   if (provider === 'github-models') {
     return { usd: 0, input, output, cacheRead, cacheWrite };
   }
-  const rates = MODEL_PRICING.find(([re]) => re.test(String(model)))?.[1] ?? null;
-  if (!rates) return { usd: null, input, output, cacheRead, cacheWrite };
+  const listed = MODEL_PRICING.find(([re]) => re.test(String(model)))?.[1] ?? null;
+  if (!listed) return { usd: null, input, output, cacheRead, cacheWrite };
+  const isLong = listed.long && input + cacheRead + cacheWrite > listed.long.over;
+  const rates = isLong ? { ...listed, ...listed.long } : listed;
   const cacheReadMult =
     rates.cacheRead ?? (provider ? providerCapabilities(provider).cacheReadMultiplier : 0.1);
   const usd =

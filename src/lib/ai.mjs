@@ -15,13 +15,12 @@ export const AI_RUNS_MARKER = '<!-- centinela-ai-runs ';
 export const AI_FINDINGS_MARKER = '<!-- centinela-ai-findings ';
 export const AI_COSTS_MARKER = '<!-- centinela-ai-costs ';
 export const AI_MANUAL_MARKER = '<!-- centinela-ai-manual -->';
-export const MAX_COST_MONTHS = 12;
-export const FAST_MAX_OUTPUT_TOKENS = 16_000;
-export const DEEP_MAX_OUTPUT_TOKENS = 64_000;
-export const EXPLORE_STEP_MAX_OUTPUT_TOKENS = 2_048;
-export const VERIFIER_MAX_OUTPUT_TOKENS = 4_096;
-export const EXPLORE_MAX_TOOL_CALLS_PER_STEP = 4;
-export const EXPLORE_MAX_SUMMARY_CHARS = 16_000;
+const FAST_MAX_OUTPUT_TOKENS = 16_000;
+const DEEP_MAX_OUTPUT_TOKENS = 64_000;
+const EXPLORE_STEP_MAX_OUTPUT_TOKENS = 2_048;
+const VERIFIER_MAX_OUTPUT_TOKENS = 4_096;
+const EXPLORE_MAX_TOOL_CALLS_PER_STEP = 4;
+const EXPLORE_MAX_SUMMARY_CHARS = 16_000;
 const FINDING_MARKER = '<!-- centinela-ai-finding fp=';
 // Measured on real pull requests: code and Spanish run about 2.4 characters per token.
 const CHARS_PER_TOKEN = 2.3;
@@ -607,52 +606,27 @@ function isCentinelaReview(review, botLogin) {
 }
 
 /** Formats an epoch timestamp as a UTC `YYYY-MM` bucket key. */
-export function utcMonthKey(now = Date.now()) {
+function utcMonthKey(now = Date.now()) {
   const date = new Date(now);
   return `${date.getUTCFullYear()}-${String(date.getUTCMonth() + 1).padStart(2, '0')}`;
 }
 
-function formatAiCosts(entries = []) {
-  return entries
-    .filter(e => e && /^\d{4}-(0[1-9]|1[0-2])$/.test(e.month) && Number.isFinite(e.usd) && e.usd >= 0)
-    .map(e => `${e.month}:${e.usd.toFixed(6)}`)
-    .join(',');
-}
-
-/** Reads monthly USD cost buckets anchored in Centinela's AI comment header. */
-export function readAiCosts(body = '') {
+/** Reads the `{ month, usd }` spend recorded in Centinela's AI comment header, or null. */
+export function readAiCost(body = '') {
   const match = String(body ?? '')
     .slice(0, MAX_HEADER_CHARS)
     .match(
-      /^<!-- centinela-ai [^\n]*-->\r?\n(?:<!-- centinela-ai-runs [0-9,]* -->\r?\n)?(?:<!-- centinela-ai-blobs [A-Za-z0-9_-]+ -->\r?\n)?(?:<!-- centinela-ai-findings [A-Za-z0-9_-]+ -->\r?\n)?<!-- centinela-ai-costs ([0-9:,.-]*) -->/
+      /^<!-- centinela-ai [^\n]*-->\r?\n(?:<!-- centinela-ai-runs [0-9,]* -->\r?\n)?(?:<!-- centinela-ai-blobs [A-Za-z0-9_-]+ -->\r?\n)?(?:<!-- centinela-ai-findings [A-Za-z0-9_-]+ -->\r?\n)?<!-- centinela-ai-costs (\d{4}-(?:0[1-9]|1[0-2])):(\d+(?:\.\d+)?) -->/
     );
-  if (!match || !match[1]) return [];
-  const entries = [];
-  for (const part of match[1].split(',')) {
-    const pair = part.match(/^(\d{4}-(?:0[1-9]|1[0-2])):([0-9]+(?:\.[0-9]+)?)$/);
-    if (!pair) continue;
-    const usd = Number(pair[2]);
-    if (Number.isFinite(usd) && usd >= 0) entries.push({ month: pair[1], usd });
-  }
-  return entries;
+  return match ? { month: match[1], usd: Number(match[2]) } : null;
 }
 
-/** Adds one review's USD cost to its UTC month bucket, preserving prior entries when unknown. */
-export function appendAiCost(existingEntries = [], { now = Date.now(), usd } = {}) {
-  const base = Array.isArray(existingEntries) ? existingEntries.map(e => ({ ...e })) : [];
-  if (typeof usd !== 'number' || !Number.isFinite(usd) || usd < 0) return base;
+/** Adds one review's cost to the current UTC month; an unknown cost keeps the previous record. */
+export function addAiCost(previous, { now = Date.now(), usd } = {}) {
+  if (!Number.isFinite(usd) || usd < 0) return previous;
   const month = utcMonthKey(now);
-  const byMonth = new Map();
-  for (const entry of base) {
-    if (entry && /^\d{4}-(0[1-9]|1[0-2])$/.test(entry.month) && Number.isFinite(entry.usd) && entry.usd >= 0) {
-      byMonth.set(entry.month, Number(((byMonth.get(entry.month) ?? 0) + entry.usd).toFixed(6)));
-    }
-  }
-  byMonth.set(month, Number(((byMonth.get(month) ?? 0) + usd).toFixed(6)));
-  return [...byMonth.entries()]
-    .sort(([a], [b]) => a.localeCompare(b))
-    .slice(-MAX_COST_MONTHS)
-    .map(([m, total]) => ({ month: m, usd: total }));
+  const prior = previous?.month === month ? previous.usd : 0;
+  return { month, usd: Number((prior + usd).toFixed(6)) };
 }
 
 /** Sums recorded USD spend for the current UTC month across bot-authored Centinela AI comments. */
@@ -668,9 +642,8 @@ export function sumMonthlyCostUsd({ comments = [], botLogin = null, now = Date.n
     ) {
       continue;
     }
-    for (const entry of readAiCosts(comment.body)) {
-      if (entry.month === month) total += entry.usd;
-    }
+    const cost = readAiCost(comment.body);
+    if (cost?.month === month) total += cost.usd;
   }
   return Number(total.toFixed(6));
 }
@@ -772,89 +745,36 @@ export function estimateMaxReviewCostUsd({
  * steps down `deep` -> `fast` -> `fast` without exploration and reports `stillOverCap`.
  */
 export function applyReviewCostCap({
-  promptTokens,
   config = {},
-  provider = null,
   tier = 'deep',
   agentic = config.ai?.agentic !== false,
-  maxInputTokens = config.ai?.maxInputTokens ?? 180_000,
+  ...request
 } = {}) {
-  const cap = config.ai?.maxCostUsdPerReview ?? null;
-  if (cap === null) {
-    return {
-      tier,
-      agentic,
-      downgraded: false,
-      initialEstimateUsd: null,
-      finalEstimateUsd: null,
-      capUsd: null,
-      stillOverCap: false,
-      reason: null,
+  const capUsd = config.ai?.maxCostUsdPerReview ?? null;
+  const estimate = (nextTier, nextAgentic) =>
+    estimateMaxReviewCostUsd({ ...request, config, tier: nextTier, agentic: nextAgentic });
+  const initialEstimateUsd = capUsd === null ? null : estimate(tier, agentic);
+  let choice = { tier, agentic, finalEstimateUsd: initialEstimateUsd };
+  for (const nextAgentic of [agentic, false]) {
+    if (choice.finalEstimateUsd === null || choice.finalEstimateUsd <= capUsd) break;
+    choice = {
+      tier: 'fast',
+      agentic: nextAgentic,
+      finalEstimateUsd: estimate('fast', nextAgentic),
     };
   }
-  const initialEstimateUsd = estimateMaxReviewCostUsd({
-    promptTokens,
-    config,
-    provider,
-    tier,
-    agentic,
-    maxInputTokens,
-  });
-  if (initialEstimateUsd === null || initialEstimateUsd <= cap) {
-    return {
-      tier,
-      agentic,
-      downgraded: false,
-      initialEstimateUsd,
-      finalEstimateUsd: initialEstimateUsd,
-      capUsd: cap,
-      stillOverCap: false,
-      reason: null,
-    };
-  }
-
-  let nextTier = tier;
-  let nextAgentic = agentic;
-  let finalEstimateUsd = initialEstimateUsd;
-  if (nextTier === 'deep') {
-    nextTier = 'fast';
-    finalEstimateUsd = estimateMaxReviewCostUsd({
-      promptTokens,
-      config,
-      provider,
-      tier: nextTier,
-      agentic: nextAgentic,
-      maxInputTokens,
-    });
-  }
-  if (nextAgentic && finalEstimateUsd !== null && finalEstimateUsd > cap) {
-    nextAgentic = false;
-    finalEstimateUsd = estimateMaxReviewCostUsd({
-      promptTokens,
-      config,
-      provider,
-      tier: nextTier,
-      agentic: nextAgentic,
-      maxInputTokens,
-    });
-  }
-  const downgraded = nextTier !== tier || nextAgentic !== agentic;
   return {
-    tier: nextTier,
-    agentic: nextAgentic,
-    downgraded,
+    ...choice,
     initialEstimateUsd,
-    finalEstimateUsd,
-    capUsd: cap,
-    stillOverCap: finalEstimateUsd !== null && finalEstimateUsd > cap,
-    reason: downgraded ? 'per-review-budget' : null,
+    capUsd,
+    downgraded: choice.tier !== tier || choice.agentic !== agentic,
+    stillOverCap: choice.finalEstimateUsd !== null && choice.finalEstimateUsd > capUsd,
   };
 }
 
 /**
  * Enforces per-PR hourly and total auto-review caps combining immutable GitHub PR review
  * timestamps with Centinela's authenticated AI comment run history (covering zero-inline runs).
- * Count caps run before the optional fail-closed monthly USD cap.
  */
 export function checkAutoReviewQuota({
   reviews = [],
@@ -862,8 +782,6 @@ export function checkAutoReviewQuota({
   botLogin = null,
   now = Date.now(),
   config = {},
-  monthlyCostUsd = undefined,
-  checkMonthly = true,
 }) {
   const maxPerHour =
     config.ai?.maxAutoReviewsPerHour === undefined ? 4 : config.ai.maxAutoReviewsPerHour;
@@ -886,29 +804,6 @@ export function checkAutoReviewQuota({
   }
   if (maxPerPr !== null && total >= maxPerPr) {
     return { allowed: false, reason: 'pr-limit', inLastHour, total };
-  }
-  const maxPerMonth = config.ai?.maxCostUsdPerMonth ?? null;
-  if (checkMonthly && maxPerMonth !== null) {
-    if (typeof monthlyCostUsd !== 'number' || !Number.isFinite(monthlyCostUsd)) {
-      return {
-        allowed: false,
-        reason: 'monthly-budget-unknown',
-        inLastHour,
-        total,
-        monthlyCostUsd: null,
-        maxCostUsdPerMonth: maxPerMonth,
-      };
-    }
-    if (monthlyCostUsd >= maxPerMonth) {
-      return {
-        allowed: false,
-        reason: 'monthly-budget',
-        inLastHour,
-        total,
-        monthlyCostUsd,
-        maxCostUsdPerMonth: maxPerMonth,
-      };
-    }
   }
   return { allowed: true, reason: null, inLastHour, total };
 }
@@ -1652,7 +1547,6 @@ const TEXT_ES_TU = {
   },
   footer:
     'Pedida por un mantenedor. Ayuda a quien revisa y nunca cambia el estado de Centinela. Tras un commit nuevo, aplica otra vez la etiqueta `centinela: ai-review` o comenta `/centinela review`.',
-  estimatedCost: usd => ` · Costo estimado: ~$${usd.toFixed(4)}`,
 };
 
 const MAX_SUGGESTION_LINES = 40;
@@ -1765,7 +1659,7 @@ export function renderAiComment({
   profile = 'assertive',
   linkedIssues = [],
   showAgentPrompt = false,
-  costEntries = [],
+  cost = null,
   costUsd = null,
   showCost = false,
 }) {
@@ -1775,8 +1669,7 @@ export function renderAiComment({
   if (recentRuns.length) headerLines.push(`${AI_RUNS_MARKER}${recentRuns.join(',')} -->`);
   if (blobs) headerLines.push(`${AI_BLOBS_MARKER}${blobs} -->`);
   if (findingsMarker) headerLines.push(`${AI_FINDINGS_MARKER}${findingsMarker} -->`);
-  const formattedCosts = formatAiCosts(costEntries);
-  if (formattedCosts) headerLines.push(`${AI_COSTS_MARKER}${formattedCosts} -->`);
+  if (cost) headerLines.push(`${AI_COSTS_MARKER}${cost.month}:${cost.usd.toFixed(6)} -->`);
   headerLines.push(text.heading(model, head.slice(0, 7)));
 
   const sections = [{ key: 'header', text: headerLines.join('\n') }];

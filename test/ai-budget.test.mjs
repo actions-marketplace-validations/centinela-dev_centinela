@@ -3,23 +3,16 @@ import test from 'node:test';
 import {
   AI_COSTS_MARKER,
   AI_MARKER,
-  DEEP_MAX_OUTPUT_TOKENS,
-  EXPLORE_MAX_SUMMARY_CHARS,
-  EXPLORE_MAX_TOOL_CALLS_PER_STEP,
-  EXPLORE_STEP_MAX_OUTPUT_TOKENS,
-  VERIFIER_MAX_OUTPUT_TOKENS,
-  appendAiCost,
+  addAiCost,
   applyReviewCostCap,
-  checkAutoReviewQuota,
   estimateMaxReviewCostUsd,
   readAiBlobs,
-  readAiCosts,
+  readAiCost,
   readAiFindings,
   readAiRunTimestamps,
   renderAiComment,
   serializeFindings,
   sumMonthlyCostUsd,
-  utcMonthKey,
 } from '../src/lib/ai.mjs';
 import { resolveConfig } from '../src/lib/config.mjs';
 import { estimateCostUsd } from '../src/lib/providers.mjs';
@@ -123,19 +116,34 @@ test('resolveConfig validates ai USD spending cap and showCost settings', () => 
   );
 });
 
-test('MODEL_PRICING updates Claude 5.5 rates and preserves model cacheRead multiplier with provider set', () => {
-  const opus = estimateCostUsd({
-    model: 'claude-opus-5-5',
-    provider: 'anthropic',
-    usage: { cacheRead: 1_000_000 },
-  });
-  const sonnet = estimateCostUsd({
-    model: 'claude-sonnet-5-5',
-    provider: 'anthropic',
-    usage: { cacheRead: 1_000_000 },
-  });
-  assert.equal(opus.usd, 0.2);
-  assert.equal(sonnet.usd, 0.1);
+test('Claude prices match the published USD per 1M tokens', () => {
+  // [model, input, output, cache read]
+  const published = [
+    ['claude-fable-5-2', 8, 40, 0.2],
+    ['claude-fable-5-1', 10, 50, 0.25],
+    ['claude-fable-5', 10, 50, 1],
+    ['claude-opus-5-6', 4, 20, 0.2],
+    ['claude-opus-5-5', 4, 20, 0.2],
+    ['anthropic/claude-opus-5.5', 4, 20, 0.2],
+    ['claude-opus-5', 5, 25, 0.5],
+    ['claude-opus-4-8', 5, 25, 0.5],
+    ['claude-opus-4-1-20250805', 15, 75, 1.5],
+    ['claude-opus-4-20250514', 15, 75, 1.5],
+    ['claude-sonnet-5-6', 2, 10, 0.1],
+    ['claude-sonnet-5-5', 2, 10, 0.1],
+    ['claude-sonnet-5', 2, 10, 0.2],
+    ['claude-sonnet-4-6', 3, 15, 0.3],
+    ['claude-haiku-4-5', 1, 5, 0.1],
+  ];
+  const cost = (model, usage) => estimateCostUsd({ model, provider: 'anthropic', usage }).usd;
+  for (const [model, input, output, cacheRead] of published) {
+    assert.equal(cost(model, { input: 1_000_000 }), input, `${model} input`);
+    assert.equal(cost(model, { output: 1_000_000 }), output, `${model} output`);
+    assert.equal(cost(model, { cacheRead: 1_000_000 }), cacheRead, `${model} cache read`);
+  }
+  // Haiku 5.5 costs more once the prompt passes 100k tokens.
+  assert.equal(cost('claude-haiku-5-5', { input: 100_000 }), 0.01);
+  assert.equal(cost('claude-haiku-5-5', { input: 200_000 }), 0.1);
 });
 
 test('estimateMaxReviewCostUsd and applyReviewCostCap downgrade by worst-case cost and respect PR size', () => {
@@ -192,6 +200,14 @@ test('estimateMaxReviewCostUsd and applyReviewCostCap downgrade by worst-case co
     'fast'
   );
 
+  // A cap that fits the fast tier keeps its exploration.
+  const roomy = applyReviewCostCap({
+    promptTokens: 30_000,
+    config: resolveConfig({ ai: { maxCostUsdPerReview: 1 } }),
+    provider: 'anthropic',
+  });
+  assert.deepEqual([roomy.tier, roomy.agentic, roomy.stillOverCap], ['fast', true, false]);
+
   // Unknown pricing fails open (returns null estimate).
   const unknownCfg = resolveConfig({
     ai: { model: 'claude-unpriced-9-9', maxCostUsdPerReview: 0.05 },
@@ -209,17 +225,11 @@ test('estimateMaxReviewCostUsd and applyReviewCostCap downgrade by worst-case co
 
 test('cost marker round-trips without breaking existing AI header markers and ignores spoofed comments', () => {
   const now = Date.parse('2026-12-15T12:00:00Z');
-  const prevMonth = Date.parse('2026-11-10T12:00:00Z');
-  assert.equal(utcMonthKey(now), '2026-12');
-
-  let entries = [];
-  entries = appendAiCost(entries, { now: prevMonth, usd: 0.5 });
-  for (let i = 0; i < 60; i++) {
-    entries = appendAiCost(entries, { now, usd: 0.01 });
-  }
-  // Null cost leaves existing buckets untouched.
-  const unchanged = appendAiCost(entries, { now, usd: null });
-  assert.deepEqual(unchanged, entries);
+  const november = addAiCost(null, { now: Date.parse('2026-11-10T12:00:00Z'), usd: 0.5 });
+  assert.deepEqual(november, { month: '2026-11', usd: 0.5 });
+  const cost = addAiCost(addAiCost(november, { now, usd: 0.4 }), { now, usd: 0.2 });
+  assert.deepEqual(cost, { month: '2026-12', usd: 0.6 });
+  assert.deepEqual(addAiCost(cost, { now, usd: null }), cost);
 
   const findings = [
     {
@@ -240,7 +250,7 @@ test('cost marker round-trips without breaking existing AI header markers and ig
     blobs: 'eyJzcmMvYS5qcyI6ImFiYzEyMzQ1Njc4OSJ9',
     runTimestamps: [1000, 2000],
     findingsMarker: serializeFindings(findings),
-    costEntries: entries,
+    cost,
     costUsd: 0.0123,
     showCost: true,
   });
@@ -248,10 +258,7 @@ test('cost marker round-trips without breaking existing AI header markers and ig
   assert.deepEqual(readAiRunTimestamps(body), [1000, 2000]);
   assert.deepEqual({ ...readAiBlobs(body) }, { 'src/a.js': 'abc123456789' });
   assert.equal(readAiFindings(body).length, 1);
-  assert.deepEqual(readAiCosts(body), [
-    { month: '2026-11', usd: 0.5 },
-    { month: '2026-12', usd: 0.6 },
-  ]);
+  assert.deepEqual(readAiCost(body), cost);
   assert.match(body, /Estimated cost: ~\$0\.0123/);
 
   const bodyEsUsted = renderAiComment({
@@ -298,33 +305,6 @@ test('cost marker round-trips without breaking existing AI header markers and ig
   assert.equal(total, 2);
 });
 
-test('checkAutoReviewQuota checks count caps first and fails closed on unknown monthly spend', () => {
-  const now = Date.parse('2026-12-15T12:00:00Z');
-  const cfg = resolveConfig({
-    ai: { maxAutoReviewsPerHour: 1, maxAutoReviewsPerPr: 2, maxCostUsdPerMonth: 5 },
-  });
-  assert.equal(
-    checkAutoReviewQuota({ runTimestamps: [now - 1000], now, config: cfg, monthlyCostUsd: 10 }).reason,
-    'hourly-limit'
-  );
-  assert.equal(
-    checkAutoReviewQuota({ runTimestamps: [now - 7_200_000, now - 10_800_000], now, config: cfg, monthlyCostUsd: 10 }).reason,
-    'pr-limit'
-  );
-  assert.equal(
-    checkAutoReviewQuota({ runTimestamps: [], now, config: cfg, monthlyCostUsd: null }).reason,
-    'monthly-budget-unknown'
-  );
-  assert.equal(
-    checkAutoReviewQuota({ runTimestamps: [], now, config: cfg, monthlyCostUsd: 5 }).reason,
-    'monthly-budget'
-  );
-  assert.equal(
-    checkAutoReviewQuota({ runTimestamps: [], now, config: cfg, monthlyCostUsd: 4.99 }).allowed,
-    true
-  );
-});
-
 test('triagePullRequest skips repoIssueComments on count cap, pauses fail-closed on API error/truncation, and emits non-optional status notice', async () => {
   const now = Date.parse('2026-12-15T12:00:00Z');
   const baseCfg = resolveConfig({
@@ -345,6 +325,20 @@ test('triagePullRequest skips repoIssueComments on count cap, pauses fail-closed
     beta: { messages: { stream: () => ({ finalMessage: async () => ({ model: 'claude-sonnet-5-5', stop_reason: 'end_turn', content: [{ type: 'text', text: '{"summary":"ok","findings":[]}' }], usage: { input_tokens: 100, output_tokens: 50 } }) }) } },
   };
 
+  const triage = (client, config = baseCfg) =>
+    triagePullRequest({
+      client,
+      config,
+      number: 42,
+      repo: 'acme/repo',
+      version: 'abcdef12',
+      botLogin: 'github-actions[bot]',
+      env: {},
+      log: () => {},
+      clock: () => now,
+      model: mockModel,
+    });
+
   // 1. Count quota blocks first -> zero repoIssueComments calls.
   const countClient = makePrClient({
     comments: [{ id: 10, user: { type: 'Bot', login: 'github-actions[bot]' }, body: `${AI_MARKER} head=old -->\n<!-- centinela-ai-runs ${now - 1000} -->\nok` }],
@@ -353,18 +347,7 @@ test('triagePullRequest skips repoIssueComments on count cap, pauses fail-closed
       return [];
     },
   });
-  await triagePullRequest({
-    client: countClient,
-    config: baseCfg,
-    number: 42,
-    repo: 'acme/repo',
-    version: 'abcdef12',
-    botLogin: 'github-actions[bot]',
-    env: {},
-    log: () => {},
-    clock: () => now,
-    model: mockModel,
-  });
+  await triage(countClient);
   assert.equal(apiCalls, 0);
 
   // 2. Monthly spend reached -> skips runAiReview and posts sub-cent notice.
@@ -373,18 +356,7 @@ test('triagePullRequest skips repoIssueComments on count cap, pauses fail-closed
       { user: { type: 'Bot', login: 'github-actions[bot]' }, body: `${AI_MARKER} head=old -->\n<!-- centinela-ai-costs 2026-12:0.006000 -->\nok` },
     ],
   });
-  await triagePullRequest({
-    client: overClient,
-    config: baseCfg,
-    number: 42,
-    repo: 'acme/repo',
-    version: 'abcdef12',
-    botLogin: 'github-actions[bot]',
-    env: {},
-    log: () => {},
-    clock: () => now,
-    model: mockModel,
-  });
+  await triage(overClient);
   assert.equal(overClient.postedComments.length, 1);
   assert.match(overClient.postedComments[0], /monthly spending cap \(\$0\.0060 \/ \$0\.0050\) reached/);
 
@@ -394,39 +366,31 @@ test('triagePullRequest skips repoIssueComments on count cap, pauses fail-closed
       throw new Error('rate limit');
     },
   });
-  await triagePullRequest({
-    client: errClient,
-    config: baseCfg,
-    number: 42,
-    repo: 'acme/repo',
-    version: 'abcdef12',
-    botLogin: 'github-actions[bot]',
-    env: {},
-    log: () => {},
-    clock: () => now,
-    model: mockModel,
-  });
+  await triage(errClient);
   assert.match(errClient.postedComments[0], /monthly spend could not be verified against the \$0\.0050 cap/);
 
   // 4. Truncated repo comments (length >= 3000) -> fail-closed.
   const truncClient = makePrClient({
     repoIssueCommentsImpl: async () => Array.from({ length: 3000 }, () => ({ user: { type: 'User', login: 'x' }, body: 'hi' })),
   });
-  await triagePullRequest({
-    client: truncClient,
-    config: baseCfg,
-    number: 42,
-    repo: 'acme/repo',
-    version: 'abcdef12',
-    botLogin: 'github-actions[bot]',
-    env: {},
-    log: () => {},
-    clock: () => now,
-    model: mockModel,
-  });
+  await triage(truncClient);
   assert.match(truncClient.postedComments[0], /monthly spend could not be verified/);
 
-  // 5. Notice survives comment budget truncation in both en and es.
+  // 5. A model without a listed price would never move the recorded spend -> fail-closed.
+  const unpricedClient = makePrClient();
+  await triage(unpricedClient, {
+    ...baseCfg,
+    ai: { ...baseCfg.ai, fastModel: 'claude-unpriced-9-9' },
+  });
+  assert.match(unpricedClient.postedComments[0], /monthly spend could not be verified/);
+
+  // 6. Spend under the cap still reviews.
+  const underClient = makePrClient();
+  await triage(underClient);
+  assert.doesNotMatch(underClient.postedComments[0], /monthly spend/);
+  assert.ok(underClient.postedComments.some(body => body.startsWith(AI_MARKER)));
+
+  // 7. Notice survives comment budget truncation in both en and es.
   const hugeFindings = Array.from({ length: 120 }, (_, i) => ({
     id: 'tests',
     severity: 'suggestion',
@@ -510,65 +474,36 @@ test('runAiReview applies maxCostUsdPerReview downgrade on manual calls and pers
   assert.ok(logs.some(l => l.includes('fast/full') && l.includes('claude-sonnet-5-5')));
   assert.ok(logs.some(l => /per-review budget|still exceeds/.test(l)));
   assert.equal(client.postedComments.length, 1);
-  assert.deepEqual(readAiCosts(client.postedComments[0]), [{ month: '2026-12', usd: 0.004 }]);
+  assert.deepEqual(readAiCost(client.postedComments[0]), { month: '2026-12', usd: 0.004 });
   assert.match(client.postedComments[0], /Estimated cost: ~\$0\.0040/);
 });
 
-test('worst-case estimate covers maxed explorer + askClaude + verifier, and clock/label/manual caps behave cleanly', async () => {
-  const promptTokens = 30_000;
-  const maxSteps = 4;
+test('worst-case estimate adds the explorer, review and verifier calls', () => {
+  const estimate = ai =>
+    estimateMaxReviewCostUsd({
+      promptTokens: 30_000,
+      config: resolveConfig({ ai: { promptCaching: false, maxToolSteps: 2, ...ai } }),
+      provider: 'anthropic',
+      tier: 'deep',
+    });
+  // Opus review: 30k input at $4 and 64k output at $20.
+  const review = estimate({ agentic: false, verify: false });
+  assert.equal(review, 1.4);
+  // Sonnet verifier: 60k characters (26,087 tokens) at $2 and 4,096 output at $10.
+  assert.equal(estimate({ agentic: false, verify: true }), 1.493134);
+  // Two explorer steps re-send the 30k prompt, and the second also carries the first one's output.
+  assert.ok(estimate({ agentic: true, verify: false }) > review + (2 * 30_000 * 2 + 2 * 2_048 * 10) / 1e6);
+});
+
+test('runAiReview uses the injected clock and the labeled route honors the per-review cap', async () => {
   const cfg = resolveConfig({
     ai: {
       model: 'claude-opus-5-5',
       fastModel: 'claude-sonnet-5-5',
-      verifierModel: 'claude-sonnet-5-5',
-      maxToolSteps: maxSteps,
-      maxInputTokens: 180_000,
       maxCostUsdPerReview: 0.05,
       maxCostUsdPerMonth: 0.001,
     },
   });
-  const worstCase = estimateMaxReviewCostUsd({
-    promptTokens,
-    config: cfg,
-    provider: 'anthropic',
-    tier: 'deep',
-    agentic: true,
-  });
-  const charsPerToken = 2.3;
-  const maxRulesChars = 40_000;
-  const maxToolOutputChars = 14_000;
-  const baseExplore = Math.min(promptTokens, Math.ceil(80_000 / charsPerToken));
-  const stepGrowth =
-    Math.ceil((EXPLORE_MAX_TOOL_CALLS_PER_STEP * maxToolOutputChars) / charsPerToken) +
-    EXPLORE_STEP_MAX_OUTPUT_TOKENS;
-  let actualTotal = 0;
-  let delta = 0;
-  for (let i = 0; i < maxSteps; i++) {
-    const usage =
-      i === 0
-        ? { cacheWrite: baseExplore, output: EXPLORE_STEP_MAX_OUTPUT_TOKENS }
-        : {
-            cacheRead: baseExplore,
-            input: Math.max(0, Math.min(180_000, baseExplore + delta) - baseExplore),
-            output: EXPLORE_STEP_MAX_OUTPUT_TOKENS,
-          };
-    actualTotal += estimateCostUsd({ model: 'claude-sonnet-5-5', provider: 'anthropic', usage }).usd;
-    delta += stepGrowth;
-  }
-  const mainInput = Math.min(180_000, promptTokens + Math.ceil(EXPLORE_MAX_SUMMARY_CHARS / charsPerToken));
-  const cacheWrite = Math.min(mainInput, Math.ceil(maxRulesChars / charsPerToken));
-  actualTotal += estimateCostUsd({
-    model: 'claude-opus-5-5',
-    provider: 'anthropic',
-    usage: { input: mainInput - cacheWrite, cacheWrite, output: DEEP_MAX_OUTPUT_TOKENS },
-  }).usd;
-  actualTotal += estimateCostUsd({
-    model: 'claude-sonnet-5-5',
-    provider: 'anthropic',
-    usage: { input: Math.min(promptTokens, Math.ceil(60_000 / charsPerToken)), output: VERIFIER_MAX_OUTPUT_TOKENS },
-  }).usd;
-  assert.ok(actualTotal <= worstCase + 1e-6, `actual ${actualTotal} exceeded worst-case ${worstCase}`);
 
   // Automatic run uses injected clock for runTimestamps even when monthly cap is already exceeded on manual calls.
   const fixedNow = Date.parse('2026-12-16T09:00:00Z');

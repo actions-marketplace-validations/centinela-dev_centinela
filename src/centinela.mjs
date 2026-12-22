@@ -37,14 +37,15 @@ import {
 import {
   AI_MANUAL_MARKER,
   AI_MARKER,
+  addAiCost,
   aiConfigured,
-  appendAiCost,
   applyReviewCostCap,
   askClaude,
   buildPrompt,
   checkAutoReviewQuota,
   countPromptTokens,
   createModel,
+  estimateMaxReviewCostUsd,
   exploreContext,
   formatUsageTelemetry,
   inlineComment,
@@ -55,7 +56,7 @@ import {
   postedFingerprints,
   findingFingerprint,
   readAiBlobs,
-  readAiCosts,
+  readAiCost,
   readAiFindings,
   readAiHead,
   readAiRunTimestamps,
@@ -105,7 +106,12 @@ import {
   selectLearningsForFiles,
 } from './lib/learnings.mjs';
 import { lastActivity, lifecycleAction, lifecycleComment, reminderAt } from './lib/lifecycle.mjs';
-import { AI_PROVIDERS, invalidProviderSetting, resolveModelForProvider } from './lib/providers.mjs';
+import {
+  AI_PROVIDERS,
+  invalidProviderSetting,
+  resolveModelForProvider,
+  resolveProvider,
+} from './lib/providers.mjs';
 import { buildWalkthrough } from './lib/walkthrough.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -545,6 +551,32 @@ async function syncLabels(client, number, current, wanted, managed) {
   if (missing.length) await client.addLabels(number, missing);
 }
 
+const MONTHLY_COMMENTS_LIMIT = 3000;
+
+/** Why the monthly USD cap pauses automatic review, or null. Spend it cannot verify also pauses. */
+async function checkMonthlyAiBudget({ client, config, tier, provider, botLogin, now, log }) {
+  const limitUsd = config.ai?.maxCostUsdPerMonth ?? null;
+  if (limitUsd === null) return null;
+  const unknown = why => {
+    log(`monthly AI spend unknown (${why}); pausing auto AI review`);
+    return { reason: 'monthly-budget-unknown', spentUsd: null, limitUsd };
+  };
+  // A model without a known price would never move the recorded spend.
+  if (estimateMaxReviewCostUsd({ promptTokens: 0, config, provider, tier }) === null) {
+    return unknown('model price not listed');
+  }
+  const date = new Date(now);
+  const monthStart = new Date(Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), 1));
+  try {
+    const comments = await client.repoIssueComments(monthStart.toISOString(), MONTHLY_COMMENTS_LIMIT);
+    if (comments.length >= MONTHLY_COMMENTS_LIMIT) return unknown('too many comments to read');
+    const spentUsd = sumMonthlyCostUsd({ comments, botLogin, now });
+    return spentUsd >= limitUsd ? { reason: 'monthly-budget', spentUsd, limitUsd } : null;
+  } catch (error) {
+    return unknown(error.message);
+  }
+}
+
 export async function triagePullRequest({
   client,
   config,
@@ -888,7 +920,6 @@ export async function triagePullRequest({
     }
   }
 
-  const MONTHLY_COMMENTS_LIMIT = 3000;
   const size = sizeOf(files, config);
   const tier = selectReviewTier({ files, sizeLabel: size.label, config: effective });
   const willConsiderAutoAi =
@@ -896,63 +927,25 @@ export async function triagePullRequest({
   let quota = null;
   let aiBudgetNotice = null;
   if (willConsiderAutoAi) {
-    const runTimestamps = readAiRunTimestamps(previousAi?.body);
     const now = clock();
     quota = checkAutoReviewQuota({
       reviews: prReviews,
-      runTimestamps,
+      runTimestamps: readAiRunTimestamps(previousAi?.body),
       botLogin,
       now,
       config: effective,
-      checkMonthly: false,
     });
-    if (quota.allowed && effective.ai?.maxCostUsdPerMonth !== null) {
-      const nowDate = new Date(now);
-      const monthStartIso = new Date(
-        Date.UTC(nowDate.getUTCFullYear(), nowDate.getUTCMonth(), 1)
-      ).toISOString();
-      let monthlyCostUsd = null;
-      if (typeof client.repoIssueComments !== 'function') {
-        log(
-          `#${number} monthly AI spend check unavailable (repoIssueComments missing); pausing auto AI review`
-        );
-      } else {
-        try {
-          const repoComments = await client.repoIssueComments(
-            monthStartIso,
-            MONTHLY_COMMENTS_LIMIT
-          );
-          if (repoComments.length >= MONTHLY_COMMENTS_LIMIT) {
-            log(
-              `#${number} monthly AI spend check truncated at ${MONTHLY_COMMENTS_LIMIT} comments; pausing auto AI review`
-            );
-          } else {
-            monthlyCostUsd = sumMonthlyCostUsd({ comments: repoComments, botLogin, now });
-          }
-        } catch (error) {
-          log(
-            `#${number} monthly AI spend check failed (${error.message}); pausing auto AI review`
-          );
-        }
-      }
-      quota = checkAutoReviewQuota({
-        reviews: prReviews,
-        runTimestamps,
+    if (quota.allowed) {
+      aiBudgetNotice = await checkMonthlyAiBudget({
+        client,
+        config: effective,
+        tier,
+        provider: sharedAiModel?.provider ?? resolveProvider(env, effective),
         botLogin,
         now,
-        config: effective,
-        monthlyCostUsd,
+        log: message => log(`#${number} ${message}`),
       });
-    }
-    if (
-      !quota.allowed &&
-      (quota.reason === 'monthly-budget' || quota.reason === 'monthly-budget-unknown')
-    ) {
-      aiBudgetNotice = {
-        reason: quota.reason,
-        spentUsd: quota.monthlyCostUsd,
-        limitUsd: quota.maxCostUsdPerMonth,
-      };
+      if (aiBudgetNotice) quota = { ...quota, allowed: false, reason: aiBudgetNotice.reason };
     }
   }
 
@@ -1849,7 +1842,7 @@ export async function runAiReview({
   if (modelCalls.length > 0 && runCostUsd === null) {
     log(`#${number} AI review cost unknown; leaving monthly spend accumulator unchanged`);
   }
-  const costEntries = appendAiCost(readAiCosts(existing?.body), { now: finishedAt, usd: runCostUsd });
+  const cost = addAiCost(readAiCost(existing?.body), { now: finishedAt, usd: runCostUsd });
   // An incremental summary keeps earlier findings on files whose blob did not change.
   const carried =
     delta.incremental && outcome.result
@@ -1881,7 +1874,7 @@ export async function runAiReview({
     tokens: prompt.tokens,
     inline: [...inline, ...carried.filter(f => posted.has(findingFingerprint(f)))],
     findingsMarker: serializeFindings(shown),
-    costEntries,
+    cost,
     costUsd: runCostUsd,
     showCost: config.ai?.showCost === true,
   });

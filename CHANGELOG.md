@@ -5,10 +5,10 @@ All notable changes to Centinela are documented in this file.
 ## [Unreleased]
 
 ### Added
-- **USD spending caps for AI review (`src/lib/ai.mjs`, `src/lib/config.mjs`, `src/lib/github.mjs`, `src/lib/render.mjs`, `src/centinela.mjs`):** added `ai.maxCostUsdPerReview` (worst-case downgrade threshold from `deep` to `fast` and disabling exploration, never hard-aborting), `ai.maxCostUsdPerMonth` (fail-closed monthly cap across completed automatic PR reviews using an authenticated `<!-- centinela-ai-costs YYYY-MM:<usd> -->` marker, with a non-optional status notice while keeping manual `/centinela review` available), and `ai.showCost` to display estimated cost in the AI review footer.
+- **USD spending caps for AI review (`src/lib/ai.mjs`, `src/lib/config.mjs`, `src/lib/github.mjs`, `src/lib/render.mjs`, `src/centinela.mjs`):** added `ai.maxCostUsdPerReview` (worst-case downgrade threshold from `deep` to `fast` and disabling exploration, never hard-aborting), `ai.maxCostUsdPerMonth` (monthly cap on the recorded cost of PR reviews, kept in a `<!-- centinela-ai-costs YYYY-MM:<usd> -->` marker; automatic reviews pause with a status notice when it is reached, when the history cannot be read or when the model has no listed price, and manual `/centinela review` stays available), and `ai.showCost` to display estimated cost in the AI review footer.
 
 ### Changed
-- **Model pricing & cacheRead precedence (`src/lib/providers.mjs`):** updated `claude-opus-5-5` (`$4/$20`, `cacheRead: 0.05`) and `claude-sonnet-5-5` (`$2/$10`, `cacheRead: 0.05`) rates and ensured per-model `cacheRead` takes precedence over generic provider multipliers.
+- **Model pricing & cacheRead precedence (`src/lib/providers.mjs`):** updated the Claude rates to Anthropic's published prices (Opus and Sonnet 5.5 were overestimated and Haiku underestimated), added Fable and Mythos, and ensured per-model `cacheRead` takes precedence over generic provider multipliers.
 - **Neutral BYOK copy (`README.md`, `README.es.md`):** replaced third-party per-seat SaaS pricing references with neutral BYOK copy and documented the USD spending cap options and caveats.
 
 ### Fixed

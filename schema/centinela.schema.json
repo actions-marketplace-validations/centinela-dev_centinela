@@ -225,7 +225,7 @@
         "maxCostUsdPerMonth": {
           "type": ["number", "null"],
           "minimum": 0,
-          "description": "Monthly USD cap across completed automatic PR reviews in the repository; pauses automatic reviews fail-closed when history cannot be verified. Manual /centinela review stays available."
+          "description": "Monthly USD cap on the recorded cost of PR reviews in the repository, manual ones included; automatic reviews pause when it is reached or when the spend cannot be verified. Manual /centinela review stays available."
         },
         "showCost": {
           "type": "boolean",
