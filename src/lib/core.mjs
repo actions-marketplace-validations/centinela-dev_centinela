@@ -129,13 +129,24 @@ export function matcher(globs = []) {
   return file => patterns.some(pattern => pattern.test(file));
 }
 
-const REGEX_ATOM =
-  /\\(?:u\{[^}]*\}|u[\da-fA-F]{4}|x[\da-fA-F]{2}|c[a-zA-Z]|[pPq]\{[^}]*\}|k<[^>]*>|[^])|[^]/uy;
-const REGEX_GROUP = /\((?:\?(?:(<?[=!])|<[^>]*>|[ims-]*:))?/y;
+/** Finding severities, highest first. */
+export const SEVERITIES = ['blocking', 'maintainer', 'suggestion'];
+
+export function highestSeverity(items) {
+  return SEVERITIES.find(severity => items.some(item => item.severity === severity));
+}
+
+/** Longest added line that project and suggestion patterns run on. */
+export const MAX_PATTERN_LINE_LENGTH = 2000;
+const LEGACY_ATOM = /\\(?:u[\da-fA-F]{4}|x[\da-fA-F]{2}|c[a-zA-Z]|[^])|[^]/y;
+const UNICODE_ATOM =
+  /\\(?:u\{[^}]*\}|u[\da-fA-F]{4}|x[\da-fA-F]{2}|c[a-zA-Z]|[pP]\{[^}]*\}|[^])|[^]/uy;
+const REGEX_GROUP = /\((?:\?(?:(<?)([=!])|<[^>]*>|([a-z-]*):))?/y;
 const REGEX_QUANTIFIER = /(?:([*+?])|\{(\d+)(?:(,)(\d*))?\})\??/y;
 const MAX_REGEX_ATOMS = 500;
-const MAX_REGEX_STEPS = 1e9;
-const UNBOUNDED_SPAN = 2000;
+const MAX_REGEX_COPIES = 4;
+const MAX_REGEX_SEARCH = 200_000;
+const MAX_REGEX_STEPS = 1e8;
 
 function matchAt(sticky, text, index) {
   sticky.lastIndex = index;
@@ -154,16 +165,26 @@ function classEnd(pattern, start, nested) {
 
 /**
  * Position automaton of a valid regex: one node per character atom, and in `next` how many ways
- * (capped at 2) the engine can go from one to another. `loop` is the outermost repeated group.
+ * (capped at 2) the engine can go from one to another. Node 0 is the search start. `loop` is the
+ * outermost repeated group and `span` the most characters it can take. Throws on unmodeled syntax.
  */
-function regexPositions(pattern, flags) {
+function regexNodes(pattern, flags) {
+  const unicode = /[uv]/.test(flags);
+  if (unicode && /\\u[dD][89a-fA-F]/.test(pattern)) throw new Error('it has an escaped surrogate');
+  if (flags.includes('v') && /\\[pPq]\{/.test(pattern)) throw new Error('it has a set of strings');
   const nodes = [];
   let atoms = 0;
   let loops = 0;
-  const connect = (from, to) => {
+  const addNode = source =>
+    nodes.push({ source, next: new Map(), loop: 0, span: 0, sealed: false }) - 1;
+  const repeat = (from, span) => {
+    loops++;
+    for (const node of nodes.slice(from)) if (!node.sealed) Object.assign(node, { loop: loops, span });
+  };
+  const connect = (from, to, ways = 1) => {
     for (const [p, m] of from) {
       for (const [q, n] of to) {
-        nodes[p].next.set(q, Math.min(2, (nodes[p].next.get(q) ?? 0) + m * n));
+        nodes[p].next.set(q, Math.min(2, (nodes[p].next.get(q) ?? 0) + m * n * ways));
       }
     }
   };
@@ -174,30 +195,38 @@ function regexPositions(pattern, flags) {
       empty: Math.min(2, a.empty * b.empty),
       first: [...a.first, ...weigh(b.first, a.empty)],
       last: [...weigh(a.last, b.empty), ...b.last],
+      length: Math.min(MAX_PATTERN_LINE_LENGTH, a.length + b.length),
     };
   };
-  const nothing = { empty: 1, first: [], last: [] };
+  const nothing = { empty: 1, first: [], last: [], length: 0 };
 
   function parseAtom(start) {
     if (++atoms > MAX_REGEX_ATOMS) throw new Error('it is too large to check');
-    const ch = pattern[start];
-    if (ch === '(') {
-      const [header, assertion] = matchAt(REGEX_GROUP, pattern, start);
+    if (pattern[start] === '(') {
+      const [header, behind, assertion, modifiers] = matchAt(REGEX_GROUP, pattern, start);
+      if (modifiers) throw new Error('it has inline flags');
+      const from = nodes.length;
       const group = parseGroup(start + header.length);
-      return assertion ? { ...nothing, end: group.end } : group;
+      if (!assertion) return group;
+      // An assertion is a side path: entered from what precedes it, never continued.
+      for (const node of nodes.slice(from)) {
+        if (behind && node.loop) throw new Error('it has a quantifier in a lookbehind');
+        node.sealed = true;
+      }
+      return { ...nothing, first: group.first, end: group.end };
     }
     const end =
-      ch === '['
+      pattern[start] === '['
         ? classEnd(pattern, start, flags.includes('v'))
-        : start + matchAt(REGEX_ATOM, pattern, start)[0].length;
+        : start + matchAt(unicode ? UNICODE_ATOM : LEGACY_ATOM, pattern, start)[0].length;
     const source = pattern.slice(start, end);
-    if (/^\\(?:[1-9]|k<)/.test(source)) throw new Error('it has a backreference');
-    if (/^(?:[$^]|\\b)$/i.test(source)) return { ...nothing, end };
-    const id = nodes.push({ source, next: new Map(), span: 1, loop: 0 }) - 1;
-    return { empty: 0, first: [[id, 1]], last: [[id, 1]], end };
+    if (/^\\[1-9k]/.test(source)) throw new Error('it has a backreference');
+    if (/^(?:[$^]|\\[bB])$/.test(source)) return { ...nothing, end };
+    const entry = [[addNode(source), 1]];
+    return { empty: 0, first: entry, last: entry, length: 1, end };
   }
 
-  /** `x{m,n}` becomes m copies of x followed by an optional or repeated x. */
+  /** `x{m,n}` becomes m copies of x and an optional or repeated x; a large m is just a repeat. */
   function parseTerm(start) {
     let from = nodes.length;
     let atom = parseAtom(start);
@@ -207,31 +236,29 @@ function regexPositions(pattern, flags) {
     const min = symbol ? Number(symbol === '+') : Number(low);
     const max = symbol ? (symbol === '?' ? 1 : Infinity) : comma ? Number(high || Infinity) : min;
     const end = atom.end + text.length;
+    if (max === 0) return { ...nothing, end };
+    const folded = min > MAX_REGEX_COPIES;
     let result = nothing;
-    for (let copy = 0; copy < min; copy++) {
+    for (let copy = 1; !folded && copy <= min; copy++) {
       result = concat(result, atom);
-      if (copy + 1 === min && max === min) return { ...result, end };
+      if (copy === max) return { ...result, end };
       from = nodes.length;
       atom = parseAtom(start);
     }
-    if (max === 0) return { ...nothing, end };
-    const last = new Set(atom.last.map(([p]) => p));
-    for (const [p] of atom.first) {
-      if (last.has(p)) nodes[p].span = Math.max(nodes[p].span, Math.min(max - min + 1, UNBOUNDED_SPAN));
+    const count = folded ? max : max - min;
+    const length = atom.length && Math.min(MAX_PATTERN_LINE_LENGTH, atom.length * count);
+    if (count > 1) {
+      // Required iterations may be empty, so a folded nullable x has more than one way around.
+      connect(atom.last, atom.first, folded && atom.empty ? 2 : 1);
+      repeat(from, length);
     }
-    if (max - min > 1) {
-      connect(atom.last, atom.first);
-      loops++;
-      for (const node of nodes.slice(from)) node.loop = loops;
-    }
-    // An optional or repeated group never keeps an empty iteration, so there is one way to skip it.
-    return { ...concat(result, { ...atom, empty: 1 }), end };
+    return { ...concat(result, { ...atom, length, empty: folded ? atom.empty : 1 }), end };
   }
 
   function parseGroup(start) {
     let i = start;
     let branch = nothing;
-    let union = { empty: 0, first: [], last: [] };
+    let union = { empty: 0, first: [], last: [], length: 0, branches: 0 };
     for (;;) {
       const ch = pattern[i];
       if (ch === undefined || ch === '|' || ch === ')') {
@@ -239,6 +266,8 @@ function regexPositions(pattern, flags) {
           empty: Math.min(2, union.empty + branch.empty),
           first: [...union.first, ...branch.first],
           last: [...union.last, ...branch.last],
+          length: Math.max(union.length, branch.length),
+          branches: union.branches + 1,
         };
         if (ch !== '|') return { ...union, end: i + 1 };
         branch = nothing;
@@ -251,86 +280,161 @@ function regexPositions(pattern, flags) {
     }
   }
 
-  parseGroup(0);
+  const search = [[addNode('[^]'), 1]];
+  const root = parseGroup(0);
+  connect(search, root.first);
+  if (pattern[0] !== '^' || root.branches > 1 || flags.includes('m')) {
+    connect(search, search);
+    Object.assign(nodes[0], { loop: -1, span: MAX_PATTERN_LINE_LENGTH });
+  }
   return nodes;
 }
 
-/** Fills `node.chars` using the engine itself; returns one character per distinct set of nodes. */
+/** Sets `node.chars` to a bitmask over sampled characters, one bit per distinct set of atoms. */
 function classifyChars(nodes, pattern, flags) {
-  const codes = [...pattern.matchAll(/\\(?:x|u\{?)([\da-f]+)/gi)].map(m => parseInt(m[1], 16));
-  for (const ch of [...pattern, ...pattern.split('')]) codes.push(ch.codePointAt(0));
+  const codes = [...pattern, ...pattern.split('')].map(ch => ch.codePointAt(0));
+  for (const [, ...hex] of pattern.matchAll(/\\(?:u\{([\da-f]+)\}|u([\da-f]{4})|x([\da-f]{2}))/gi)) {
+    codes.push(parseInt(hex.find(Boolean), 16));
+  }
   const sample = new Set([...'\u2028\u3042\u4e00\uac00']);
   for (let code = 0; code < 0x500; code++) sample.add(String.fromCodePoint(code));
   for (const code of codes) {
     for (const near of [code - 1, code, code + 1]) {
-      if (near >= 0 && near <= 0x10ffff) sample.add(String.fromCodePoint(near));
+      if (near < 0 || near > 0x10ffff) continue;
+      const ch = String.fromCodePoint(near);
+      for (const variant of [ch, ch.toLowerCase(), ch.toUpperCase()]) sample.add(variant);
     }
   }
-  const sources = new Map(nodes.map(node => [node.source, new Set()]));
-  const tests = [...sources.keys()].map(source => new RegExp(`^(?:${source})$`, flags));
-  const kinds = new Map();
-  for (const ch of sample) kinds.set(tests.map(re => Number(re.test(ch))).join(''), ch);
-  for (const [kind, ch] of kinds) {
-    [...sources.values()].forEach((chars, i) => kind[i] === '1' && chars.add(ch));
+  const sources = [...new Set(nodes.map(node => node.source))];
+  const tests = sources.map(source => new RegExp(`^(?:${source})$`, flags.replace('m', '')));
+  const kinds = [...new Set([...sample].map(ch => tests.map(re => Number(re.test(ch))).join('')))];
+  const all = (1n << BigInt(kinds.length)) - 1n;
+  for (const node of nodes) {
+    const at = sources.indexOf(node.source);
+    // The sample cannot tell property classes apart, so they overlap everything.
+    node.chars = kinds.reduce((mask, kind, bit) => mask | (BigInt(kind[at]) << BigInt(bit)), 0n);
+    if (flags.includes('u') && /\\[pP]\{/.test(node.source)) node.chars = all;
+    if (!node.chars) throw new Error(`it cannot check ${node.source}`);
   }
-  for (const node of nodes) node.chars = sources.get(node.source);
-  return [...kinds.values()];
+  return kinds.length;
 }
 
 /** True when a repeated group can match the same text in two ways: exponential backtracking. */
-function hasAmbiguousLoop(nodes) {
+function hasAmbiguousLoop(nodes, within, spend) {
   const seen = new Set();
   const queue = [];
   const visit = (p, q) => {
-    const key = p * nodes.length + q;
-    if (seen.has(key) || nodes[p].chars.isDisjointFrom(nodes[q].chars)) return;
+    const key = p < q ? p * nodes.length + q : q * nodes.length + p;
+    if (seen.has(key) || !(nodes[p].chars & nodes[q].chars)) return;
     seen.add(key);
     queue.push([p, q]);
   };
-  const within = node => [...node.next].filter(([q]) => node.loop && nodes[q].loop === node.loop);
-  for (const node of nodes) {
-    for (const [p, ways] of within(node)) {
+  for (const inner of within) {
+    for (const [p, ways] of inner) {
       if (ways > 1) return true;
-      for (const [q] of within(node)) if (p < q) visit(p, q);
+      for (const [q] of inner) if (p < q) visit(p, q);
     }
   }
   for (const [p, q] of queue) {
-    for (const [a] of within(nodes[p])) {
-      for (const [b] of within(nodes[q])) {
-        if (a === b && nodes[a].chars.size) return true;
-        if (a !== b) visit(Math.min(a, b), Math.max(a, b));
+    for (const [a] of within[p]) {
+      for (const [b] of within[q]) {
+        spend();
+        if (a === b) return true;
+        visit(a, b);
       }
     }
   }
   return false;
 }
 
-/** Upper bound of the ways to split a run of one character among consecutive quantifiers. */
-function maxSplits(nodes, chars) {
-  let worst = 1;
-  for (const ch of chars) {
-    const splits = nodes.map(node => (node.chars.has(ch) ? node.span : 0));
-    nodes.forEach((node, p) => {
-      worst = Math.max(worst, splits[p]);
-      if (!splits[p]) return;
-      for (const q of node.next.keys()) {
-        if (q > p && nodes[q].chars.has(ch)) splits[q] = Math.max(splits[q], splits[p] * nodes[q].span);
+/** True when some text loops in p, loops in q and also leads from p to q: each use is a split. */
+function sharesText(nodes, within, p, q, spend) {
+  const seen = new Set();
+  const queue = [[p, p, q]];
+  for (const [x, y, z] of queue) {
+    for (const [a] of within[x]) {
+      for (const [c] of within[z]) {
+        const chars = nodes[a].chars & nodes[c].chars;
+        if (!chars) continue;
+        for (const b of nodes[y].next.keys()) {
+          spend();
+          if (!(chars & nodes[b].chars)) continue;
+          if (a === p && b === q && c === q) return true;
+          const key = (a * nodes.length + b) * nodes.length + c;
+          if (seen.has(key)) continue;
+          seen.add(key);
+          queue.push([a, b, c]);
+        }
       }
-    });
+    }
   }
-  return worst;
+  return false;
 }
 
-/** Why a regex can stall on a crafted line, or null when no risk is found. Never runs the pattern. */
+/** Estimated steps to fail on the worst line, counting every start offset. */
+function worstSteps(nodes, kinds, within, spend) {
+  const groups = Map.groupBy(nodes.keys(), p => nodes[p].loop || `node ${p}`);
+  const groupOf = p => groups.get(nodes[p].loop || `node ${p}`);
+  // Exits that accept the same character are all tried, so their costs add up.
+  const exitCost = p => {
+    const exits = [...nodes[p].next].filter(([q]) => groupOf(q) !== groupOf(p));
+    const costs = exits.map(([q, ways]) => [nodes[q].chars, ways * costOf(groupOf(q))]);
+    let most = 1;
+    for (let bit = 0n; costs.length && bit < kinds; bit++) {
+      const tried = costs.filter(([chars]) => (chars >> bit) & 1n);
+      most = Math.max(most, tried.reduce((sum, [, cost]) => sum + cost, 0));
+    }
+    return most;
+  };
+  const loops = [...groups.values()].filter(([p]) => nodes[p].loop);
+  const linksOf = group =>
+    loops.filter(
+      other =>
+        other !== group &&
+        nodes[group[0]].loop &&
+        group.some(p => other.some(q => sharesText(nodes, within, p, q, spend)))
+    );
+  const memo = new Map();
+  // Linked loops split one run of text: each can end anywhere, except that the longest is fixed.
+  const costOf = (group, longest = nodes[group[0]].span) => {
+    if (!memo.has(group)) {
+      memo.set(group, { exit: Math.max(...group.map(exitCost)), links: linksOf(group), costs: {} });
+    }
+    const { exit, links, costs } = memo.get(group);
+    costs[longest] ??= Math.max(
+      exit,
+      ...links.map(other => {
+        const { span } = nodes[other[0]];
+        return Math.min(longest, span) * costOf(other, Math.max(longest, span));
+      })
+    );
+    return costs[longest];
+  };
+  return MAX_PATTERN_LINE_LENGTH * costOf(groupOf(0));
+}
+
+/**
+ * Why a regex can stall on a crafted line, or null when no risk is found. Never runs the pattern;
+ * anything it cannot model is a risk.
+ */
 export function regexRisk(pattern, flags = '') {
-  flags = flags.replace(/[gy]/g, '');
+  flags = flags.replace(/[dgy]/g, '');
+  let budget = MAX_REGEX_SEARCH;
+  const spend = () => {
+    if (--budget < 0) throw new Error('it is too large to check');
+  };
   try {
     new RegExp(pattern, flags);
-    const nodes = regexPositions(pattern, flags);
-    const chars = classifyChars(nodes, pattern, flags);
-    if (hasAmbiguousLoop(nodes)) return 'a repeated group can match the same text in several ways';
-    if (maxSplits(nodes, chars) > MAX_REGEX_STEPS) {
-      return 'too many consecutive quantifiers can match the same text';
+    const nodes = regexNodes(pattern, flags);
+    const kinds = classifyChars(nodes, pattern, flags);
+    const within = nodes.map(node =>
+      [...node.next].filter(([q]) => node.loop && nodes[q].loop === node.loop)
+    );
+    if (hasAmbiguousLoop(nodes, within, spend)) {
+      return 'a repeated group can match the same text in several ways';
+    }
+    if (worstSteps(nodes, kinds, within, spend) > MAX_REGEX_STEPS) {
+      return 'several quantifiers or branches can match the same text';
     }
     return null;
   } catch (error) {

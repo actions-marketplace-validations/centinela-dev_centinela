@@ -257,7 +257,7 @@ function validateRule(rule, index, warn = null) {
     const risk = regexRisk(rule[key], flags);
     if (risk && typeof warn === 'function') {
       warn(
-        `centinela: warning: ${where}.${key} may cause catastrophic backtracking (${risk}); rewrite it without nested quantifiers, overlapping alternations, or backreferences`
+        `centinela: warning: ${where}.${key} may stall the review on a crafted line: ${risk}`
       );
     }
   }

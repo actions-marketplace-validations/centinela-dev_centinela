@@ -222,6 +222,8 @@ Changed workflows are always checked: untrusted text in `run:` scripts, `pull_re
 
 Keys: `id`, `severity` (`blocking`, `maintainer` or `suggestion`), `message` (a string or one per language), `pattern` and `flags`, `unless` (skip lines that also match it), `paths`, `exclude`, and `tests: true` to include test files.
 
+A `pattern` does not run on lines over 2,000 characters. Each file with skipped lines gets one `pattern-line-too-long` finding, with the highest severity among the skipped rules; use `paths` or `exclude` to leave out minified files. Centinela also warns, without failing, when a `pattern` or `unless` could stall on a crafted line or cannot be checked for it.
+
 ## Trying a change
 
 Run it against a real pull request without posting anything:

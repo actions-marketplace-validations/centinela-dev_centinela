@@ -3,35 +3,51 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { checkPatterns, MAX_PATTERN_LINE_LENGTH } from '../src/lib/checks.mjs';
+import { checkPatterns } from '../src/lib/checks.mjs';
 import { parseConfig, resolveConfig } from '../src/lib/config.mjs';
-import { regexRisk } from '../src/lib/core.mjs';
-import { planLearningUpdates, validateRegressionCandidates } from '../src/lib/learnings.mjs';
+import { MAX_PATTERN_LINE_LENGTH, regexRisk } from '../src/lib/core.mjs';
+import {
+  applySuppressions,
+  planLearningUpdates,
+  validateRegressionCandidates,
+} from '../src/lib/learnings.mjs';
 import { EXTRA_RULES, PACKS } from '../src/lib/packs.mjs';
 import { runDoctorCli } from '../src/cli-doctor.mjs';
 import { reviewLocalRepo, runReviewCli } from '../src/cli-review.mjs';
 
-test('regexRisk flags patterns that can stall and backreferences', () => {
+test('regexRisk flags patterns that can stall and syntax it does not model', () => {
   const ambiguous = /repeated group/;
-  const quantifiers = /consecutive quantifiers/;
+  const slow = /several quantifiers/;
   const risky = [
     ['(a+)+$', '', ambiguous],
     ['((a)+)+', '', ambiguous],
     ['(a?b?)+', '', ambiguous],
     ['(aa?)+$', '', ambiguous],
     ['(a|aa)*b', '', ambiguous],
-    ['(?:ba?|a)+$', '', ambiguous],
     ['(?:x?(?:a|a))+$', '', ambiguous],
     ['(?=(a+)+$)', '', ambiguous],
     ['(a|A)+$', 'i', ambiguous],
-    ['(?:\\u0061|a)+$', '', ambiguous],
-    ['(a+){10}', '', quantifiers],
-    ['(a{1,50}){50}', '', quantifiers],
-    ['(a?){30}a{30}', '', quantifiers],
-    ['.*a.*a.*ax', '', quantifiers],
+    ['(a+){10}', '', ambiguous],
+    ['(\\d|\\w){28}$', '', ambiguous],
+    ['(a?){30}a{30}', '', ambiguous],
+    ['(?:\\u5000a|\\u5000a\\u5000a)+$', '', ambiguous],
+    ['(?:🚀|\\ud83d\\ude80)+x', '', ambiguous],
+    ['(?:\\p{Script=Thai}|\\p{L})+$', 'u', ambiguous],
+    [`${'a?'.repeat(28)}b`, '', slow],
+    ['.*.*x', '', slow],
+    ['\\w+_\\w+_id\\b', '', slow],
+    ['.{0,50}\\w+-', '', slow],
+    ['.*ab.*ab.*abx', '', slow],
+    ['(?:ab)*(?:ab)*c', '', slow],
+    ['(?:(?=.*x)a)*b', '', slow],
     ['(\\w+)\\1', '', /backreference/],
     ['(?<a>\\w)\\k<a>', '', /backreference/],
-    ['\\w{600}', '', /too large/],
+    ['(?i:(a|A)+)$', '', /inline flags/],
+    ['(?<=a.*)b', '', /lookbehind/],
+    ['(?:\\ud83d\\ude00|\\u{1f600})+$', 'u', /surrogate/],
+    ['(?:[\\q{ab|a}]b?)+$', 'v', /set of strings/],
+    ['[]a', '', /cannot check/],
+    ['a'.repeat(501), '', /too large/],
     ['[unclosed', '', /Invalid regular expression/],
   ];
   for (const [pattern, flags, reason] of risky) {
@@ -39,27 +55,30 @@ test('regexRisk flags patterns that can stall and backreferences', () => {
   }
 });
 
-test('regexRisk accepts linear patterns and every built-in rule', () => {
-  const linear = [
+test('regexRisk accepts fast patterns and every built-in rule', () => {
+  const fast = [
     ['console\\.log\\('],
     ['(?:\\r?\\n)+'],
     ['(?:\\w+\\.)*x'],
     ['(a|ab)+'],
     ['(?:[^"\\\\]|\\\\.)*"'],
-    ['(?:\\d{1,3}\\.){3}\\d{1,3}'],
+    ['\\d{1,3}.\\d{1,3}.\\d{1,3}.\\d{1,3}'],
     ['(?:[0-9a-f]{40}\\s)+'],
-    ['foo.*bar.*baz'],
+    ['.{501,}'],
+    ['^.*.*x'],
+    ['foo.*bar'],
+    ['(?:(?!</script>).)*'],
     ['[a+]+'],
-    ['[]a]'],
     ['(a|A)+$'],
-    ['[\\p{ASCII}&&[a-z]]+', 'v'],
+    ['[[a-z]&&[b-y]]+', 'v'],
+    ['(?:😀|a)+', 'u'],
   ];
   const builtIn = [
     ...Object.values(PACKS).flatMap(pack => pack.rules),
     ...Object.values(EXTRA_RULES).flat(),
   ].flatMap(rule => [rule.pattern, rule.unless].filter(Boolean).map(re => [re.source, re.flags]));
   assert.ok(builtIn.length > 0);
-  for (const [pattern, flags] of [...linear, ...builtIn]) {
+  for (const [pattern, flags] of [...fast, ...builtIn]) {
     assert.equal(regexRisk(pattern, flags), null, `/${pattern}/${flags ?? ''}`);
   }
 });
@@ -177,9 +196,9 @@ test('resolveConfig and parseConfig warn on unsafe rules.custom without throwing
   );
   assert.equal(cfg.rules.custom.length, 2);
   assert.equal(warnings.length, 3);
-  assert.match(warnings[0], /rules\.custom\[0\]\.pattern may cause catastrophic backtracking/);
-  assert.match(warnings[1], /rules\.custom\[0\]\.unless may cause catastrophic backtracking/);
-  assert.match(warnings[2], /rules\.custom\[1\]\.pattern may cause catastrophic backtracking/);
+  assert.match(warnings[0], /rules\.custom\[0\]\.pattern may stall the review/);
+  assert.match(warnings[1], /rules\.custom\[0\]\.unless may stall the review/);
+  assert.match(warnings[2], /rules\.custom\[1\]\.pattern may stall the review/);
 
   // Silent when no warn callback is injected.
   assert.doesNotThrow(() =>
@@ -193,7 +212,7 @@ test('resolveConfig and parseConfig warn on unsafe rules.custom without throwing
   );
 });
 
-test('checkPatterns skips long lines for custom/suggestion rules, warns once, and keeps blocking built-ins active', () => {
+test('checkPatterns skips long lines for custom/suggestion rules, warns once per file, and keeps blocking built-ins active', () => {
   assert.equal(MAX_PATTERN_LINE_LENGTH, 2000);
   const warnings = [];
   const longPadding = ' '.repeat(10_000);
@@ -247,10 +266,10 @@ test('checkPatterns skips long lines for custom/suggestion rules, warns once, an
     ],
   });
 
-  // One warning per skipped (file, line), even when multiple rules skip it.
+  // One warning per file, even when several rules skip it.
   assert.equal(warnings.length, 2);
-  assert.match(warnings[0], /src\/main\.js:1/);
-  assert.match(warnings[1], /src\/minified\.js:1/);
+  assert.match(warnings[0], /1 line\(s\).*"src\/main\.js"/);
+  assert.match(warnings[1], /"src\/minified\.js"/);
 
   // Built-in blocking rule still catches padded line.
   assert.ok(findings.some(f => f.id === 'electron-hardening' && f.file === 'src/main.js' && f.line === 1));
@@ -268,6 +287,80 @@ test('checkPatterns skips long lines for custom/suggestion rules, warns once, an
   assert.equal(skippedFindings[0].file, 'src/main.js');
   assert.equal(skippedFindings[0].params.count, 1);
   assert.equal(skippedFindings[0].params.maxLength, 2000);
+});
+
+const skippedBy = (rules, filename = 'dist/a.js') => {
+  const warnings = [];
+  const findings = checkPatterns({
+    config: resolveConfig({
+      rules: { custom: rules.map(rule => ({ message: 'No.', pattern: 'needle', ...rule })) },
+    }),
+    rules: [],
+    warn: msg => warnings.push(msg),
+    files: [
+      {
+        filename,
+        status: 'modified',
+        patch: `@@ -1,0 +1,2 @@\n+${' '.repeat(2100)}needle\n+${' '.repeat(2100)}needle`,
+      },
+    ],
+  });
+  return { findings, warnings };
+};
+
+test('a skipped line keeps the highest severity among its rules, and never more', () => {
+  const suggestion = { id: 'soft', severity: 'suggestion' };
+  const blocking = { id: 'hard', severity: 'blocking' };
+  assert.deepEqual(skippedBy([suggestion]).findings.map(f => f.severity), ['suggestion']);
+  const [both] = skippedBy([suggestion, blocking]).findings;
+  assert.equal(both.severity, 'blocking');
+  assert.equal(both.params.count, 2);
+  assert.deepEqual(both.params.rules, [suggestion, blocking]);
+});
+
+test('suppressing the skipped rules lowers and then removes the skipped-line finding', () => {
+  const { findings } = skippedBy([
+    { id: 'soft', severity: 'suggestion' },
+    { id: 'hard', severity: 'blocking' },
+  ]);
+  const hard = { ruleId: 'hard', paths: ['dist/**'] };
+  const [left] = applySuppressions(findings, [hard]);
+  assert.equal(left.severity, 'suggestion');
+  assert.deepEqual(left.params.rules.map(rule => rule.id), ['soft']);
+  assert.deepEqual(applySuppressions(findings, [hard, { ruleId: 'soft', paths: [] }]), []);
+  assert.deepEqual(applySuppressions(findings, [{ ruleId: 'hard', paths: ['src/**'] }]), findings);
+});
+
+test('a file name cannot start a new line in the skipped-line warning', () => {
+  const { warnings } = skippedBy([{ id: 'soft', severity: 'suggestion' }], 'a\n::error::x\r.js');
+  assert.equal(warnings.length, 1);
+  assert.doesNotMatch(warnings[0], /[\n\r]/);
+});
+
+test('centinela review fails when a padded line hides a blocking rule', async () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'centinela-regex-pad-'));
+  try {
+    const configPath = path.join(dir, 'centinela.json');
+    const custom = [{ id: 'no-drop', severity: 'blocking', message: 'No.', pattern: 'DROP TABLE' }];
+    writeFileSync(configPath, JSON.stringify({ rules: { custom } }));
+    const patch = `@@ -1,0 +1 @@\n+${' '.repeat(2000)}DROP TABLE x;`;
+    const out = [];
+    const exitCode = await runReviewCli(['--dir', dir, '--config', configPath], line => out.push(line), {
+      warn: () => {},
+      source: {
+        root: dir,
+        mode: 'working-tree',
+        pullFiles: async () => [{ filename: 'a.sql', status: 'modified', patch }],
+        tree: async () => ['a.sql'],
+        fileAt: async () => null,
+        repository: async () => ({ default_branch: 'main' }),
+      },
+    });
+    assert.equal(exitCode, 1);
+    assert.match(out.join('\n'), /no-drop/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test('CLI JSON outputs stay clean when rules.custom triggers regex warnings', async () => {
@@ -288,7 +381,7 @@ test('CLI JSON outputs stay clean when rules.custom triggers regex warnings', as
     runDoctorCli(['--dir', dir, '--config', configPath, '--offline', '--json'], line => doctorOut.push(line));
     const doctorJson = JSON.parse(doctorOut.join('\n'));
     assert.ok(
-      doctorJson.checks.some(c => c.name === 'config-regex' && c.status === 'warn' && /catastrophic backtracking/.test(c.detail))
+      doctorJson.checks.some(c => c.name === 'config-regex' && c.status === 'warn' && /may stall the review/.test(c.detail))
     );
 
     // reviewLocalRepo forwards warn to both loadLocalConfig and checkPatterns.

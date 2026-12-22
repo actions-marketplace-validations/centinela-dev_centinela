@@ -1,4 +1,4 @@
-import { escapeGlob, matcher, regexRisk, sha256 } from './core.mjs';
+import { escapeGlob, highestSeverity, matcher, regexRisk, sha256 } from './core.mjs';
 import { parseRemoteRef } from './config.mjs';
 
 export const EMPTY_LEARNINGS = {
@@ -224,10 +224,10 @@ export function selectLearningsForFiles({ learnings = [], suppressions = [], fil
 export function applySuppressions(findings, suppressions = []) {
   const active = suppressions.filter(s => s.ruleId);
   if (!active.length) return findings;
-  return findings.filter(f => {
+  const isSuppressed = (f, ruleId) => {
     for (const s of active) {
-      if (s.ruleId !== f.id) continue;
-      if (!s.paths?.length) return false;
+      if (s.ruleId !== ruleId) continue;
+      if (!s.paths?.length) return true;
       const match = matcher(s.paths);
       const targets = f.file
         ? [f.file]
@@ -236,9 +236,16 @@ export function applySuppressions(findings, suppressions = []) {
           : Array.isArray(f.params?.files)
             ? f.params.files
             : [];
-      if (targets.length && targets.every(file => match(file))) return false;
+      if (targets.length && targets.every(file => match(file))) return true;
     }
-    return true;
+    return false;
+  };
+  return findings.flatMap(f => {
+    if (isSuppressed(f, f.id)) return [];
+    if (f.id !== 'pattern-line-too-long') return [f];
+    const rules = f.params.rules.filter(rule => !isSuppressed(f, rule.id));
+    if (!rules.length) return [];
+    return [{ ...f, severity: highestSeverity(rules), params: { ...f.params, rules } }];
   });
 }
 

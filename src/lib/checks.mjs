@@ -1,7 +1,15 @@
-import { addedLines, matcher, section, sections, words } from './core.mjs';
+import {
+  addedLines,
+  highestSeverity,
+  matcher,
+  MAX_PATTERN_LINE_LENGTH,
+  section,
+  sections,
+  words,
+} from './core.mjs';
 import { checkWorkflows } from './workflows.mjs';
 
-export const SEVERITIES = ['blocking', 'maintainer', 'suggestion'];
+export { SEVERITIES } from './core.mjs';
 
 const CONVENTIONAL_TITLE =
   /^(feat|fix|refactor|docs|build|chore|ci|test|perf|style|revert)(\([\w./-]+\))?!?: \S/;
@@ -313,8 +321,6 @@ export function checkDependencies(ctx) {
   return results;
 }
 
-export const MAX_PATTERN_LINE_LENGTH = 2000;
-
 /** Compile the project's own rules from the config into the shape pack rules use. */
 export function customRules(config) {
   return (config.rules.custom ?? []).map(rule => ({
@@ -332,8 +338,7 @@ export function checkPatterns(ctx) {
   const results = [];
   const isTest = matcher(ctx.config.paths.tests);
   const rules = [...(ctx.rules ?? []), ...customRules(ctx.config)];
-  const warnedLines = new Set();
-  const skippedCustomByFile = new Map();
+  const skippedByFile = new Map();
   for (const rule of rules) {
     const inPaths = rule.paths ? matcher(rule.paths) : () => true;
     const excluded = matcher(rule.exclude ?? []);
@@ -350,22 +355,13 @@ export function checkPatterns(ctx) {
       }
       for (const { line, text } of addedLines(file.patch)) {
         if (enforceLineLimit && text.length > MAX_PATTERN_LINE_LENGTH) {
-          const lineKey = `${name}:${line}`;
-          if (!warnedLines.has(lineKey)) {
-            warnedLines.add(lineKey);
-            if (typeof ctx.warn === 'function') {
-              ctx.warn(
-                `centinela: skipping pattern checks on ${lineKey} (${text.length} chars exceeds ${MAX_PATTERN_LINE_LENGTH}-char limit)`
-              );
-            }
-          }
-          if (rule._custom) {
-            let skipped = skippedCustomByFile.get(name);
-            if (!skipped) {
-              skipped = new Set();
-              skippedCustomByFile.set(name, skipped);
-            }
-            skipped.add(line);
+          const skipped = skippedByFile.get(name) ?? { lines: new Set(), custom: new Set(), rules: [] };
+          skippedByFile.set(name, skipped);
+          skipped.lines.add(line);
+          if (!rule._custom) continue;
+          skipped.custom.add(line);
+          if (!skipped.rules.some(r => r.id === rule.id && r.severity === rule.severity)) {
+            skipped.rules.push({ id: rule.id, severity: rule.severity });
           }
           continue;
         }
@@ -375,12 +371,17 @@ export function checkPatterns(ctx) {
       }
     }
   }
-  for (const [file, lines] of skippedCustomByFile) {
+  for (const [file, { lines, custom, rules: skipped }] of skippedByFile) {
+    // File names come from the pull request: a raw newline could start a workflow command.
+    ctx.warn?.(
+      `centinela: pattern checks skipped ${lines.size} line(s) over ${MAX_PATTERN_LINE_LENGTH} characters in ${JSON.stringify(file)}`
+    );
+    if (!skipped.length) continue;
     results.push(
       finding(
         'pattern-line-too-long',
-        'maintainer',
-        { count: lines.size, maxLength: MAX_PATTERN_LINE_LENGTH },
+        highestSeverity(skipped),
+        { count: custom.size, maxLength: MAX_PATTERN_LINE_LENGTH, rules: skipped },
         { file }
       )
     );

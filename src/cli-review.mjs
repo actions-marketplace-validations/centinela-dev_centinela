@@ -349,7 +349,7 @@ function normalizeDeterministicFinding(f) {
         : f.id === 'ast-grep-unchecked'
           ? 'Structural rules (ast-grep) could not check this: it is too large, past the 40-file limit, missing from the diff, or ast-grep failed. A maintainer should review it by hand.'
           : f.id === 'pattern-line-too-long'
-            ? `Custom pattern rules skipped ${f.params?.count === 1 ? '1 line' : `${f.params?.count} lines`} longer than ${f.params?.maxLength} characters. A maintainer should review the skipped lines by hand.`
+            ? `Project rules (${f.params.rules.map(rule => rule.id).join(', ')}) did not run on ${f.params.count} line(s) longer than ${f.params.maxLength} characters. Check by hand.`
             : f.id === 'typo'
           ? `Possible typo "${f.params?.typo}"${f.params?.corrections?.length ? ` (suggestions: ${f.params.corrections.join(', ')})` : ''}.`
           : `Deterministic rule "${f.id}" matched.`;
