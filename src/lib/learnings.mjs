@@ -242,7 +242,7 @@ export function applySuppressions(findings, suppressions = []) {
   };
   return findings.flatMap(f => {
     if (isSuppressed(f, f.id)) return [];
-    if (f.id !== 'pattern-line-too-long') return [f];
+    if (f.id !== 'pattern-line-too-long' || !f.params?.rules) return [f];
     const rules = f.params.rules.filter(rule => !isSuppressed(f, rule.id));
     if (!rules.length) return [];
     return [{ ...f, severity: highestSeverity(rules), params: { ...f.params, rules } }];
@@ -1418,11 +1418,9 @@ export function planLearningUpdates({
       retirements.push({ id: entry.id, scope: 'repo', dismissRate: stats.dismissRate });
     }
     if (entry.status === 'active' && entry.pattern && stats.accepted >= 2 && stats.dismissed === 0) {
-      const reason = checkedPattern(entry)[PATTERN_RISK];
-      if (reason) {
-        droppedPatterns.push({ id: entry.id, reason });
-        continue;
-      }
+      const { pattern, [PATTERN_RISK]: reason } = checkedPattern(entry);
+      if (reason) droppedPatterns.push({ id: entry.id, reason });
+      if (!pattern) continue;
       promotions.push({
         id: entry.id,
         severity: entry.severity,

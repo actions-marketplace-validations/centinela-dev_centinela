@@ -38,6 +38,9 @@ test('regexRisk flags patterns that can stall and syntax it does not model', () 
     ['.*.*x', '', slow],
     ['\\w+_\\w+_id\\b', '', slow],
     ['.{0,50}\\w+-', '', slow],
+    ['^(?:(?:(?:a?|b?|c?|d?|e?|f?)x){4}){3}$', '', slow],
+    ['.*foo.*bar.*', '', slow],
+    ['^(?:0|\\060)+$', '', /octal/],
     ['.*ab.*ab.*abx', '', slow],
     ['(?:ab)*(?:ab)*c', '', slow],
     ['(?:(?=.*x)a)*b', '', slow],
@@ -68,6 +71,7 @@ test('regexRisk accepts fast patterns and every built-in rule', () => {
     ['.{501,}'],
     ['^.*.*x'],
     ['foo.*bar'],
+    ['.*console\\.log.*'],
     ['(?:(?!</script>).)*'],
     ['[a+]+'],
     ['(a|A)+$'],
@@ -209,7 +213,7 @@ test('a learn run logs each pattern the safety check drops, without raw newlines
         pullFiles: async () => [],
         reviewComments: async () => [comment],
         tree: async () => [],
-        fileAt: async file => (file.endsWith('learnings.json') ? JSON.stringify({ learnings: [stored] }) : null),
+        fileAt: async file => (file.endsWith('learnings.json') ? JSON.stringify({ learnings: [stored, { ...stored, id: 'blank', pattern: '  ' }] }) : null),
       },
       config: resolveConfig({ maintainers: ['alice'] }),
       dryRun: true,
@@ -398,6 +402,8 @@ test('suppressing the skipped rules lowers and then removes the skipped-line fin
   assert.deepEqual(left.params.rules.map(rule => rule.id), ['soft']);
   assert.deepEqual(applySuppressions(findings, [hard, { ruleId: 'soft', paths: [] }]), []);
   assert.deepEqual(applySuppressions(findings, [{ ruleId: 'hard', paths: ['src/**'] }]), findings);
+  const sameId = [{ id: 'pattern-line-too-long', severity: 'blocking', params: { message: 'No.' }, file: 'a.js' }];
+  assert.deepEqual(applySuppressions(sameId, [hard]), sameId);
 });
 
 test('a file name cannot start a new line in the skipped-line warning', () => {

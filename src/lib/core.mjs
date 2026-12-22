@@ -165,7 +165,7 @@ function classEnd(pattern, start, nested) {
 
 /**
  * Position automaton of a valid regex: one node per character atom, and in `next` how many ways
- * (capped at 2) the engine can go from one to another. Node 0 is the search start. `loop` is the
+ * (capped) the engine can go from one to another. Node 0 is the search start. `loop` is the
  * outermost repeated group and `span` the most characters it can take. Throws on unmodeled syntax.
  */
 function regexNodes(pattern, flags) {
@@ -184,15 +184,15 @@ function regexNodes(pattern, flags) {
   const connect = (from, to, ways = 1) => {
     for (const [p, m] of from) {
       for (const [q, n] of to) {
-        nodes[p].next.set(q, Math.min(2, (nodes[p].next.get(q) ?? 0) + m * n * ways));
+        nodes[p].next.set(q, Math.min(MAX_REGEX_STEPS, (nodes[p].next.get(q) ?? 0) + m * n * ways));
       }
     }
   };
-  const weigh = (entries, ways) => (ways ? entries.map(([p, n]) => [p, Math.min(2, n * ways)]) : []);
+  const weigh = (entries, ways) => (ways ? entries.map(([p, n]) => [p, Math.min(MAX_REGEX_STEPS, n * ways)]) : []);
   const concat = (a, b) => {
     connect(a.last, b.first);
     return {
-      empty: Math.min(2, a.empty * b.empty),
+      empty: Math.min(MAX_REGEX_STEPS, a.empty * b.empty),
       first: [...a.first, ...weigh(b.first, a.empty)],
       last: [...weigh(a.last, b.empty), ...b.last],
       length: Math.min(MAX_PATTERN_LINE_LENGTH, a.length + b.length),
@@ -221,6 +221,7 @@ function regexNodes(pattern, flags) {
         : start + matchAt(unicode ? UNICODE_ATOM : LEGACY_ATOM, pattern, start)[0].length;
     const source = pattern.slice(start, end);
     if (/^\\[1-9k]/.test(source)) throw new Error('it has a backreference');
+    if (source === '\\0' && /\d/.test(pattern[end])) throw new Error('it has an octal escape');
     if (/^(?:[$^]|\\[bB])$/.test(source)) return { ...nothing, end };
     const entry = [[addNode(source), 1]];
     return { empty: 0, first: entry, last: entry, length: 1, end };
@@ -263,7 +264,7 @@ function regexNodes(pattern, flags) {
       const ch = pattern[i];
       if (ch === undefined || ch === '|' || ch === ')') {
         union = {
-          empty: Math.min(2, union.empty + branch.empty),
+          empty: Math.min(MAX_REGEX_STEPS, union.empty + branch.empty),
           first: [...union.first, ...branch.first],
           last: [...union.last, ...branch.last],
           length: Math.max(union.length, branch.length),
@@ -425,6 +426,8 @@ export function regexRisk(pattern, flags = '') {
   };
   try {
     new RegExp(pattern, flags);
+    // Nothing can fail after a final `.*`, so it adds no backtracking.
+    pattern = pattern.replace(/(?<!\\)\.\*\??$/, '');
     const nodes = regexNodes(pattern, flags);
     const kinds = classifyChars(nodes, pattern, flags);
     const within = nodes.map(node =>
