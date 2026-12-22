@@ -165,7 +165,7 @@ const runContext = ({
  * The project config, read from the base branch through the API so a pull request can never
  * change its own rules. Supports `"extends": "owner/repo/path.json[@ref]"` for fleet sharing.
  */
-export async function loadConfig({ client, file, ref }) {
+export async function loadConfig({ client, file, ref, warn = null }) {
   let rawText;
   if (file) {
     rawText = readFileSync(file, 'utf8');
@@ -196,7 +196,7 @@ export async function loadConfig({ client, file, ref }) {
       }
     }
   }
-  return parseConfig(JSON.stringify(parsed));
+  return parseConfig(JSON.stringify(parsed), { warn });
 }
 
 /** Changes whenever Centinela or the project config changes, so open items are reviewed once more. */
@@ -791,6 +791,7 @@ export async function triagePullRequest({
         glossary: learned.glossary,
         dependencies,
         typos: typos ?? [],
+        warn: log,
       }),
       ...(astGrepFindings ?? []),
       ...hygiene.findings,
@@ -2204,6 +2205,9 @@ export async function runLearn({
     config,
   });
   const body = renderLearningPrBody(plan, { repo, language: uiLanguage, formality });
+  for (const { id, reason } of plan.droppedPatterns) {
+    log(`learn: pattern of ${JSON.stringify(id)} not used: ${JSON.stringify(reason)}`);
+  }
   log(
     `learn: scanned ${signals.scannedPrs} PRs, ${plan.regressions.length} regression(s) · +${plan.addedLocal.length} local, +${plan.addedShared.length} shared, -${plan.retirements.length} retired, ${plan.promotions.length} promotable, ${plan.astGrepProposals.length} ast-grep, ${plan.pathInstructionProposals.length} path-instruction`
   );
@@ -2438,6 +2442,7 @@ export async function main(argv = process.argv.slice(2), env = process.env, log 
     client: createClient({ token, repo }),
     file: target.configFile,
     ref: target.ref,
+    warn: log,
   });
   const badProvider = invalidProviderSetting(env);
   if (badProvider && (config.ai?.provider ?? 'auto') === 'auto') {

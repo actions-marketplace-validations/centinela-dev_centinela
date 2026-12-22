@@ -41,7 +41,7 @@ function isDirectExecution(metaUrl) {
   }
 }
 
-export function checkConfigFile(filePath = '.github/centinela.json') {
+export function checkConfigFile(filePath = '.github/centinela.json', { warn = null } = {}) {
   const resolved = path.resolve(filePath);
   if (!existsSync(resolved)) {
     throw new Error(`centinela: config file not found: ${filePath}`);
@@ -50,7 +50,7 @@ export function checkConfigFile(filePath = '.github/centinela.json') {
     throw new Error(`centinela: not a config file: ${filePath}`);
   }
   const text = readFileSync(resolved, 'utf8');
-  return parseConfig(text);
+  return parseConfig(text, { warn });
 }
 
 export function runCli(argv = process.argv.slice(2), log = console.log) {
@@ -95,7 +95,7 @@ export function runCli(argv = process.argv.slice(2), log = console.log) {
       throw new Error('centinela check-config: expected at most one config file path');
     }
     const target = parsed.positionals[0] || '.github/centinela.json';
-    const config = checkConfigFile(target);
+    const config = checkConfigFile(target, { warn: log });
     log(`OK ${target} (mode=${config.mode}, ai.provider=${config.ai.provider}, ai.autoReview=${config.ai.autoReview})`);
     return 0;
   }

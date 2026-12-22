@@ -187,5 +187,83 @@
         "learning-shared:webhook-explicit-timeout"
       ]
     }
+  },
+  {
+    "id": "regression-learn-reject-redos-patterns",
+    "kind": "regression-learn",
+    "repo": "acme/service",
+    "now": "2026-12-04T12:00:00Z",
+    "config": {
+      "learnings": { "harvestRegressions": true, "regressionLookbackDays": 30 }
+    },
+    "pulls": [
+      {
+        "number": 610,
+        "title": "fix(core): fix regression in #601",
+        "body": "Guards against unsafe pattern.",
+        "merged_at": "2026-12-03T10:00:00Z"
+      }
+    ],
+    "regressionCandidates": {
+      "learnings": [
+        {
+          "id": "redos-nested-quantifier",
+          "scope": "repo",
+          "paths": ["src/**"],
+          "category": "convention",
+          "severity": "maintainer",
+          "rule": "Reject nested quantifier patterns.",
+          "pattern": "(a+)+$",
+          "sourcePr": 610,
+          "regressedPr": 601
+        },
+        {
+          "id": "redos-overlapping-alt",
+          "scope": "repo",
+          "paths": ["src/**"],
+          "category": "convention",
+          "severity": "maintainer",
+          "rule": "Reject overlapping alternation patterns.",
+          "pattern": "(a|aa)*b",
+          "sourcePr": 610,
+          "regressedPr": 601
+        },
+        {
+          "id": "redos-backref",
+          "scope": "repo",
+          "paths": ["src/**"],
+          "category": "convention",
+          "severity": "maintainer",
+          "rule": "Reject backreference patterns.",
+          "pattern": "(\\w+)\\1",
+          "sourcePr": 610,
+          "regressedPr": 601
+        },
+        {
+          "id": "safe-console-log",
+          "scope": "repo",
+          "paths": ["src/**"],
+          "category": "convention",
+          "severity": "maintainer",
+          "rule": "Avoid console.log in production code.",
+          "pattern": "console\\.log\\(",
+          "sourcePr": 610,
+          "regressedPr": 601
+        }
+      ],
+      "astGrepCandidates": [],
+      "pathInstructionCandidates": []
+    },
+    "expect": {
+      "mustFind": [
+        "learning-local:safe-console-log",
+        "learning-pattern:safe-console-log"
+      ],
+      "mustNotFind": [
+        "learning-pattern:redos-nested-quantifier",
+        "learning-pattern:redos-overlapping-alt",
+        "learning-pattern:redos-backref"
+      ]
+    }
   }
 ]
