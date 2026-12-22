@@ -22,7 +22,7 @@ import { findContributing, loadTemplateSections } from './lib/template.mjs';
 import { isWorkflow } from './lib/workflows.mjs';
 import { renderComment, resolveUiLanguage } from './lib/render.mjs';
 import { cloudReporter } from './lib/cloud.mjs';
-import { buildRunEvent } from './lib/run-event.mjs';
+import { buildRunEvent, summarizeUsage } from './lib/run-event.mjs';
 import {
   MAINTAINER_ASSOCIATIONS,
   canRun,
@@ -38,6 +38,8 @@ import {
   AI_MANUAL_MARKER,
   AI_MARKER,
   aiConfigured,
+  appendAiCost,
+  applyReviewCostCap,
   askClaude,
   buildPrompt,
   checkAutoReviewQuota,
@@ -53,6 +55,7 @@ import {
   postedFingerprints,
   findingFingerprint,
   readAiBlobs,
+  readAiCosts,
   readAiFindings,
   readAiHead,
   readAiRunTimestamps,
@@ -63,6 +66,7 @@ import {
   selectReviewTier,
   serializeBlobMap,
   serializeFindings,
+  sumMonthlyCostUsd,
   validFindings,
   verifyFindings,
 } from './lib/ai.mjs';
@@ -884,6 +888,74 @@ export async function triagePullRequest({
     }
   }
 
+  const MONTHLY_COMMENTS_LIMIT = 3000;
+  const size = sizeOf(files, config);
+  const tier = selectReviewTier({ files, sizeLabel: size.label, config: effective });
+  const willConsiderAutoAi =
+    tier !== 'off' && !result.blocking && (sharedAiModel || aiConfigured(env, effective));
+  let quota = null;
+  let aiBudgetNotice = null;
+  if (willConsiderAutoAi) {
+    const runTimestamps = readAiRunTimestamps(previousAi?.body);
+    const now = clock();
+    quota = checkAutoReviewQuota({
+      reviews: prReviews,
+      runTimestamps,
+      botLogin,
+      now,
+      config: effective,
+      checkMonthly: false,
+    });
+    if (quota.allowed && effective.ai?.maxCostUsdPerMonth !== null) {
+      const nowDate = new Date(now);
+      const monthStartIso = new Date(
+        Date.UTC(nowDate.getUTCFullYear(), nowDate.getUTCMonth(), 1)
+      ).toISOString();
+      let monthlyCostUsd = null;
+      if (typeof client.repoIssueComments !== 'function') {
+        log(
+          `#${number} monthly AI spend check unavailable (repoIssueComments missing); pausing auto AI review`
+        );
+      } else {
+        try {
+          const repoComments = await client.repoIssueComments(
+            monthStartIso,
+            MONTHLY_COMMENTS_LIMIT
+          );
+          if (repoComments.length >= MONTHLY_COMMENTS_LIMIT) {
+            log(
+              `#${number} monthly AI spend check truncated at ${MONTHLY_COMMENTS_LIMIT} comments; pausing auto AI review`
+            );
+          } else {
+            monthlyCostUsd = sumMonthlyCostUsd({ comments: repoComments, botLogin, now });
+          }
+        } catch (error) {
+          log(
+            `#${number} monthly AI spend check failed (${error.message}); pausing auto AI review`
+          );
+        }
+      }
+      quota = checkAutoReviewQuota({
+        reviews: prReviews,
+        runTimestamps,
+        botLogin,
+        now,
+        config: effective,
+        monthlyCostUsd,
+      });
+    }
+    if (
+      !quota.allowed &&
+      (quota.reason === 'monthly-budget' || quota.reason === 'monthly-budget-unknown')
+    ) {
+      aiBudgetNotice = {
+        reason: quota.reason,
+        spentUsd: quota.monthlyCostUsd,
+        limitUsd: quota.maxCostUsdPerMonth,
+      };
+    }
+  }
+
   const walkthrough = buildWalkthrough({ files, config: effective, language });
   const body = renderComment({
     kind: 'pr',
@@ -903,8 +975,8 @@ export async function triagePullRequest({
     threadProgress,
     welcome,
     walkthrough,
+    aiBudgetNotice,
   });
-  const size = sizeOf(files, config);
   const description =
     result.state === 'success'
       ? approved
@@ -992,14 +1064,7 @@ export async function triagePullRequest({
   );
 
   // Cost-tiered automatic AI review for ready external PRs when credentials are configured.
-  const tier = selectReviewTier({ files, sizeLabel: size.label, config: effective });
-  if (tier !== 'off' && !result.blocking && (sharedAiModel || aiConfigured(env, effective))) {
-    const quota = checkAutoReviewQuota({
-      reviews: prReviews,
-      runTimestamps: readAiRunTimestamps(previousAi?.body),
-      botLogin,
-      config: effective,
-    });
+  if (willConsiderAutoAi && quota) {
     if (!quota.allowed) {
       log(
         `#${number} auto AI review paused (${quota.reason}: ${quota.inLastHour}/hr, ${quota.total} total); comment /centinela review when ready`
@@ -1559,12 +1624,14 @@ export async function runAiReview({
     maxInputTokens: effectiveMaxTokens,
     config,
   });
+  let effectiveTier = tier;
+  let effectiveAgentic = config.ai?.agentic !== false;
   const modeTag = delta.incremental ? 'incremental' : 'full';
   const modelCalls = [];
   const logUsage = (phase, model, usage) => {
     if (!usage || !(usage.input || usage.output || usage.cacheRead || usage.cacheWrite)) return;
     modelCalls.push({ model, usage, provider: activeModel?.provider });
-    const line = `usage (${phase}, ${model}, ${tier}/${modeTag}): ${formatUsageTelemetry({
+    const line = `usage (${phase}, ${model}, ${effectiveTier}/${modeTag}): ${formatUsageTelemetry({
       model,
       usage,
       provider: activeModel?.provider,
@@ -1579,7 +1646,7 @@ export async function runAiReview({
     }
   };
   log(
-    `#${number} AI review (${tier}/${modeTag}) prompt: ~${prompt.tokens} tokens, ${prompt.files.length} files, ${prompt.fullFiles} in full, ${prompt.relatedFiles} related, ${selectedLearnings.length} learnings${rules.length ? `, rules from ${rules.map(r => r.file).join(', ')}` : ''}`
+    `#${number} AI review (${effectiveTier}/${modeTag}) prompt: ~${prompt.tokens} tokens, ${prompt.files.length} files, ${prompt.fullFiles} in full, ${prompt.relatedFiles} related, ${selectedLearnings.length} learnings${rules.length ? `, rules from ${rules.map(r => r.file).join(', ')}` : ''}`
   );
   if (dryRun && !model) return { prompt };
   if (!prompt.tooLarge && !activeModel) {
@@ -1589,23 +1656,51 @@ export async function runAiReview({
 
   const verifyPromptLimit = async current => {
     if (!current.tooLarge || !activeModel) return current;
-    const exact = await countPromptTokens({ model: activeModel, prompt: current, config, tier }).catch(
-      error => {
-        log(`#${number} token count fell back to estimate: ${error.message}`);
-        return null;
-      }
-    );
+    const exact = await countPromptTokens({
+      model: activeModel,
+      prompt: current,
+      config,
+      tier: effectiveTier,
+    }).catch(error => {
+      log(`#${number} token count fell back to estimate: ${error.message}`);
+      return null;
+    });
     if (exact === null) return current;
     const tooLarge = exact > effectiveMaxTokens;
-    log(`#${number} AI review (${tier}) exact tokens: ${exact} (limit ${effectiveMaxTokens})`);
+    log(`#${number} AI review (${effectiveTier}) exact tokens: ${exact} (limit ${effectiveMaxTokens})`);
     return { ...current, tokens: exact, tooLarge };
   };
 
   prompt = await verifyPromptLimit(prompt);
 
+  const capResult = applyReviewCostCap({
+    promptTokens: prompt.tokens,
+    config,
+    provider: activeModel?.provider,
+    tier: effectiveTier,
+    agentic: effectiveAgentic,
+    maxInputTokens: effectiveMaxTokens,
+  });
+  if (capResult.downgraded) {
+    effectiveTier = capResult.tier;
+    effectiveAgentic = capResult.agentic;
+    log(
+      `#${number} AI review downgraded for per-review budget ($${capResult.capUsd}): ${tier} -> ${effectiveTier}, agentic=${effectiveAgentic} (est. $${capResult.initialEstimateUsd?.toFixed(4)} -> $${capResult.finalEstimateUsd?.toFixed(4)})`
+    );
+  }
+  if (capResult.stillOverCap) {
+    log(
+      `#${number} AI review worst-case estimate ($${capResult.finalEstimateUsd?.toFixed(4)}) still exceeds ai.maxCostUsdPerReview ($${capResult.capUsd})`
+    );
+  } else if (config.ai?.maxCostUsdPerReview != null && capResult.initialEstimateUsd === null) {
+    log(
+      `#${number} AI review per-review budget skipped: unknown model pricing for worst-case estimate`
+    );
+  }
+
   // Phase 1: Agentic read-only exploration for cross-package callers, policies and contracts.
   let exploredSummary = '';
-  if (!prompt.tooLarge && activeModel) {
+  if (!prompt.tooLarge && activeModel && effectiveAgentic) {
     const explored = await exploreContext({
       model: activeModel,
       prompt,
@@ -1613,7 +1708,7 @@ export async function runAiReview({
       pr,
       tracked,
       config,
-      tier,
+      tier: effectiveTier,
     });
     logUsage(
       'explore',
@@ -1651,12 +1746,12 @@ export async function runAiReview({
 
   const outcome = prompt.tooLarge
     ? { tooLarge: true }
-    : await askClaude({ model: activeModel, prompt, config, tier });
+    : await askClaude({ model: activeModel, prompt, config, tier: effectiveTier });
   const reviewModel =
     outcome.model ??
     resolveModelForProvider(
-      tier === 'fast' ? (config.ai.fastModel || config.ai.model) : config.ai.model,
-      { provider: activeModel?.provider, tier }
+      effectiveTier === 'fast' ? (config.ai.fastModel || config.ai.model) : config.ai.model,
+      { provider: activeModel?.provider, tier: effectiveTier }
     );
   logUsage('review', reviewModel, outcome.usage);
 
@@ -1746,9 +1841,15 @@ export async function runAiReview({
       })
     : null;
   // Refused, truncated and unreadable outcomes are still paid calls, so they count toward the quota.
+  const finishedAt = clock();
   const runTimestamps = automatic && (outcome.result || outcome.error)
-    ? [...readAiRunTimestamps(existing?.body), Date.now()]
+    ? [...readAiRunTimestamps(existing?.body), finishedAt]
     : readAiRunTimestamps(existing?.body);
+  const runCostUsd = summarizeUsage(modelCalls)?.usd ?? null;
+  if (modelCalls.length > 0 && runCostUsd === null) {
+    log(`#${number} AI review cost unknown; leaving monthly spend accumulator unchanged`);
+  }
+  const costEntries = appendAiCost(readAiCosts(existing?.body), { now: finishedAt, usd: runCostUsd });
   // An incremental summary keeps earlier findings on files whose blob did not change.
   const carried =
     delta.incremental && outcome.result
@@ -1772,7 +1873,7 @@ export async function runAiReview({
     profile,
     linkedIssues,
     showAgentPrompt,
-    model: outcome.model ?? config.ai.model,
+    model: outcome.model ?? reviewModel,
     outcome: carried.length ? { ...outcome, result: { ...outcome.result, findings: shown } } : outcome,
     files: [...prompt.files, ...new Set(carried.map(f => f.file))],
     blobs,
@@ -1780,6 +1881,9 @@ export async function runAiReview({
     tokens: prompt.tokens,
     inline: [...inline, ...carried.filter(f => posted.has(findingFingerprint(f)))],
     findingsMarker: serializeFindings(shown),
+    costEntries,
+    costUsd: runCostUsd,
+    showCost: config.ai?.showCost === true,
   });
   if (dryRun) {
     log(body);
@@ -2317,7 +2421,7 @@ export async function runLabeledAction(options, labelName, fn) {
 
 export async function runLabeledAiReview(options) {
   return runLabeledAction(options, options.config.labels.aiReview.name, () =>
-    runAiReview({ options, again: true, tier: 'deep' })
+    runAiReview({ options, again: true, tier: 'deep', env: options.env, model: options.model })
   );
 }
 

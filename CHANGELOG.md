@@ -4,6 +4,13 @@ All notable changes to Centinela are documented in this file.
 
 ## [Unreleased]
 
+### Added
+- **USD spending caps for AI review (`src/lib/ai.mjs`, `src/lib/config.mjs`, `src/lib/github.mjs`, `src/lib/render.mjs`, `src/centinela.mjs`):** added `ai.maxCostUsdPerReview` (worst-case downgrade threshold from `deep` to `fast` and disabling exploration, never hard-aborting), `ai.maxCostUsdPerMonth` (fail-closed monthly cap across completed automatic PR reviews using an authenticated `<!-- centinela-ai-costs YYYY-MM:<usd> -->` marker, with a non-optional status notice while keeping manual `/centinela review` available), and `ai.showCost` to display estimated cost in the AI review footer.
+
+### Changed
+- **Model pricing & cacheRead precedence (`src/lib/providers.mjs`):** updated `claude-opus-5-5` (`$4/$20`, `cacheRead: 0.05`) and `claude-sonnet-5-5` (`$2/$10`, `cacheRead: 0.05`) rates and ensured per-model `cacheRead` takes precedence over generic provider multipliers.
+- **Neutral BYOK copy (`README.md`, `README.es.md`):** replaced third-party per-seat SaaS pricing references with neutral BYOK copy and documented the USD spending cap options and caveats.
+
 ### Fixed
 - **Glob budget fails closed (`src/lib/core.mjs`):** a glob over the `*` budget no longer turns its `*` and `?` into literal text, which silently stopped a broad `paths.sensitive` glob from matching and skipped the maintainer gate. Such a glob now uses a linear matcher with its wildcards, brace alternation and escapes intact, so it stays correct and cannot backtrack. Stars are counted per brace alternative (the largest one) instead of summed, so `{a*,b*,c*,d*}` stays on the RegExp path.
 - **Glob matching (`src/lib/core.mjs`):** `{a,b}` alternation (nested too) now matches in every configured path glob (`paths.*`, `size.ignore`, rule `paths` / `exclude`, `ai.pathInstructions`); it was treated as literal text, so such a glob never matched a file. `[` / `]` stay literal so route paths like `app/[id]/page.tsx` still match, and an unclosed `{` or a single-option `{a}` stays literal. A backslash makes the next character literal, and review comment paths harvested into learnings are escaped with `escapeGlob`, so a file name with `*`, `?`, `{`, `}` or `\` matches only itself.

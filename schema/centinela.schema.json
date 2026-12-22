@@ -217,6 +217,21 @@
         "incremental": { "type": "boolean" },
         "maxAutoReviewsPerHour": { "type": ["integer", "null"], "minimum": 0 },
         "maxAutoReviewsPerPr": { "type": ["integer", "null"], "minimum": 0 },
+        "maxCostUsdPerReview": {
+          "type": ["number", "null"],
+          "minimum": 0,
+          "description": "Worst-case USD threshold (based on input tokens and max_tokens) that downgrades a review from deep to fast and disables exploration without hard-aborting."
+        },
+        "maxCostUsdPerMonth": {
+          "type": ["number", "null"],
+          "minimum": 0,
+          "description": "Monthly USD cap across completed automatic PR reviews in the repository; pauses automatic reviews fail-closed when history cannot be verified. Manual /centinela review stays available."
+        },
+        "showCost": {
+          "type": "boolean",
+          "default": false,
+          "description": "Show the estimated USD cost in the AI review comment footer."
+        },
         "maxInputTokens": { "type": "integer", "minimum": 1 },
         "maxFileTokens": { "type": "integer", "minimum": 0 },
         "maxRelatedTokens": { "type": "integer", "minimum": 0 },

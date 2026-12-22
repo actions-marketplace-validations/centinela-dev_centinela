@@ -58,8 +58,10 @@ export const PROVIDER_CAPABILITIES = {
   },
 };
 
-/** USD per 1M tokens (input / output); used strictly for operator cost visibility. */
+/** USD per 1M tokens (input / output); used for operator telemetry and USD spending caps. */
 const MODEL_PRICING = [
+  [/opus-5-5|opus-5\.5/i, { in: 4, out: 20, cacheRead: 0.05 }],
+  [/sonnet-5-5|sonnet-5\.5/i, { in: 2, out: 10, cacheRead: 0.05 }],
   [/opus/i, { in: 15, out: 75, cacheRead: 0.1 }],
   [/sonnet/i, { in: 3, out: 15, cacheRead: 0.1 }],
   [/haiku/i, { in: 0.8, out: 4, cacheRead: 0.1 }],
@@ -81,7 +83,8 @@ export function estimateCostUsd({ model = '', usage = null, provider = null } = 
   }
   const rates = MODEL_PRICING.find(([re]) => re.test(String(model)))?.[1] ?? null;
   if (!rates) return { usd: null, input, output, cacheRead, cacheWrite };
-  const cacheReadMult = provider ? providerCapabilities(provider).cacheReadMultiplier : rates.cacheRead;
+  const cacheReadMult =
+    rates.cacheRead ?? (provider ? providerCapabilities(provider).cacheReadMultiplier : 0.1);
   const usd =
     (input * rates.in +
       cacheWrite * rates.in * 1.25 +

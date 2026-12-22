@@ -13,7 +13,15 @@ export const AI_MARKER = '<!-- centinela-ai';
 export const AI_BLOBS_MARKER = '<!-- centinela-ai-blobs ';
 export const AI_RUNS_MARKER = '<!-- centinela-ai-runs ';
 export const AI_FINDINGS_MARKER = '<!-- centinela-ai-findings ';
+export const AI_COSTS_MARKER = '<!-- centinela-ai-costs ';
 export const AI_MANUAL_MARKER = '<!-- centinela-ai-manual -->';
+export const MAX_COST_MONTHS = 12;
+export const FAST_MAX_OUTPUT_TOKENS = 16_000;
+export const DEEP_MAX_OUTPUT_TOKENS = 64_000;
+export const EXPLORE_STEP_MAX_OUTPUT_TOKENS = 2_048;
+export const VERIFIER_MAX_OUTPUT_TOKENS = 4_096;
+export const EXPLORE_MAX_TOOL_CALLS_PER_STEP = 4;
+export const EXPLORE_MAX_SUMMARY_CHARS = 16_000;
 const FINDING_MARKER = '<!-- centinela-ai-finding fp=';
 // Measured on real pull requests: code and Spanish run about 2.4 characters per token.
 const CHARS_PER_TOKEN = 2.3;
@@ -598,9 +606,255 @@ function isCentinelaReview(review, botLogin) {
   return /Centinela|<!-- centinela-ai/i.test(body) && !body.includes(AI_MANUAL_MARKER);
 }
 
+/** Formats an epoch timestamp as a UTC `YYYY-MM` bucket key. */
+export function utcMonthKey(now = Date.now()) {
+  const date = new Date(now);
+  return `${date.getUTCFullYear()}-${String(date.getUTCMonth() + 1).padStart(2, '0')}`;
+}
+
+function formatAiCosts(entries = []) {
+  return entries
+    .filter(e => e && /^\d{4}-(0[1-9]|1[0-2])$/.test(e.month) && Number.isFinite(e.usd) && e.usd >= 0)
+    .map(e => `${e.month}:${e.usd.toFixed(6)}`)
+    .join(',');
+}
+
+/** Reads monthly USD cost buckets anchored in Centinela's AI comment header. */
+export function readAiCosts(body = '') {
+  const match = String(body ?? '')
+    .slice(0, MAX_HEADER_CHARS)
+    .match(
+      /^<!-- centinela-ai [^\n]*-->\r?\n(?:<!-- centinela-ai-runs [0-9,]* -->\r?\n)?(?:<!-- centinela-ai-blobs [A-Za-z0-9_-]+ -->\r?\n)?(?:<!-- centinela-ai-findings [A-Za-z0-9_-]+ -->\r?\n)?<!-- centinela-ai-costs ([0-9:,.-]*) -->/
+    );
+  if (!match || !match[1]) return [];
+  const entries = [];
+  for (const part of match[1].split(',')) {
+    const pair = part.match(/^(\d{4}-(?:0[1-9]|1[0-2])):([0-9]+(?:\.[0-9]+)?)$/);
+    if (!pair) continue;
+    const usd = Number(pair[2]);
+    if (Number.isFinite(usd) && usd >= 0) entries.push({ month: pair[1], usd });
+  }
+  return entries;
+}
+
+/** Adds one review's USD cost to its UTC month bucket, preserving prior entries when unknown. */
+export function appendAiCost(existingEntries = [], { now = Date.now(), usd } = {}) {
+  const base = Array.isArray(existingEntries) ? existingEntries.map(e => ({ ...e })) : [];
+  if (typeof usd !== 'number' || !Number.isFinite(usd) || usd < 0) return base;
+  const month = utcMonthKey(now);
+  const byMonth = new Map();
+  for (const entry of base) {
+    if (entry && /^\d{4}-(0[1-9]|1[0-2])$/.test(entry.month) && Number.isFinite(entry.usd) && entry.usd >= 0) {
+      byMonth.set(entry.month, Number(((byMonth.get(entry.month) ?? 0) + entry.usd).toFixed(6)));
+    }
+  }
+  byMonth.set(month, Number(((byMonth.get(month) ?? 0) + usd).toFixed(6)));
+  return [...byMonth.entries()]
+    .sort(([a], [b]) => a.localeCompare(b))
+    .slice(-MAX_COST_MONTHS)
+    .map(([m, total]) => ({ month: m, usd: total }));
+}
+
+/** Sums recorded USD spend for the current UTC month across bot-authored Centinela AI comments. */
+export function sumMonthlyCostUsd({ comments = [], botLogin = null, now = Date.now() } = {}) {
+  const month = utcMonthKey(now);
+  let total = 0;
+  for (const comment of comments) {
+    if (
+      comment?.user?.type !== 'Bot' ||
+      (botLogin && comment.user.login !== botLogin) ||
+      typeof comment.body !== 'string' ||
+      !comment.body.startsWith(AI_MARKER)
+    ) {
+      continue;
+    }
+    for (const entry of readAiCosts(comment.body)) {
+      if (entry.month === month) total += entry.usd;
+    }
+  }
+  return Number(total.toFixed(6));
+}
+
+/**
+ * Estimates worst-case USD cost for one AI review across exploration, main review, and verification.
+ * Returns null if any active model has unknown pricing so callers fail open instead of assuming $0.
+ */
+export function estimateMaxReviewCostUsd({
+  promptTokens,
+  config = {},
+  provider = null,
+  tier = 'deep',
+  agentic = config.ai?.agentic !== false,
+  maxInputTokens = config.ai?.maxInputTokens ?? 180_000,
+} = {}) {
+  const caps = provider ? providerCapabilities(provider) : null;
+  const effectiveMaxInput = Math.min(maxInputTokens, caps?.maxInputTokens ?? maxInputTokens);
+  const inputTokens = Math.max(0, Math.min(effectiveMaxInput, Number(promptTokens) || 0));
+  const cachingEnabled = config.ai?.promptCaching !== false && caps?.supportsCaching !== false;
+  let total = 0;
+
+  const maxSteps =
+    tier === 'fast' ? Math.min(2, config.ai?.maxToolSteps ?? 6) : (config.ai?.maxToolSteps ?? 6);
+  const runExplorer = Boolean(agentic) && caps?.supportsTools !== false && maxSteps > 0;
+  if (runExplorer) {
+    const exploreModel = resolveModelForProvider(config.ai?.fastModel || config.ai?.model, {
+      provider,
+      tier: 'fast',
+    });
+    const baseInput = Math.min(inputTokens, Math.ceil(80_000 / CHARS_PER_TOKEN));
+    const stepGrowth =
+      Math.ceil((EXPLORE_MAX_TOOL_CALLS_PER_STEP * MAX_TOOL_OUTPUT_CHARS) / CHARS_PER_TOKEN) +
+      EXPLORE_STEP_MAX_OUTPUT_TOKENS;
+    const canCacheExplorer = maxSteps > 1 && cachingEnabled;
+    let deltaAccumulated = 0;
+    for (let i = 0; i < maxSteps; i++) {
+      const stepUsage = canCacheExplorer
+        ? i === 0
+          ? { cacheWrite: baseInput, output: EXPLORE_STEP_MAX_OUTPUT_TOKENS }
+          : {
+              cacheRead: baseInput,
+              input: Math.max(0, Math.min(effectiveMaxInput, baseInput + deltaAccumulated) - baseInput),
+              output: EXPLORE_STEP_MAX_OUTPUT_TOKENS,
+            }
+        : {
+            input: Math.min(effectiveMaxInput, baseInput + deltaAccumulated),
+            output: EXPLORE_STEP_MAX_OUTPUT_TOKENS,
+          };
+      const cost = estimateCostUsd({ model: exploreModel, provider, usage: stepUsage });
+      if (!cost || cost.usd === null) return null;
+      total += cost.usd;
+      deltaAccumulated += stepGrowth;
+    }
+  }
+
+  const mainModel = resolveModelForProvider(
+    tier === 'fast' ? (config.ai?.fastModel || config.ai?.model) : config.ai?.model,
+    { provider, tier }
+  );
+  const mainInput = Math.min(
+    effectiveMaxInput,
+    inputTokens + (runExplorer ? Math.ceil(EXPLORE_MAX_SUMMARY_CHARS / CHARS_PER_TOKEN) : 0)
+  );
+  const mainOutput = tier === 'fast' ? FAST_MAX_OUTPUT_TOKENS : DEEP_MAX_OUTPUT_TOKENS;
+  const cacheWrite = cachingEnabled ? Math.min(mainInput, Math.ceil(MAX_RULES_CHARS / CHARS_PER_TOKEN)) : 0;
+  const mainCost = estimateCostUsd({
+    model: mainModel,
+    provider,
+    usage: {
+      input: Math.max(0, mainInput - cacheWrite),
+      cacheWrite,
+      output: mainOutput,
+    },
+  });
+  if (!mainCost || mainCost.usd === null) return null;
+  total += mainCost.usd;
+
+  if (config.ai?.verify !== false) {
+    const verifierModel = resolveModelForProvider(
+      config.ai?.verifierModel || config.ai?.fastModel || config.ai?.model,
+      { provider, tier: 'fast' }
+    );
+    const verifierInput = Math.min(effectiveMaxInput, inputTokens, Math.ceil(60_000 / CHARS_PER_TOKEN));
+    const verifierCost = estimateCostUsd({
+      model: verifierModel,
+      provider,
+      usage: { input: verifierInput, output: VERIFIER_MAX_OUTPUT_TOKENS },
+    });
+    if (!verifierCost || verifierCost.usd === null) return null;
+    total += verifierCost.usd;
+  }
+
+  return Number(total.toFixed(6));
+}
+
+/**
+ * Applies `ai.maxCostUsdPerReview` as a worst-case downgrade threshold (never a hard abort):
+ * steps down `deep` -> `fast` -> `fast` without exploration and reports `stillOverCap`.
+ */
+export function applyReviewCostCap({
+  promptTokens,
+  config = {},
+  provider = null,
+  tier = 'deep',
+  agentic = config.ai?.agentic !== false,
+  maxInputTokens = config.ai?.maxInputTokens ?? 180_000,
+} = {}) {
+  const cap = config.ai?.maxCostUsdPerReview ?? null;
+  if (cap === null) {
+    return {
+      tier,
+      agentic,
+      downgraded: false,
+      initialEstimateUsd: null,
+      finalEstimateUsd: null,
+      capUsd: null,
+      stillOverCap: false,
+      reason: null,
+    };
+  }
+  const initialEstimateUsd = estimateMaxReviewCostUsd({
+    promptTokens,
+    config,
+    provider,
+    tier,
+    agentic,
+    maxInputTokens,
+  });
+  if (initialEstimateUsd === null || initialEstimateUsd <= cap) {
+    return {
+      tier,
+      agentic,
+      downgraded: false,
+      initialEstimateUsd,
+      finalEstimateUsd: initialEstimateUsd,
+      capUsd: cap,
+      stillOverCap: false,
+      reason: null,
+    };
+  }
+
+  let nextTier = tier;
+  let nextAgentic = agentic;
+  let finalEstimateUsd = initialEstimateUsd;
+  if (nextTier === 'deep') {
+    nextTier = 'fast';
+    finalEstimateUsd = estimateMaxReviewCostUsd({
+      promptTokens,
+      config,
+      provider,
+      tier: nextTier,
+      agentic: nextAgentic,
+      maxInputTokens,
+    });
+  }
+  if (nextAgentic && finalEstimateUsd !== null && finalEstimateUsd > cap) {
+    nextAgentic = false;
+    finalEstimateUsd = estimateMaxReviewCostUsd({
+      promptTokens,
+      config,
+      provider,
+      tier: nextTier,
+      agentic: nextAgentic,
+      maxInputTokens,
+    });
+  }
+  const downgraded = nextTier !== tier || nextAgentic !== agentic;
+  return {
+    tier: nextTier,
+    agentic: nextAgentic,
+    downgraded,
+    initialEstimateUsd,
+    finalEstimateUsd,
+    capUsd: cap,
+    stillOverCap: finalEstimateUsd !== null && finalEstimateUsd > cap,
+    reason: downgraded ? 'per-review-budget' : null,
+  };
+}
+
 /**
  * Enforces per-PR hourly and total auto-review caps combining immutable GitHub PR review
  * timestamps with Centinela's authenticated AI comment run history (covering zero-inline runs).
+ * Count caps run before the optional fail-closed monthly USD cap.
  */
 export function checkAutoReviewQuota({
   reviews = [],
@@ -608,6 +862,8 @@ export function checkAutoReviewQuota({
   botLogin = null,
   now = Date.now(),
   config = {},
+  monthlyCostUsd = undefined,
+  checkMonthly = true,
 }) {
   const maxPerHour =
     config.ai?.maxAutoReviewsPerHour === undefined ? 4 : config.ai.maxAutoReviewsPerHour;
@@ -630,6 +886,29 @@ export function checkAutoReviewQuota({
   }
   if (maxPerPr !== null && total >= maxPerPr) {
     return { allowed: false, reason: 'pr-limit', inLastHour, total };
+  }
+  const maxPerMonth = config.ai?.maxCostUsdPerMonth ?? null;
+  if (checkMonthly && maxPerMonth !== null) {
+    if (typeof monthlyCostUsd !== 'number' || !Number.isFinite(monthlyCostUsd)) {
+      return {
+        allowed: false,
+        reason: 'monthly-budget-unknown',
+        inLastHour,
+        total,
+        monthlyCostUsd: null,
+        maxCostUsdPerMonth: maxPerMonth,
+      };
+    }
+    if (monthlyCostUsd >= maxPerMonth) {
+      return {
+        allowed: false,
+        reason: 'monthly-budget',
+        inLastHour,
+        total,
+        monthlyCostUsd,
+        maxCostUsdPerMonth: maxPerMonth,
+      };
+    }
   }
   return { allowed: true, reason: null, inLastHour, total };
 }
@@ -901,7 +1180,7 @@ export async function exploreContext({ model, prompt, client, pr, tracked = [], 
   for (let i = 0; i < maxSteps; i++) {
     const response = await model.messages.create({
       model: exploreModel,
-      max_tokens: 2048,
+      max_tokens: EXPLORE_STEP_MAX_OUTPUT_TOKENS,
       system: EXPLORER_SYSTEM,
       tools: AGENTIC_TOOLS,
       messages,
@@ -917,7 +1196,7 @@ export async function exploreContext({ model, prompt, client, pr, tracked = [], 
 
     messages.push({ role: 'assistant', content: response.content });
     const results = [];
-    for (const use of toolUses.slice(0, 4)) {
+    for (const use of toolUses.slice(0, EXPLORE_MAX_TOOL_CALLS_PER_STEP)) {
       steps++;
       const out = await executeReadOnlyTool({
         name: use.name,
@@ -930,7 +1209,11 @@ export async function exploreContext({ model, prompt, client, pr, tracked = [], 
     }
     messages.push({ role: 'user', content: results });
   }
-  return { context: summary.slice(0, 16_000), steps, usage: { input, output, cacheRead, cacheWrite } };
+  return {
+    context: summary.slice(0, EXPLORE_MAX_SUMMARY_CHARS),
+    steps,
+    usage: { input, output, cacheRead, cacheWrite },
+  };
 }
 
 function extractRelevantPatchHunks(patch = '', targetFindings = [], maxChars = 4000) {
@@ -1094,7 +1377,7 @@ export async function verifyFindings({
   const evidenceBlock = slimEvidence || prompt.user.slice(0, maxEvidenceChars);
   const response = await model.messages.create({
     model: verifierModel,
-    max_tokens: 4096,
+    max_tokens: VERIFIER_MAX_OUTPUT_TOKENS,
     system: VERIFIER_SYSTEM,
     output_config: {
       effort: 'low',
@@ -1171,7 +1454,7 @@ export async function askClaude({ model, prompt, config, tier = 'deep' }) {
   const response = await model.beta.messages
     .stream({
       model: chosenModel,
-      max_tokens: tier === 'fast' ? 16_000 : 64_000,
+      max_tokens: tier === 'fast' ? FAST_MAX_OUTPUT_TOKENS : DEEP_MAX_OUTPUT_TOKENS,
       betas: ['server-side-fallback-2026-07-01'],
       fallbacks: 'default',
       output_config: {
@@ -1317,6 +1600,7 @@ const TEXT = {
     },
     footer:
       'Requested by a maintainer. It helps whoever reviews and never changes the Centinela status. After a new commit, apply the `centinela: ai-review` label again or comment `/centinela review`.',
+    estimatedCost: usd => ` · Estimated cost: ~$${usd.toFixed(4)}`,
   },
   es: {
     heading: (model, sha) => `**Revisión con IA** · ${model} · commit \`${sha}\``,
@@ -1353,6 +1637,7 @@ const TEXT = {
     },
     footer:
       'Pedida por un mantenedor. Ayuda a quien revisa y nunca cambia el estado de Centinela. Tras un commit nuevo, aplique otra vez la etiqueta `centinela: ai-review` o comente `/centinela review`.',
+    estimatedCost: usd => ` · Costo estimado: ~$${usd.toFixed(4)}`,
   },
 };
 
@@ -1367,6 +1652,7 @@ const TEXT_ES_TU = {
   },
   footer:
     'Pedida por un mantenedor. Ayuda a quien revisa y nunca cambia el estado de Centinela. Tras un commit nuevo, aplica otra vez la etiqueta `centinela: ai-review` o comenta `/centinela review`.',
+  estimatedCost: usd => ` · Costo estimado: ~$${usd.toFixed(4)}`,
 };
 
 const MAX_SUGGESTION_LINES = 40;
@@ -1479,6 +1765,9 @@ export function renderAiComment({
   profile = 'assertive',
   linkedIssues = [],
   showAgentPrompt = false,
+  costEntries = [],
+  costUsd = null,
+  showCost = false,
 }) {
   const text = language === 'es' && formality === 'tu' ? TEXT_ES_TU : TEXT[language];
   const headerLines = [aiMarker(head)];
@@ -1486,6 +1775,8 @@ export function renderAiComment({
   if (recentRuns.length) headerLines.push(`${AI_RUNS_MARKER}${recentRuns.join(',')} -->`);
   if (blobs) headerLines.push(`${AI_BLOBS_MARKER}${blobs} -->`);
   if (findingsMarker) headerLines.push(`${AI_FINDINGS_MARKER}${findingsMarker} -->`);
+  const formattedCosts = formatAiCosts(costEntries);
+  if (formattedCosts) headerLines.push(`${AI_COSTS_MARKER}${formattedCosts} -->`);
   headerLines.push(text.heading(model, head.slice(0, 7)));
 
   const sections = [{ key: 'header', text: headerLines.join('\n') }];
@@ -1575,6 +1866,10 @@ export function renderAiComment({
       }
     }
   }
-  sections.push({ key: 'footer', text: `<sub>${text.footer}</sub>` });
+  const costFooter =
+    showCost && typeof costUsd === 'number' && Number.isFinite(costUsd)
+      ? text.estimatedCost(costUsd)
+      : '';
+  sections.push({ key: 'footer', text: `<sub>${text.footer}${costFooter}</sub>` });
   return enforceCommentBudget(sections, MAX_COMMENT_CHARS);
 }

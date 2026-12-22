@@ -280,7 +280,7 @@ test('usage totals add every model call and an unknown price makes the cost unkn
     output: 2,
     cacheRead: 0,
     cacheWrite: 0,
-    usd: 0.00015,
+    usd: 0.00004,
     models: ['claude-opus-5-5'],
     provider: null,
   });
