@@ -31,6 +31,7 @@ export const PROVIDER_CAPABILITIES = {
   },
   openai: {
     maxInputTokens: 120_000,
+    maxOutputTokens: 16_384,
     supportsCaching: false,
     supportsEffort: false,
     supportsTools: true,
@@ -40,6 +41,7 @@ export const PROVIDER_CAPABILITIES = {
   },
   gemini: {
     maxInputTokens: 180_000,
+    maxOutputTokens: 65_536,
     supportsCaching: false,
     supportsEffort: false,
     supportsTools: true,
@@ -49,6 +51,7 @@ export const PROVIDER_CAPABILITIES = {
   },
   'github-models': {
     maxInputTokens: 7_000,
+    maxOutputTokens: 16_384,
     supportsCaching: false,
     supportsEffort: false,
     supportsTools: false,
@@ -64,7 +67,7 @@ const MODEL_PRICING = [
   [/(?:fable|mythos)-5[-.]1/i, { in: 10, out: 50, cacheRead: 0.025 }],
   [/(?:fable|mythos)-5/i, { in: 10, out: 50, cacheRead: 0.1 }],
   [/opus-5[-.][56]/i, { in: 4, out: 20, cacheRead: 0.05 }],
-  [/opus-4[-.]1|opus-4-(?:0|20\d{6})|3-opus/i, { in: 15, out: 75, cacheRead: 0.1 }],
+  [/opus-4(?:[-.]1|-0|-20\d{6}|[@:]|$)|3-opus/i, { in: 15, out: 75, cacheRead: 0.1 }],
   [/opus/i, { in: 5, out: 25, cacheRead: 0.1 }],
   [/sonnet-5[-.][56]/i, { in: 2, out: 10, cacheRead: 0.05 }],
   [/sonnet-5/i, { in: 2, out: 10, cacheRead: 0.1 }],
@@ -439,7 +442,7 @@ export function createOpenAiFetchModel({
     const body = {
       model,
       messages: toOpenAiMessages(params.system, params.messages),
-      max_completion_tokens: Math.min(params.max_tokens ?? 4096, 16_384),
+      max_completion_tokens: Math.min(params.max_tokens ?? 4096, caps.maxOutputTokens),
     };
     if (params.tools?.length && caps.supportsTools) {
       body.tools = params.tools.map(t => ({
@@ -577,7 +580,7 @@ export function createGeminiFetchModel({ apiKey, baseUrl = GEMINI_API, fetchImpl
     const endpoint = `${baseUrl.replace(/\/+$/, '')}/models/${encodeURIComponent(model)}:generateContent`;
     const sysText = flattenText(params.system);
     const generationConfig = {
-      maxOutputTokens: Math.min(params.max_tokens ?? 8192, 65_536),
+      maxOutputTokens: Math.min(params.max_tokens ?? 8192, caps.maxOutputTokens),
     };
     const schema = params.output_config?.format?.schema;
     if (schema) {

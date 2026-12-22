@@ -21,6 +21,10 @@ const EXPLORE_STEP_MAX_OUTPUT_TOKENS = 2_048;
 const VERIFIER_MAX_OUTPUT_TOKENS = 4_096;
 const EXPLORE_MAX_TOOL_CALLS_PER_STEP = 4;
 const EXPLORE_MAX_SUMMARY_CHARS = 16_000;
+const EXPLORE_MAX_PROMPT_CHARS = 80_000;
+const VERIFIER_MAX_EVIDENCE_CHARS = 60_000;
+// Allowance for the candidate findings the verifier also receives.
+const VERIFIER_CANDIDATES_CHARS = 30_000;
 const FINDING_MARKER = '<!-- centinela-ai-finding fp=';
 // Measured on real pull requests: code and Spanish run about 2.4 characters per token.
 const CHARS_PER_TOKEN = 2.3;
@@ -498,7 +502,7 @@ const VALID_BLOB_VALUE = /^(?:[a-f0-9]{12}|removed)$/;
 export function readAiBlobs(body = '') {
   const header = String(body ?? '').slice(0, MAX_HEADER_CHARS);
   const match = header.match(
-    /^<!-- centinela-ai [^\n]*-->\r?\n(?:<!-- centinela-ai-runs [0-9,]* -->\r?\n)?<!-- centinela-ai-blobs ([A-Za-z0-9_-]+) -->/
+    /^<!-- centinela-ai [^\n]*-->\r?\n(?:<!-- centinela-ai-runs [0-9,]* -->\r?\n)?(?:<!-- centinela-ai-costs [0-9:.+-]+ -->\r?\n)?<!-- centinela-ai-blobs ([A-Za-z0-9_-]+) -->/
   );
   if (!match) return null;
   try {
@@ -538,7 +542,7 @@ export function readAiFindings(body = '') {
   const match = String(body ?? '')
     .slice(0, MAX_HEADER_CHARS)
     .match(
-      /^<!-- centinela-ai [^\n]*-->\r?\n(?:<!-- centinela-ai-runs [0-9,]* -->\r?\n)?(?:<!-- centinela-ai-blobs [A-Za-z0-9_-]+ -->\r?\n)?<!-- centinela-ai-findings ([A-Za-z0-9_-]+) -->/
+      /^<!-- centinela-ai [^\n]*-->\r?\n(?:<!-- centinela-ai-runs [0-9,]* -->\r?\n)?(?:<!-- centinela-ai-costs [0-9:.+-]+ -->\r?\n)?(?:<!-- centinela-ai-blobs [A-Za-z0-9_-]+ -->\r?\n)?<!-- centinela-ai-findings ([A-Za-z0-9_-]+) -->/
     );
   if (!match) return [];
   try {
@@ -611,29 +615,34 @@ function utcMonthKey(now = Date.now()) {
   return `${date.getUTCFullYear()}-${String(date.getUTCMonth() + 1).padStart(2, '0')}`;
 }
 
-/** Reads the `{ month, usd }` spend recorded in Centinela's AI comment header, or null. */
+/** Reads the spend recorded in Centinela's AI comment header, or null. `partial` marks unpriced calls. */
 export function readAiCost(body = '') {
   const match = String(body ?? '')
     .slice(0, MAX_HEADER_CHARS)
     .match(
-      /^<!-- centinela-ai [^\n]*-->\r?\n(?:<!-- centinela-ai-runs [0-9,]* -->\r?\n)?(?:<!-- centinela-ai-blobs [A-Za-z0-9_-]+ -->\r?\n)?(?:<!-- centinela-ai-findings [A-Za-z0-9_-]+ -->\r?\n)?<!-- centinela-ai-costs (\d{4}-(?:0[1-9]|1[0-2])):(\d+(?:\.\d+)?) -->/
+      /^<!-- centinela-ai [^\n]*-->\r?\n(?:<!-- centinela-ai-runs [0-9,]* -->\r?\n)?<!-- centinela-ai-costs (\d{4}-(?:0[1-9]|1[0-2])):(\d+(?:\.\d+)?)(\+)? -->/
     );
-  return match ? { month: match[1], usd: Number(match[2]) } : null;
+  return match ? { month: match[1], usd: Number(match[2]), partial: Boolean(match[3]) } : null;
 }
 
-/** Adds one review's cost to the current UTC month; an unknown cost keeps the previous record. */
+/** Adds one review's cost to the current UTC month; an unknown cost leaves the month partial. */
 export function addAiCost(previous, { now = Date.now(), usd } = {}) {
-  if (!Number.isFinite(usd) || usd < 0) return previous;
   const month = utcMonthKey(now);
-  const prior = previous?.month === month ? previous.usd : 0;
-  return { month, usd: Number((prior + usd).toFixed(6)) };
+  const prior = previous?.month === month ? previous : { usd: 0, partial: false };
+  const known = Number.isFinite(usd) && usd >= 0;
+  return {
+    month,
+    usd: Number((prior.usd + (known ? usd : 0)).toFixed(6)),
+    partial: prior.partial || !known,
+  };
 }
 
-/** Sums recorded USD spend for the current UTC month across bot-authored Centinela AI comments. */
+/** Sums this UTC month's spend across Centinela's AI comments, or null when part of it is unknown. */
 export function sumMonthlyCostUsd({ comments = [], botLogin = null, now = Date.now() } = {}) {
   const month = utcMonthKey(now);
   let total = 0;
-  for (const comment of comments) {
+  // Paging can return a comment twice when others change meanwhile.
+  for (const comment of new Map(comments.map(c => [c?.id ?? c, c])).values()) {
     if (
       comment?.user?.type !== 'Bot' ||
       (botLogin && comment.user.login !== botLogin) ||
@@ -643,7 +652,9 @@ export function sumMonthlyCostUsd({ comments = [], botLogin = null, now = Date.n
       continue;
     }
     const cost = readAiCost(comment.body);
-    if (cost?.month === month) total += cost.usd;
+    if (cost?.month !== month) continue;
+    if (cost.partial) return null;
+    total += cost.usd;
   }
   return Number(total.toFixed(6));
 }
@@ -674,7 +685,7 @@ export function estimateMaxReviewCostUsd({
       provider,
       tier: 'fast',
     });
-    const baseInput = Math.min(inputTokens, Math.ceil(80_000 / CHARS_PER_TOKEN));
+    const baseInput = Math.min(inputTokens, Math.ceil(EXPLORE_MAX_PROMPT_CHARS / CHARS_PER_TOKEN));
     const stepGrowth =
       Math.ceil((EXPLORE_MAX_TOOL_CALLS_PER_STEP * MAX_TOOL_OUTPUT_CHARS) / CHARS_PER_TOKEN) +
       EXPLORE_STEP_MAX_OUTPUT_TOKENS;
@@ -708,7 +719,10 @@ export function estimateMaxReviewCostUsd({
     effectiveMaxInput,
     inputTokens + (runExplorer ? Math.ceil(EXPLORE_MAX_SUMMARY_CHARS / CHARS_PER_TOKEN) : 0)
   );
-  const mainOutput = tier === 'fast' ? FAST_MAX_OUTPUT_TOKENS : DEEP_MAX_OUTPUT_TOKENS;
+  const mainOutput = Math.min(
+    tier === 'fast' ? FAST_MAX_OUTPUT_TOKENS : DEEP_MAX_OUTPUT_TOKENS,
+    caps?.maxOutputTokens ?? Infinity
+  );
   const cacheWrite = cachingEnabled ? Math.min(mainInput, Math.ceil(MAX_RULES_CHARS / CHARS_PER_TOKEN)) : 0;
   const mainCost = estimateCostUsd({
     model: mainModel,
@@ -727,7 +741,11 @@ export function estimateMaxReviewCostUsd({
       config.ai?.verifierModel || config.ai?.fastModel || config.ai?.model,
       { provider, tier: 'fast' }
     );
-    const verifierInput = Math.min(effectiveMaxInput, inputTokens, Math.ceil(60_000 / CHARS_PER_TOKEN));
+    const verifierInput = Math.min(
+      effectiveMaxInput,
+      Math.min(mainInput, Math.ceil(VERIFIER_MAX_EVIDENCE_CHARS / CHARS_PER_TOKEN)) +
+        Math.ceil(VERIFIER_CANDIDATES_CHARS / CHARS_PER_TOKEN)
+    );
     const verifierCost = estimateCostUsd({
       model: verifierModel,
       provider,
@@ -742,7 +760,8 @@ export function estimateMaxReviewCostUsd({
 
 /**
  * Applies `ai.maxCostUsdPerReview` as a worst-case downgrade threshold (never a hard abort):
- * steps down `deep` -> `fast` -> `fast` without exploration and reports `stillOverCap`.
+ * steps down `deep` -> `fast` -> `fast` without exploration, only while each step is known to cost
+ * less, and reports `stillOverCap`.
  */
 export function applyReviewCostCap({
   config = {},
@@ -757,11 +776,10 @@ export function applyReviewCostCap({
   let choice = { tier, agentic, finalEstimateUsd: initialEstimateUsd };
   for (const nextAgentic of [agentic, false]) {
     if (choice.finalEstimateUsd === null || choice.finalEstimateUsd <= capUsd) break;
-    choice = {
-      tier: 'fast',
-      agentic: nextAgentic,
-      finalEstimateUsd: estimate('fast', nextAgentic),
-    };
+    const finalEstimateUsd = estimate('fast', nextAgentic);
+    if (finalEstimateUsd !== null && finalEstimateUsd < choice.finalEstimateUsd) {
+      choice = { tier: 'fast', agentic: nextAgentic, finalEstimateUsd };
+    }
   }
   return {
     ...choice,
@@ -1039,18 +1057,18 @@ export async function exploreContext({ model, prompt, client, pr, tracked = [], 
     typeof model?.messages?.create !== 'function' ||
     !client
   ) {
-    return { context: '', steps: 0, usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } };
+    return { context: '', steps: 0, usages: [] };
   }
   const maxSteps = tier === 'fast' ? Math.min(2, config.ai.maxToolSteps ?? 6) : (config.ai.maxToolSteps ?? 6);
   if (maxSteps <= 0) {
-    return { context: '', steps: 0, usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } };
+    return { context: '', steps: 0, usages: [] };
   }
 
   const exploreModel = resolveModelForProvider(config.ai.fastModel || config.ai.model, {
     provider: model?.provider,
     tier: 'fast',
   });
-  const explorePayload = `Inspect this PR and fetch any missing cross-file context (callers, sibling implementations, desktop/Electron policies, sync contracts, overview readers, or open overlapping PRs).\n\n${prompt.user.slice(0, 80_000)}`;
+  const explorePayload = `Inspect this PR and fetch any missing cross-file context (callers, sibling implementations, desktop/Electron policies, sync contracts, overview readers, or open overlapping PRs).\n\n${prompt.user.slice(0, EXPLORE_MAX_PROMPT_CHARS)}`;
   // Cache the shared context prefix across multi-turn tool steps on the SAME model.
   const canCache =
     maxSteps > 1 &&
@@ -1066,10 +1084,8 @@ export async function exploreContext({ model, prompt, client, pr, tracked = [], 
     },
   ];
   let steps = 0;
-  let input = 0;
-  let output = 0;
-  let cacheRead = 0;
-  let cacheWrite = 0;
+  // One entry per request: some models price each request by its own prompt length.
+  const usages = [];
   let summary = '';
 
   for (let i = 0; i < maxSteps; i++) {
@@ -1080,10 +1096,12 @@ export async function exploreContext({ model, prompt, client, pr, tracked = [], 
       tools: AGENTIC_TOOLS,
       messages,
     });
-    input += response.usage?.input_tokens ?? 0;
-    output += response.usage?.output_tokens ?? 0;
-    cacheRead += response.usage?.cache_read_input_tokens ?? 0;
-    cacheWrite += response.usage?.cache_creation_input_tokens ?? 0;
+    usages.push({
+      input: response.usage?.input_tokens ?? 0,
+      output: response.usage?.output_tokens ?? 0,
+      cacheRead: response.usage?.cache_read_input_tokens ?? 0,
+      cacheWrite: response.usage?.cache_creation_input_tokens ?? 0,
+    });
     const toolUses = (response.content ?? []).filter(b => b.type === 'tool_use');
     const textBlock = (response.content ?? []).find(b => b.type === 'text');
     if (textBlock?.text) summary = textBlock.text;
@@ -1107,7 +1125,7 @@ export async function exploreContext({ model, prompt, client, pr, tracked = [], 
   return {
     context: summary.slice(0, EXPLORE_MAX_SUMMARY_CHARS),
     steps,
-    usage: { input, output, cacheRead, cacheWrite },
+    usages,
   };
 }
 
@@ -1250,7 +1268,7 @@ export async function verifyFindings({
   const maxEvidenceChars = Math.max(
     1_500,
     Math.min(
-      60_000,
+      VERIFIER_MAX_EVIDENCE_CHARS,
       Math.floor(providerMaxTokens * CHARS_PER_TOKEN) -
         VERIFIER_SYSTEM.length -
         candidatesJson.length -
@@ -1667,9 +1685,14 @@ export function renderAiComment({
   const headerLines = [aiMarker(head)];
   const recentRuns = runTimestamps.filter(ts => Number.isFinite(ts) && ts > 0).slice(-MAX_RUN_TIMESTAMPS);
   if (recentRuns.length) headerLines.push(`${AI_RUNS_MARKER}${recentRuns.join(',')} -->`);
+  // Before the markers that grow with the pull request, so truncation never drops the spend.
+  if (cost) {
+    headerLines.push(
+      `${AI_COSTS_MARKER}${cost.month}:${cost.usd.toFixed(6)}${cost.partial ? '+' : ''} -->`
+    );
+  }
   if (blobs) headerLines.push(`${AI_BLOBS_MARKER}${blobs} -->`);
   if (findingsMarker) headerLines.push(`${AI_FINDINGS_MARKER}${findingsMarker} -->`);
-  if (cost) headerLines.push(`${AI_COSTS_MARKER}${cost.month}:${cost.usd.toFixed(6)} -->`);
   headerLines.push(text.heading(model, head.slice(0, 7)));
 
   const sections = [{ key: 'header', text: headerLines.join('\n') }];

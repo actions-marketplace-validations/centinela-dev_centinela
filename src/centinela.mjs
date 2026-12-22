@@ -571,6 +571,7 @@ async function checkMonthlyAiBudget({ client, config, tier, provider, botLogin, 
     const comments = await client.repoIssueComments(monthStart.toISOString(), MONTHLY_COMMENTS_LIMIT);
     if (comments.length >= MONTHLY_COMMENTS_LIMIT) return unknown('too many comments to read');
     const spentUsd = sumMonthlyCostUsd({ comments, botLogin, now });
+    if (spentUsd === null) return unknown('a review this month used a model with no listed price');
     return spentUsd >= limitUsd ? { reason: 'monthly-budget', spentUsd, limitUsd } : null;
   } catch (error) {
     return unknown(error.message);
@@ -922,8 +923,15 @@ export async function triagePullRequest({
 
   const size = sizeOf(files, config);
   const tier = selectReviewTier({ files, sizeLabel: size.label, config: effective });
+  const { incremental, targetFiles } = selectIncrementalFiles({
+    files,
+    previousBlobs: effective.ai?.incremental === false ? null : readAiBlobs(previousAi?.body),
+    config: effective,
+  });
+  const alreadyReviewed =
+    readAiHead(previousAi?.body) === pr.head.sha || (incremental && !targetFiles.length);
   const willConsiderAutoAi =
-    tier !== 'off' && !result.blocking && (sharedAiModel || aiConfigured(env, effective));
+    tier !== 'off' && !alreadyReviewed && !result.blocking && (sharedAiModel || aiConfigured(env, effective));
   let quota = null;
   let aiBudgetNotice = null;
   if (willConsiderAutoAi) {
@@ -1703,14 +1711,11 @@ export async function runAiReview({
       config,
       tier: effectiveTier,
     });
-    logUsage(
-      'explore',
-      resolveModelForProvider(config.ai.fastModel || config.ai.model, {
-        provider: activeModel?.provider,
-        tier: 'fast',
-      }),
-      explored.usage
-    );
+    const exploreModel = resolveModelForProvider(config.ai.fastModel || config.ai.model, {
+      provider: activeModel?.provider,
+      tier: 'fast',
+    });
+    for (const usage of explored.usages) logUsage('explore', exploreModel, usage);
     if (explored.context) {
       exploredSummary = explored.context;
       log(`agentic exploration: ${explored.steps} tool call(s)`);
@@ -1760,6 +1765,10 @@ export async function runAiReview({
       rules,
       exploredContext: exploredSummary,
       config,
+    }).catch(error => {
+      // The review is already paid for: keep it and its cost.
+      log(`verifier failed, keeping every finding: ${error.message}`);
+      return { findings: validFindings(outcome.result, prompt.files), dropped: 0, usage: null };
     });
     if (verified.dropped > 0) log(`verifier filtered ${verified.dropped} low-signal finding(s)`);
     logUsage(
@@ -1840,9 +1849,12 @@ export async function runAiReview({
     : readAiRunTimestamps(existing?.body);
   const runCostUsd = summarizeUsage(modelCalls)?.usd ?? null;
   if (modelCalls.length > 0 && runCostUsd === null) {
-    log(`#${number} AI review cost unknown; leaving monthly spend accumulator unchanged`);
+    log(`#${number} AI review cost unknown (model price not listed); this month's recorded spend is now partial`);
   }
-  const cost = addAiCost(readAiCost(existing?.body), { now: finishedAt, usd: runCostUsd });
+  const previousCost = readAiCost(existing?.body);
+  const cost = modelCalls.length
+    ? addAiCost(previousCost, { now: finishedAt, usd: runCostUsd })
+    : previousCost;
   // An incremental summary keeps earlier findings on files whose blob did not change.
   const carried =
     delta.incremental && outcome.result

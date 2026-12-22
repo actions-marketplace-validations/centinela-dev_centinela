@@ -11,12 +11,14 @@ import {
   readAiFindings,
   readAiRunTimestamps,
   renderAiComment,
+  serializeBlobMap,
   serializeFindings,
   sumMonthlyCostUsd,
 } from '../src/lib/ai.mjs';
 import { resolveConfig } from '../src/lib/config.mjs';
 import { estimateCostUsd } from '../src/lib/providers.mjs';
 import { renderComment, tuCoverageGaps } from '../src/lib/render.mjs';
+import { MAX_COMMENT_CHARS } from '../src/lib/walkthrough.mjs';
 import { runAiReview, runLabeledAiReview, triagePullRequest } from '../src/centinela.mjs';
 
 function makePrClient({
@@ -129,6 +131,8 @@ test('Claude prices match the published USD per 1M tokens', () => {
     ['claude-opus-4-8', 5, 25, 0.5],
     ['claude-opus-4-1-20250805', 15, 75, 1.5],
     ['claude-opus-4-20250514', 15, 75, 1.5],
+    ['claude-opus-4@20250514', 15, 75, 1.5],
+    ['anthropic/claude-opus-4', 15, 75, 1.5],
     ['claude-sonnet-5-6', 2, 10, 0.1],
     ['claude-sonnet-5-5', 2, 10, 0.1],
     ['claude-sonnet-5', 2, 10, 0.2],
@@ -208,6 +212,18 @@ test('estimateMaxReviewCostUsd and applyReviewCostCap downgrade by worst-case co
   });
   assert.deepEqual([roomy.tier, roomy.agentic, roomy.stillOverCap], ['fast', true, false]);
 
+  // A fast model that costs more, or has no listed price, is no downgrade.
+  for (const fastModel of ['claude-fable-5', 'claude-unpriced-9-9']) {
+    const kept = applyReviewCostCap({
+      promptTokens: 30_000,
+      config: resolveConfig({
+        ai: { model: 'claude-haiku-4-5', fastModel, agentic: false, verify: false, maxCostUsdPerReview: 0.1 },
+      }),
+      provider: 'anthropic',
+    });
+    assert.deepEqual([kept.tier, kept.downgraded, kept.stillOverCap], ['deep', false, true], fastModel);
+  }
+
   // Unknown pricing fails open (returns null estimate).
   const unknownCfg = resolveConfig({
     ai: { model: 'claude-unpriced-9-9', maxCostUsdPerReview: 0.05 },
@@ -226,10 +242,12 @@ test('estimateMaxReviewCostUsd and applyReviewCostCap downgrade by worst-case co
 test('cost marker round-trips without breaking existing AI header markers and ignores spoofed comments', () => {
   const now = Date.parse('2026-12-15T12:00:00Z');
   const november = addAiCost(null, { now: Date.parse('2026-11-10T12:00:00Z'), usd: 0.5 });
-  assert.deepEqual(november, { month: '2026-11', usd: 0.5 });
+  assert.deepEqual(november, { month: '2026-11', usd: 0.5, partial: false });
   const cost = addAiCost(addAiCost(november, { now, usd: 0.4 }), { now, usd: 0.2 });
-  assert.deepEqual(cost, { month: '2026-12', usd: 0.6 });
-  assert.deepEqual(addAiCost(cost, { now, usd: null }), cost);
+  assert.deepEqual(cost, { month: '2026-12', usd: 0.6, partial: false });
+  // An unpriced review keeps the known spend and marks the month partial from then on.
+  const partial = addAiCost(addAiCost(cost, { now, usd: null }), { now, usd: 0.1 });
+  assert.deepEqual(partial, { month: '2026-12', usd: 0.7, partial: true });
 
   const findings = [
     {
@@ -303,6 +321,22 @@ test('cost marker round-trips without breaking existing AI header markers and ig
     ],
   });
   assert.equal(total, 2);
+
+  const own = (id, text) => ({ id, user: { type: 'Bot', login: 'github-actions[bot]' }, body: text });
+  assert.equal(sumMonthlyCostUsd({ now, comments: [own(1, body), own(1, body)] }), 0.6, 'repeated comment');
+  const render = extra =>
+    renderAiComment({
+      head: 'deadbeef1234567890',
+      language: 'en',
+      model: 'claude-sonnet-5-5',
+      outcome: { result: { summary: 'ok', findings } },
+      ...extra,
+    });
+  assert.equal(sumMonthlyCostUsd({ now, comments: [own(1, render({ cost: partial }))] }), null);
+  // Hidden markers alone over the comment limit: the body is cut, the spend is not.
+  const cut = render({ cost, blobs: 'a'.repeat(32_000), findingsMarker: 'b'.repeat(30_000) });
+  assert.equal(cut.length, MAX_COMMENT_CHARS);
+  assert.deepEqual(readAiCost(cut), cost);
 });
 
 test('triagePullRequest skips repoIssueComments on count cap, pauses fail-closed on API error/truncation, and emits non-optional status notice', async () => {
@@ -390,25 +424,51 @@ test('triagePullRequest skips repoIssueComments on count cap, pauses fail-closed
   assert.doesNotMatch(underClient.postedComments[0], /monthly spend/);
   assert.ok(underClient.postedComments.some(body => body.startsWith(AI_MARKER)));
 
-  // 7. Notice survives comment budget truncation in both en and es.
-  const hugeFindings = Array.from({ length: 120 }, (_, i) => ({
+  // 7. No notice when this head, or every file in it, already has an AI review.
+  const [file] = await makePrClient().pullFiles();
+  for (const header of [
+    `${AI_MARKER} head=${'1'.repeat(40)} -->`,
+    `${AI_MARKER} head=abc123 -->\n<!-- centinela-ai-blobs ${serializeBlobMap([file])} -->`,
+  ]) {
+    const comment = {
+      id: 10,
+      user: { type: 'Bot', login: 'github-actions[bot]' },
+      body: header.replace(' -->', ' -->\n<!-- centinela-ai-costs 2026-12:9.000000 -->'),
+    };
+    const doneClient = makePrClient({
+      comments: [comment],
+      repoIssueCommentsImpl: async () => [comment],
+    });
+    await triage(doneClient);
+    assert.equal(doneClient.postedComments.length, 1);
+    assert.doesNotMatch(doneClient.postedComments[0], /spending cap/);
+  }
+
+  // 8. The notice stays when the comment is cut to GitHub's limit.
+  const findings = Array.from({ length: 900 }, (_, i) => ({
     id: 'tests',
     severity: 'suggestion',
     params: { lines: i + 10 },
     file: `src/file-${i}.js`,
   }));
-  const esNotice = renderComment({
-    kind: 'pr',
-    repo: 'acme/repo',
-    config: resolveConfig({ language: { output: 'es', formality: 'tu' } }),
-    author: 'dev',
-    findings: hugeFindings,
-    language: 'es',
-    key: 'abc',
-    rulesVersion: '12345678',
-    aiBudgetNotice: { reason: 'monthly-budget', spentUsd: 0.006, limitUsd: 0.005 },
-  });
-  assert.match(esNotice, /límite mensual de gasto \(\$0\.0060 \/ \$0\.0050\)/);
+  for (const [language, notice] of [
+    ['en', /monthly spending cap \(\$0\.0060 \/ \$0\.0050\)/],
+    ['es', /límite mensual de gasto \(\$0\.0060 \/ \$0\.0050\)/],
+  ]) {
+    const comment = renderComment({
+      kind: 'pr',
+      repo: 'acme/repo',
+      config: resolveConfig({ language: { output: language, formality: 'tu' } }),
+      author: 'dev',
+      findings,
+      language,
+      key: 'abc',
+      rulesVersion: '12345678',
+      aiBudgetNotice: { reason: 'monthly-budget', spentUsd: 0.006, limitUsd: 0.005 },
+    });
+    assert.doesNotMatch(comment, /file-899/);
+    assert.match(comment, notice);
+  }
   assert.deepEqual(tuCoverageGaps(), []);
 });
 
@@ -474,7 +534,7 @@ test('runAiReview applies maxCostUsdPerReview downgrade on manual calls and pers
   assert.ok(logs.some(l => l.includes('fast/full') && l.includes('claude-sonnet-5-5')));
   assert.ok(logs.some(l => /per-review budget|still exceeds/.test(l)));
   assert.equal(client.postedComments.length, 1);
-  assert.deepEqual(readAiCost(client.postedComments[0]), { month: '2026-12', usd: 0.004 });
+  assert.deepEqual(readAiCost(client.postedComments[0]), { month: '2026-12', usd: 0.004, partial: false });
   assert.match(client.postedComments[0], /Estimated cost: ~\$0\.0040/);
 });
 
@@ -489,8 +549,16 @@ test('worst-case estimate adds the explorer, review and verifier calls', () => {
   // Opus review: 30k input at $4 and 64k output at $20.
   const review = estimate({ agentic: false, verify: false });
   assert.equal(review, 1.4);
-  // Sonnet verifier: 60k characters (26,087 tokens) at $2 and 4,096 output at $10.
-  assert.equal(estimate({ agentic: false, verify: true }), 1.493134);
+  // Sonnet verifier: 60k characters of evidence and 30k of candidates (39,131 tokens) at $2, and
+  // 4,096 output at $10.
+  assert.equal(estimate({ agentic: false, verify: true }), 1.519222);
+  // The OpenAI adapter never asks for more than 16,384 output tokens.
+  const openai = estimateMaxReviewCostUsd({
+    promptTokens: 20_000,
+    config: resolveConfig({ ai: { model: 'gpt-5', agentic: false, verify: false } }),
+    provider: 'openai',
+  });
+  assert.equal(openai, estimateCostUsd({ model: 'gpt-5', usage: { input: 20_000, output: 16_384 } }).usd);
   // Two explorer steps re-send the 30k prompt, and the second also carries the first one's output.
   assert.ok(estimate({ agentic: true, verify: false }) > review + (2 * 30_000 * 2 + 2 * 2_048 * 10) / 1e6);
 });
@@ -582,4 +650,74 @@ test('runAiReview uses the injected clock and the labeled route honors the per-r
     },
   });
   assert.deepEqual(labeledModels, ['claude-sonnet-5-5']);
+});
+
+test('runAiReview keeps a paid review when the verifier fails, and prices each explorer request on its own', async () => {
+  const now = Date.parse('2026-12-16T09:00:00Z');
+  const review = async (ai, { onCreate, model }) => {
+    const client = makePrClient();
+    const finding = {
+      file: 'src/app.js',
+      line: 1,
+      category: 'correctness',
+      severity: 'maintainer',
+      title: 'Check null',
+      detail: 'Guard null.',
+    };
+    await runAiReview({
+      options: {
+        client,
+        config: resolveConfig({ ai }),
+        number: 42,
+        repo: 'acme/repo',
+        version: 'abcdef12',
+        botLogin: 'github-actions[bot]',
+        log: () => {},
+        clock: () => now,
+      },
+      model: {
+        provider: 'anthropic',
+        capabilities: { maxInputTokens: 180_000, supportsCaching: true, supportsTools: true },
+        messages: { create: onCreate },
+        beta: {
+          messages: {
+            stream: () => ({
+              finalMessage: async () => ({
+                model,
+                stop_reason: 'end_turn',
+                content: [{ type: 'text', text: JSON.stringify({ summary: 'ok', findings: [finding] }) }],
+                usage: { input_tokens: 1_000, output_tokens: 100 },
+              }),
+            }),
+          },
+        },
+      },
+    });
+    return client.postedComments[0];
+  };
+
+  const overloaded = async () => {
+    throw new Error('529 overloaded');
+  };
+  const kept = await review({ agentic: false }, { onCreate: overloaded, model: 'claude-opus-5-5' });
+  assert.equal(readAiFindings(kept).length, 1);
+  assert.deepEqual(readAiCost(kept), { month: '2026-12', usd: 0.006, partial: false });
+  const unpriced = await review({ agentic: false }, { onCreate: overloaded, model: 'unlisted-model' });
+  assert.deepEqual(readAiCost(unpriced), { month: '2026-12', usd: 0, partial: true });
+
+  // Three 40k-token requests stay under the 100k-token rate: 3 x $0.0045, plus the $0.006 review.
+  let step = 0;
+  const explored = await review(
+    { fastModel: 'claude-haiku-5-5', verify: false },
+    {
+      model: 'claude-opus-5-5',
+      onCreate: async () => ({
+        stop_reason: ++step < 3 ? 'tool_use' : 'end_turn',
+        content: step < 3 ? [{ type: 'tool_use', id: `t${step}`, name: 'list_dir', input: { path: '.' } }] : [],
+        usage: { input_tokens: 40_000, output_tokens: 1_000 },
+      }),
+    }
+  );
+  assert.equal(step, 3);
+  assert.equal(readAiCost(explored).usd, 0.0195);
 });
