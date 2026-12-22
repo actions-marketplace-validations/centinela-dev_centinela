@@ -139,6 +139,15 @@ export function resolveConfig(project = {}, { warn = null } = {}) {
       throw new Error(`centinela: ai.${key} must be zero, a positive number or null`);
     }
   }
+  for (const key of ['maxCostUsdPerReview', 'maxCostUsdPerMonth']) {
+    const val = config.ai[key];
+    if (val !== null && !(typeof val === 'number' && Number.isFinite(val) && val >= 0)) {
+      throw new Error(`centinela: ai.${key} must be zero, a positive number or null`);
+    }
+  }
+  if (typeof config.ai.showCost !== 'boolean') {
+    throw new Error('centinela: ai.showCost must be a boolean');
+  }
   if (!(Number.isInteger(config.ai.maxInputTokens) && config.ai.maxInputTokens > 0))
     throw new Error('centinela: ai.maxInputTokens must be a positive number');
   for (const key of ['maxFileTokens', 'maxRelatedTokens']) {

@@ -460,6 +460,10 @@ const TEXT = {
     clean: 'Everything looks good to the automated checks. A maintainer will review it soon.',
     cleanIssue: 'It has everything we need. A maintainer will look at it soon.',
     approved: 'A maintainer approved the open items.',
+    aiBudgetReached: (spent, limit) =>
+      `Automatic AI review skipped: monthly spending cap (${formatUsd(spent)} / ${formatUsd(limit)}) reached. Maintainers can still run \`/centinela review\`.`,
+    aiBudgetUnknown: limit =>
+      `Automatic AI review paused: monthly spend could not be verified against the ${formatUsd(limit)} cap. Maintainers can still run \`/centinela review\`.`,
     welcome: link =>
       `Welcome, and thanks for your first contribution here!${link ? ` The [contributing guide](${link}) explains how we work.` : ''}`,
     resolved: count =>
@@ -485,6 +489,10 @@ const TEXT = {
     clean: 'Todo está en orden según los chequeos automáticos. Un mantenedor la revisará pronto.',
     cleanIssue: 'Tiene todo lo necesario. Un mantenedor lo revisará pronto.',
     approved: 'Un mantenedor aprobó los puntos pendientes.',
+    aiBudgetReached: (spent, limit) =>
+      `Revisión automática con IA omitida: se alcanzó el límite mensual de gasto (${formatUsd(spent)} / ${formatUsd(limit)}). Un mantenedor puede ejecutar \`/centinela review\`.`,
+    aiBudgetUnknown: limit =>
+      `Revisión automática con IA en pausa: no se pudo verificar el gasto mensual frente al límite de ${formatUsd(limit)}. Un mantenedor puede ejecutar \`/centinela review\`.`,
     welcome: link =>
       `¡Le damos la bienvenida y gracias por su primera contribución aquí!${link ? ` La [guía de contribución](${link}) explica cómo trabajamos.` : ''}`,
     resolved: count =>
@@ -534,6 +542,12 @@ function lines(items, language, ctx, formality = 'usted') {
 
 const HOME = 'https://github.com/centinela-dev/centinela';
 
+/** Formats USD amounts without collapsing sub-cent spending caps to `$0.00`. */
+export function formatUsd(value) {
+  if (!Number.isFinite(value) || value === 0) return '$0.00';
+  return value < 0.01 ? `$${value.toFixed(4)}` : `$${value.toFixed(2)}`;
+}
+
 export function renderComment({
   kind,
   repo,
@@ -552,6 +566,7 @@ export function renderComment({
   welcome = null,
   walkthrough = null,
   stack = [],
+  aiBudgetNotice = null,
 }) {
   const formality = config?.language?.formality === 'tu' ? 'tu' : 'usted';
   const text = language === 'es' && formality === 'tu' ? { ...TEXT.es, ...TEXT_ES_TU } : TEXT[language];
@@ -585,6 +600,13 @@ export function renderComment({
   if (resolved) sections.push({ key: 'resolved', text: text.resolved(resolved) });
   if (!findings.length) sections.push({ key: 'clean', text: pr ? text.clean : text.cleanIssue });
   if (approved) sections.push({ key: 'approved', text: `> ${text.approved}` });
+  if (aiBudgetNotice) {
+    const noticeText =
+      aiBudgetNotice.reason === 'monthly-budget'
+        ? text.aiBudgetReached(aiBudgetNotice.spentUsd, aiBudgetNotice.limitUsd)
+        : text.aiBudgetUnknown(aiBudgetNotice.limitUsd);
+    sections.push({ key: 'ai-budget', text: `> ${noticeText}` });
+  }
   for (const severity of ['blocking', 'maintainer', 'suggestion']) {
     const items = findings.filter(f => f.severity === severity);
     if (!items.length) continue;
