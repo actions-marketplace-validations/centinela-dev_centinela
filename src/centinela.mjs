@@ -2096,6 +2096,9 @@ export async function runLearn({
     config,
   });
   const body = renderLearningPrBody(plan, { repo, language: uiLanguage, formality });
+  for (const { id, reason } of plan.droppedPatterns) {
+    log(`learn: pattern of ${JSON.stringify(id)} not used: ${JSON.stringify(reason)}`);
+  }
   log(
     `learn: scanned ${signals.scannedPrs} PRs, ${plan.regressions.length} regression(s) · +${plan.addedLocal.length} local, +${plan.addedShared.length} shared, -${plan.retirements.length} retired, ${plan.promotions.length} promotable, ${plan.astGrepProposals.length} ast-grep, ${plan.pathInstructionProposals.length} path-instruction`
   );

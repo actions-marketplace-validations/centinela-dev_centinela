@@ -12,6 +12,7 @@ import {
   validateRegressionCandidates,
 } from '../src/lib/learnings.mjs';
 import { EXTRA_RULES, PACKS } from '../src/lib/packs.mjs';
+import { runLearn } from '../src/centinela.mjs';
 import { runDoctorCli } from '../src/cli-doctor.mjs';
 import { reviewLocalRepo, runReviewCli } from '../src/cli-review.mjs';
 
@@ -167,6 +168,74 @@ test('learnings reject ReDoS regexes in regression validation, promotions, and d
   );
   assert.equal(plan.addedLocal.find(l => l.id === 'direct-unsafe').pattern, null);
   assert.equal(plan.addedLocal.find(l => l.id === 'direct-safe').pattern, 'debugger;');
+});
+
+test('a learn run logs each pattern the safety check drops, without raw newlines', async () => {
+  const learning = { scope: 'repo', category: 'convention', severity: 'maintainer', paths: ['src/**'] };
+  const reply = {
+    candidates: [{ ...learning, id: 'from-comment', rule: 'Avoid a.', pattern: '(a|aa)*b', sourcePr: 10 }],
+    learnings: [
+      { ...learning, id: 'from-regression', rule: 'Avoid b.', pattern: '(a+)+\n::error::x', sourcePr: 10, regressedPr: 5 },
+      { ...learning, id: 'kept', rule: 'Avoid c.', pattern: 'debugger;', sourcePr: 10, regressedPr: 5 },
+      { ...learning, id: 'invalid', rule: 'Avoid d.', pattern: '(\n::error::x', sourcePr: 10, regressedPr: 5 },
+    ],
+  };
+  const model = {
+    messages: { create: async () => ({ content: [{ type: 'text', text: JSON.stringify(reply) }] }) },
+  };
+  const stored = {
+    ...learning,
+    id: 'stored',
+    rule: 'Avoid e.',
+    pattern: '.*.*x',
+    status: 'active',
+    stats: { byRepo: { app: { shown: 3, accepted: 3, dismissed: 0 } } },
+  };
+  const pull = (number, title, body) => ({ number, title, body, merged_at: '2026-12-01T10:00:00Z' });
+  const comment = {
+    id: 1,
+    user: { login: 'alice', type: 'User' },
+    author_association: 'OWNER',
+    path: 'src/a.js',
+    body: 'Never use this call in server code, please.',
+  };
+  const lines = [];
+  const plan = await runLearn({
+    options: {
+      client: {
+        repository: async () => ({ default_branch: 'main', private: false }),
+        closedPulls: async () => [pull(10, 'fix(core): fix regression in #5', ''), pull(5, 'feat: x', '')],
+        openPulls: async () => [],
+        pullFiles: async () => [],
+        reviewComments: async () => [comment],
+        tree: async () => [],
+        fileAt: async file => (file.endsWith('learnings.json') ? JSON.stringify({ learnings: [stored] }) : null),
+      },
+      config: resolveConfig({ maintainers: ['alice'] }),
+      dryRun: true,
+      repo: 'acme/app',
+      botLogin: null,
+      log: line => lines.push(line),
+    },
+    now: Date.parse('2026-12-02T00:00:00Z'),
+    model,
+  });
+  assert.deepEqual(plan.promotions, []);
+  assert.deepEqual(
+    plan.addedLocal.concat(plan.addedShared.map(item => item.entry)).filter(l => l.pattern).map(l => l.id),
+    ['kept']
+  );
+  assert.deepEqual(plan.droppedPatterns.map(({ id }) => id), [
+    'stored',
+    'from-comment',
+    'from-regression',
+    'invalid',
+  ]);
+  const logged = lines.filter(line => line.includes('not used'));
+  assert.equal(logged.length, 4);
+  assert.match(logged[0], /"stored" not used: "several quantifiers/);
+  assert.match(logged[3], /"invalid" not used: "Invalid regular expression/);
+  assert.ok(logged.every(line => !/[\n\r]/.test(line)));
 });
 
 test('resolveConfig and parseConfig warn on unsafe rules.custom without throwing', () => {

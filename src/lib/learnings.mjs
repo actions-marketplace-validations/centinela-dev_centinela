@@ -447,11 +447,15 @@ function isSafeGlob(value) {
   );
 }
 
-function isSafeRegexPattern(pattern) {
-  if (typeof pattern !== 'string') return false;
-  const trimmed = pattern.trim();
-  if (!trimmed || trimmed.length > 200) return false;
-  return regexRisk(trimmed) === null;
+// A symbol, so model JSON cannot set the reason that candidates carry to the plan.
+const PATTERN_RISK = Symbol('patternRisk');
+
+/** A candidate's pattern, or null and why it was dropped. */
+function checkedPattern(candidate) {
+  const pattern = (typeof candidate.pattern === 'string' && candidate.pattern.trim()) || null;
+  if (!pattern) return { pattern, [PATTERN_RISK]: candidate[PATTERN_RISK] ?? null };
+  const risk = pattern.length > 200 ? 'it is longer than 200 characters' : regexRisk(pattern);
+  return { pattern: risk ? null : pattern, [PATTERN_RISK]: risk };
 }
 
 const REVERT_TITLE = /^revert\b/i;
@@ -1090,7 +1094,7 @@ export async function distillSignalsWithAi({
         category: c.category,
         severity: c.severity,
         rule: c.rule.trim(),
-        pattern: isSafeRegexPattern(c.pattern) ? c.pattern.trim() : null,
+        ...checkedPattern(c),
         origin: c.sourcePr > 0 ? { pr: c.sourcePr } : null,
       }));
     return { candidates, usage };
@@ -1228,7 +1232,7 @@ export function validateRegressionCandidates(
       category: LEARNING_CATEGORIES.has(c.category) ? c.category : 'correctness',
       severity: c.severity === 'maintainer' ? 'maintainer' : 'suggestion',
       rule,
-      pattern: isSafeRegexPattern(c.pattern) ? c.pattern.trim() : null,
+      ...checkedPattern(c),
       origin,
     });
   }
@@ -1405,6 +1409,7 @@ export function planLearningUpdates({
   const sharedUpdates = new Map();
   const retirements = [];
   const promotions = [];
+  const droppedPatterns = [];
 
   for (const entry of nextLocal.learnings) {
     const stats = aggregateStats(entry);
@@ -1412,13 +1417,12 @@ export function planLearningUpdates({
       entry.status = 'retired';
       retirements.push({ id: entry.id, scope: 'repo', dismissRate: stats.dismissRate });
     }
-    if (
-      entry.status === 'active' &&
-      entry.pattern &&
-      isSafeRegexPattern(entry.pattern) &&
-      stats.accepted >= 2 &&
-      stats.dismissed === 0
-    ) {
+    if (entry.status === 'active' && entry.pattern && stats.accepted >= 2 && stats.dismissed === 0) {
+      const reason = checkedPattern(entry)[PATTERN_RISK];
+      if (reason) {
+        droppedPatterns.push({ id: entry.id, reason });
+        continue;
+      }
       promotions.push({
         id: entry.id,
         severity: entry.severity,
@@ -1469,6 +1473,7 @@ export function planLearningUpdates({
       privatePatterns,
       repoName: repoShort,
     });
+    const { pattern, [PATTERN_RISK]: reason } = checkedPattern(raw);
     const entry = {
       id,
       scope: routed.scope,
@@ -1477,7 +1482,7 @@ export function planLearningUpdates({
       category: raw.category ?? 'convention',
       severity: raw.severity === 'maintainer' ? 'maintainer' : 'suggestion',
       rule: raw.rule,
-      pattern: isSafeRegexPattern(raw.pattern) ? raw.pattern.trim() : null,
+      pattern,
       origin: raw.origin ?? { repo: repoShort },
       stats: { byRepo: { [repoShort]: { shown: 0, accepted: 1, dismissed: 0 } } },
       status: 'active',
@@ -1499,6 +1504,7 @@ export function planLearningUpdates({
       sharedUpdates.set(targetKey, doc);
       addedShared.push({ targetKey, entry: clean });
     }
+    if (reason) droppedPatterns.push({ id, reason });
   }
 
   return {
@@ -1508,6 +1514,7 @@ export function planLearningUpdates({
     addedShared,
     retirements,
     promotions,
+    droppedPatterns,
     regressions: signals?.regressions ?? [],
     astGrepProposals: validatedRegressions.astGrepCandidates,
     pathInstructionProposals: validatedRegressions.pathInstructionCandidates,
