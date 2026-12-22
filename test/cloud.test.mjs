@@ -202,9 +202,12 @@ test('the Action and every workflow Centinela offers pass the cloud URL through'
   };
   for (const [name, workflow] of Object.entries(workflows)) {
     const steps = workflow.match(/uses: centinela-dev\/centinela@/g);
-    const passed = workflow.match(/cloud-url: \$\{\{ vars\.CENTINELA_CLOUD_URL \}\}/g);
+    // The reusable workflow lets its caller name the server under `with:`, as Cloud's own workflow link does.
+    const source = name === 'reusable' ? 'inputs\\.cloud-url \\|\\| vars' : 'vars';
+    const passed = workflow.match(new RegExp(`cloud-url: \\$\\{\\{ ${source}\\.CENTINELA_CLOUD_URL \\}\\}`, 'g'));
     const identity = workflow.match(/^ {6}id-token: write$/gm);
     assert.equal(passed?.length, steps.length, name);
     assert.equal(identity?.length, steps.length, name);
   }
+  assert.match(workflows.reusable, /^ {6}cloud-url:\n {8}description: .+\n {8}required: false\n {8}type: string\n {8}default: ''$/m);
 });
