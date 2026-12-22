@@ -10,7 +10,7 @@ A maintainer still reviews every contribution.
 
 ## Why Centinela
 
-- **$0 per seat, BYOK:** hosted AI review platforms charge $24–$72 per developer per month. Centinela has no seat fees: deterministic checks run for $0, and optional AI reviews bill straight to your own model account or workspace spend cap at raw token cost.
+- **Bring your own key (BYOK):** Centinela has no seat fees. Deterministic checks run for $0, and optional AI reviews bill directly to your configured model provider at token cost, with optional USD spending caps.
 - **Zero code custody, zero checkout:** your private diffs go directly from your GitHub runner to your model provider without passing through a third-party review SaaS, and contributed code is never checked out or executed.
 - **Signal over comment spam:** deterministic gates catch missing context, workflow hazards and risky dependencies before spending a token; a critic pass drops low-signal AI findings before posting, and suggestion threads close automatically once a push fixes them, while maintainer findings stay open for a maintainer to confirm.
 
@@ -51,7 +51,7 @@ Replying to a Centinela review thread or mentioning `@centinela` answers questio
 
 ## AI review, Smart Issue Triage and Self-Learning
 
-- **Cost-tiered incremental AI review (`ai.autoReview: "tiered"`):** runs a fast review automatically on ready external pull requests, upgrades to deep agentic review (with read-only GitHub API exploration tools `search_code`, `read_file`, `list_dir`, `list_open_prs` + a slim hunk-based critic verifier) on large PRs, critical paths, or on demand via `centinela: ai-review` / `/centinela review`. Subsequent pushes review only files whose git blob SHA changed (immune to `git merge main` and rebases), with per-PR hourly/total caps (`ai.maxAutoReviewsPerHour`, `ai.maxAutoReviewsPerPr`) and zero-SDK BYOK support for Anthropic, OpenAI/OpenRouter, Gemini, and GitHub Models.
+- **Cost-tiered incremental AI review (`ai.autoReview: "tiered"`):** runs a fast review automatically on ready external pull requests, upgrades to deep agentic review (with read-only GitHub API exploration tools `search_code`, `read_file`, `list_dir`, `list_open_prs` + a slim hunk-based critic verifier) on large PRs, critical paths, or on demand via `centinela: ai-review` / `/centinela review`. Subsequent pushes review only files whose git blob SHA changed (immune to `git merge main` and rebases), with per-PR hourly/total caps (`ai.maxAutoReviewsPerHour`, `ai.maxAutoReviewsPerPr`), optional USD spending caps (`ai.maxCostUsdPerReview`, `ai.maxCostUsdPerMonth`, `ai.showCost`), and zero-SDK BYOK support for Anthropic, OpenAI/OpenRouter, Gemini, and GitHub Models.
 - **PR hygiene:** detects merge conflicts, stale branches, sequential SQL migration collisions (e.g. `0102` vs `main` at `0108`), overlapping commits across open PRs, and failing CI checks, flipping between `status: waiting-on-author` and `status: ready-for-maintainer`.
 - **Smart Issue Manager (`issues.aiTriage: true`):** recognizes engineering code-level bug reports without blocking them on end-user forms, auto-labels issues, flags duplicates and bugs already fixed by a recent merged PR, and writes a contribution brief when someone offers a PR.
 - **3-tier multi-project self-learning (`learnings`):** merges shared global rules (`<shared>/learnings/global.json`), active stack rules (`<shared>/learnings/stacks/<stack>.json`), and local repo rules (`.github/centinela/learnings.json`). Harvests maintainer review comments, reactions, and recent post-merge regressions (reverts and hotfix PRs via `learnings.harvestRegressions` / `learnings.regressionLookbackDays`), routes candidates by scope (`global` / `stack` / `repo`) with strict privacy isolation (`shareScope: "public-only"`), retires noisy rules, and proposes review-gated `rules.astGrep`, `ai.pathInstructions`, and `rules.custom` promotions. See [examples/centinela-memory/learnings/global.json](./examples/centinela-memory/learnings/global.json).
@@ -169,6 +169,7 @@ The exception is `paths.sensitive`, which always keeps the built-in floor (workf
 | `ai.profile`, `ai.agentPrompt`                           | Noise profile (`"chill"` collapses suggestions; `"assertive"` posts all inline) and collapsible Prompt for AI Agents (`"auto"`/`"always"`/`"off"`) |
 | `ai.pathInstructions`                                    | Glob-scoped review instructions `{ paths, instructions }` injected when matching files edit |
 | `ai.incremental`, `maxAutoReviewsPerHour`, `maxAutoReviewsPerPr` | Per-file `blobSha` incremental reviews and hourly/per-PR auto-review caps           |
+| `ai.maxCostUsdPerReview`, `maxCostUsdPerMonth`, `showCost` | Optional per-review threshold that downgrades `deep` to `fast` and then skips exploration, never a hard abort (it compares the worst case, with up to 64k output tokens on `deep` and 16k on `fast`, so a cap below that output cost always downgrades), monthly cap on the recorded cost of PR reviews in GitHub Actions (automatic reviews also pause when the history cannot be read, or when a configured model or one used this month has no listed price; excludes `verifyOpenThreads`, issue triage, conversations, local CLI `--ai`, small concurrent-PR races, and reviews that fail or that a new push or edit cancels before they finish, which the provider may still bill; manual `/centinela review` stays available), and footer cost display (`false`). Costs are estimates from the price table in `src/lib/providers.mjs`, so the caps are only as accurate as its prices; the per-review threshold is skipped for a model it does not list |
 | `ai.maxInputTokens`, `maxFileTokens`, `maxRelatedTokens` | Input limit, and how much of it changed and imported files may use                          |
 | `learnings.harvestRegressions`, `regressionLookbackDays` | Harvest recent merged revert/hotfix PRs (`true`, `30` days default, `1–180`) into review-gated learning, `rules.astGrep`, and `ai.pathInstructions` proposals |
 | `lifecycle.remindAfterDays`, `closeAfterDays`            | Days before the reminder (`null` turns it off) and before closing after it (off by default) |
@@ -221,6 +222,8 @@ Changed workflows are always checked: untrusted text in `run:` scripts, `pull_re
 ```
 
 Keys: `id`, `severity` (`blocking`, `maintainer` or `suggestion`), `message` (a string or one per language), `pattern` and `flags`, `unless` (skip lines that also match it), `paths`, `exclude`, and `tests: true` to include test files.
+
+A `pattern` does not run on lines over 2,000 characters. Each file with skipped lines gets one `pattern-line-too-long` finding, with the highest severity among the skipped rules; use `paths` or `exclude` to leave out minified files. Centinela also warns, without failing, when a `pattern` or `unless` could stall on a crafted line or cannot be checked for it.
 
 ## Trying a change
 

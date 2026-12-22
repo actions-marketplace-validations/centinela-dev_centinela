@@ -1743,12 +1743,12 @@ test('zero-SDK multi-provider adapters (anthropic, openai, github-models, gemini
     model: 'claude-opus-5-5',
     usage: { input: 1000, output: 100, cacheRead: 10_000, cacheWrite: 2_000 },
   });
-  assert.ok(opusCost.usd > 0.05 && opusCost.usd < 0.08);
+  assert.ok(opusCost.usd > 0.015 && opusCost.usd < 0.02);
   assert.equal(
     estimateCostUsd({ model: 'openai/gpt-4.1-mini', provider: 'github-models', usage: { input: 5000, output: 500 } }).usd,
     0
   );
-  assert.match(formatUsageTelemetry({ model: 'claude-sonnet-5-5', usage: { input: 1000, output: 200 } }), /~\$0\.0060/);
+  assert.match(formatUsageTelemetry({ model: 'claude-sonnet-5-5', usage: { input: 1000, output: 200 } }), /~\$0\.0040/);
 });
 
 test('adversarial review regressions: null quotas, env provider override, SSE streaming, Gemini thinking, nested reply root, and anchored blobs', async () => {

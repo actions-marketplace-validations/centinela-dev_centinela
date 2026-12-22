@@ -53,8 +53,14 @@ export function evaluateCase(entry) {
         isPrivate: entry.isPrivate === true,
         config,
       });
-      for (const item of plan.addedLocal) foundIds.add(`learning-local:${item.id}`);
-      for (const item of plan.addedShared) foundIds.add(`learning-shared:${item.entry.id}`);
+      for (const item of plan.addedLocal) {
+        foundIds.add(`learning-local:${item.id}`);
+        if (item.pattern) foundIds.add(`learning-pattern:${item.id}`);
+      }
+      for (const item of plan.addedShared) {
+        foundIds.add(`learning-shared:${item.entry.id}`);
+        if (item.entry?.pattern) foundIds.add(`learning-pattern:${item.entry.id}`);
+      }
       for (const item of plan.astGrepProposals) foundIds.add(`ast-grep:${item.rule.id}`);
       for (const item of plan.pathInstructionProposals) {
         foundIds.add(`path-instruction:${item.entry.paths.join(',')}`);
@@ -133,6 +139,7 @@ const DEFAULT_FIXTURES = [
   path.join(here, 'fixtures/puntovivo-cases.json'),
   path.join(here, 'fixtures/regression-learning-cases.json'),
   path.join(here, 'fixtures/glob-cases.json'),
+  path.join(here, 'fixtures/regex-safety-cases.json'),
 ];
 
 export function runSuite(fixturePath = DEFAULT_FIXTURES) {

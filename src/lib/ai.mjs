@@ -13,7 +13,18 @@ export const AI_MARKER = '<!-- centinela-ai';
 export const AI_BLOBS_MARKER = '<!-- centinela-ai-blobs ';
 export const AI_RUNS_MARKER = '<!-- centinela-ai-runs ';
 export const AI_FINDINGS_MARKER = '<!-- centinela-ai-findings ';
+export const AI_COSTS_MARKER = '<!-- centinela-ai-costs ';
 export const AI_MANUAL_MARKER = '<!-- centinela-ai-manual -->';
+const FAST_MAX_OUTPUT_TOKENS = 16_000;
+const DEEP_MAX_OUTPUT_TOKENS = 64_000;
+const EXPLORE_STEP_MAX_OUTPUT_TOKENS = 2_048;
+const VERIFIER_MAX_OUTPUT_TOKENS = 4_096;
+const EXPLORE_MAX_TOOL_CALLS_PER_STEP = 4;
+const EXPLORE_MAX_SUMMARY_CHARS = 16_000;
+const EXPLORE_MAX_PROMPT_CHARS = 80_000;
+const VERIFIER_MAX_EVIDENCE_CHARS = 60_000;
+// Allowance for the candidate findings the verifier also receives.
+const VERIFIER_CANDIDATES_CHARS = 30_000;
 const FINDING_MARKER = '<!-- centinela-ai-finding fp=';
 // Measured on real pull requests: code and Spanish run about 2.4 characters per token.
 const CHARS_PER_TOKEN = 2.3;
@@ -491,7 +502,7 @@ const VALID_BLOB_VALUE = /^(?:[a-f0-9]{12}|removed)$/;
 export function readAiBlobs(body = '') {
   const header = String(body ?? '').slice(0, MAX_HEADER_CHARS);
   const match = header.match(
-    /^<!-- centinela-ai [^\n]*-->\r?\n(?:<!-- centinela-ai-runs [0-9,]* -->\r?\n)?<!-- centinela-ai-blobs ([A-Za-z0-9_-]+) -->/
+    /^<!-- centinela-ai [^\n]*-->\r?\n(?:<!-- centinela-ai-runs [0-9,]* -->\r?\n)?(?:<!-- centinela-ai-costs [0-9:.+-]+ -->\r?\n)?<!-- centinela-ai-blobs ([A-Za-z0-9_-]+) -->/
   );
   if (!match) return null;
   try {
@@ -531,7 +542,7 @@ export function readAiFindings(body = '') {
   const match = String(body ?? '')
     .slice(0, MAX_HEADER_CHARS)
     .match(
-      /^<!-- centinela-ai [^\n]*-->\r?\n(?:<!-- centinela-ai-runs [0-9,]* -->\r?\n)?(?:<!-- centinela-ai-blobs [A-Za-z0-9_-]+ -->\r?\n)?<!-- centinela-ai-findings ([A-Za-z0-9_-]+) -->/
+      /^<!-- centinela-ai [^\n]*-->\r?\n(?:<!-- centinela-ai-runs [0-9,]* -->\r?\n)?(?:<!-- centinela-ai-costs [0-9:.+-]+ -->\r?\n)?(?:<!-- centinela-ai-blobs [A-Za-z0-9_-]+ -->\r?\n)?<!-- centinela-ai-findings ([A-Za-z0-9_-]+) -->/
     );
   if (!match) return [];
   try {
@@ -596,6 +607,187 @@ function isCentinelaReview(review, botLogin) {
   // Empty-body reviews are the containers GitHub creates for thread replies, not AI runs;
   // reviews from maintainer-requested runs do not use up the automatic quota.
   return /Centinela|<!-- centinela-ai/i.test(body) && !body.includes(AI_MANUAL_MARKER);
+}
+
+/** Formats an epoch timestamp as a UTC `YYYY-MM` bucket key. */
+function utcMonthKey(now = Date.now()) {
+  const date = new Date(now);
+  return `${date.getUTCFullYear()}-${String(date.getUTCMonth() + 1).padStart(2, '0')}`;
+}
+
+/** Reads the spend recorded in Centinela's AI comment header, or null. `partial` marks unpriced calls. */
+export function readAiCost(body = '') {
+  const match = String(body ?? '')
+    .slice(0, MAX_HEADER_CHARS)
+    .match(
+      /^<!-- centinela-ai [^\n]*-->\r?\n(?:<!-- centinela-ai-runs [0-9,]* -->\r?\n)?<!-- centinela-ai-costs (\d{4}-(?:0[1-9]|1[0-2])):(\d+(?:\.\d+)?)(\+)? -->/
+    );
+  return match ? { month: match[1], usd: Number(match[2]), partial: Boolean(match[3]) } : null;
+}
+
+/** Adds one review's cost to the current UTC month; an unknown cost leaves the month partial. */
+export function addAiCost(previous, { now = Date.now(), usd } = {}) {
+  const month = utcMonthKey(now);
+  const prior = previous?.month === month ? previous : { usd: 0, partial: false };
+  const known = Number.isFinite(usd) && usd >= 0;
+  return {
+    month,
+    usd: Number((prior.usd + (known ? usd : 0)).toFixed(6)),
+    partial: prior.partial || !known,
+  };
+}
+
+/** Sums this UTC month's spend across Centinela's AI comments, or null when part of it is unknown. */
+export function sumMonthlyCostUsd({ comments = [], botLogin = null, now = Date.now() } = {}) {
+  const month = utcMonthKey(now);
+  let total = 0;
+  // Paging can return a comment twice when others change meanwhile.
+  for (const comment of new Map(comments.map(c => [c?.id ?? c, c])).values()) {
+    if (
+      comment?.user?.type !== 'Bot' ||
+      (botLogin && comment.user.login !== botLogin) ||
+      typeof comment.body !== 'string' ||
+      !comment.body.startsWith(AI_MARKER)
+    ) {
+      continue;
+    }
+    const cost = readAiCost(comment.body);
+    if (cost?.month !== month) continue;
+    if (cost.partial) return null;
+    total += cost.usd;
+  }
+  return Number(total.toFixed(6));
+}
+
+/**
+ * Estimates worst-case USD cost for one AI review across exploration, main review, and verification.
+ * Returns null if any active model has unknown pricing so callers fail open instead of assuming $0.
+ */
+export function estimateMaxReviewCostUsd({
+  promptTokens,
+  config = {},
+  provider = null,
+  tier = 'deep',
+  agentic = config.ai?.agentic !== false,
+  maxInputTokens = config.ai?.maxInputTokens ?? 180_000,
+} = {}) {
+  const caps = provider ? providerCapabilities(provider) : null;
+  const effectiveMaxInput = Math.min(maxInputTokens, caps?.maxInputTokens ?? maxInputTokens);
+  const inputTokens = Math.max(0, Math.min(effectiveMaxInput, Number(promptTokens) || 0));
+  const cachingEnabled = config.ai?.promptCaching !== false && caps?.supportsCaching !== false;
+  let total = 0;
+
+  const maxSteps =
+    tier === 'fast' ? Math.min(2, config.ai?.maxToolSteps ?? 6) : (config.ai?.maxToolSteps ?? 6);
+  const runExplorer = Boolean(agentic) && caps?.supportsTools !== false && maxSteps > 0;
+  if (runExplorer) {
+    const exploreModel = resolveModelForProvider(config.ai?.fastModel || config.ai?.model, {
+      provider,
+      tier: 'fast',
+    });
+    const baseInput = Math.min(inputTokens, Math.ceil(EXPLORE_MAX_PROMPT_CHARS / CHARS_PER_TOKEN));
+    const stepGrowth =
+      Math.ceil((EXPLORE_MAX_TOOL_CALLS_PER_STEP * MAX_TOOL_OUTPUT_CHARS) / CHARS_PER_TOKEN) +
+      EXPLORE_STEP_MAX_OUTPUT_TOKENS;
+    const canCacheExplorer = maxSteps > 1 && cachingEnabled;
+    let deltaAccumulated = 0;
+    for (let i = 0; i < maxSteps; i++) {
+      const stepUsage = canCacheExplorer
+        ? i === 0
+          ? { cacheWrite: baseInput, output: EXPLORE_STEP_MAX_OUTPUT_TOKENS }
+          : {
+              cacheRead: baseInput,
+              input: Math.max(0, Math.min(effectiveMaxInput, baseInput + deltaAccumulated) - baseInput),
+              output: EXPLORE_STEP_MAX_OUTPUT_TOKENS,
+            }
+        : {
+            input: Math.min(effectiveMaxInput, baseInput + deltaAccumulated),
+            output: EXPLORE_STEP_MAX_OUTPUT_TOKENS,
+          };
+      const cost = estimateCostUsd({ model: exploreModel, provider, usage: stepUsage });
+      if (!cost || cost.usd === null) return null;
+      total += cost.usd;
+      deltaAccumulated += stepGrowth;
+    }
+  }
+
+  const mainModel = resolveModelForProvider(
+    tier === 'fast' ? (config.ai?.fastModel || config.ai?.model) : config.ai?.model,
+    { provider, tier }
+  );
+  const mainInput = Math.min(
+    effectiveMaxInput,
+    inputTokens + (runExplorer ? Math.ceil(EXPLORE_MAX_SUMMARY_CHARS / CHARS_PER_TOKEN) : 0)
+  );
+  const mainOutput = Math.min(
+    tier === 'fast' ? FAST_MAX_OUTPUT_TOKENS : DEEP_MAX_OUTPUT_TOKENS,
+    caps?.maxOutputTokens ?? Infinity
+  );
+  const cacheWrite = cachingEnabled ? Math.min(mainInput, Math.ceil(MAX_RULES_CHARS / CHARS_PER_TOKEN)) : 0;
+  const mainCost = estimateCostUsd({
+    model: mainModel,
+    provider,
+    usage: {
+      input: Math.max(0, mainInput - cacheWrite),
+      cacheWrite,
+      output: mainOutput,
+    },
+  });
+  if (!mainCost || mainCost.usd === null) return null;
+  total += mainCost.usd;
+
+  if (config.ai?.verify !== false) {
+    const verifierModel = resolveModelForProvider(
+      config.ai?.verifierModel || config.ai?.fastModel || config.ai?.model,
+      { provider, tier: 'fast' }
+    );
+    const verifierInput = Math.min(
+      effectiveMaxInput,
+      Math.min(mainInput, Math.ceil(VERIFIER_MAX_EVIDENCE_CHARS / CHARS_PER_TOKEN)) +
+        Math.ceil(VERIFIER_CANDIDATES_CHARS / CHARS_PER_TOKEN)
+    );
+    const verifierCost = estimateCostUsd({
+      model: verifierModel,
+      provider,
+      usage: { input: verifierInput, output: VERIFIER_MAX_OUTPUT_TOKENS },
+    });
+    if (!verifierCost || verifierCost.usd === null) return null;
+    total += verifierCost.usd;
+  }
+
+  return Number(total.toFixed(6));
+}
+
+/**
+ * Applies `ai.maxCostUsdPerReview` as a worst-case downgrade threshold (never a hard abort):
+ * steps down `deep` -> `fast` -> `fast` without exploration, only while each step is known to cost
+ * less, and reports `stillOverCap`.
+ */
+export function applyReviewCostCap({
+  config = {},
+  tier = 'deep',
+  agentic = config.ai?.agentic !== false,
+  ...request
+} = {}) {
+  const capUsd = config.ai?.maxCostUsdPerReview ?? null;
+  const estimate = (nextTier, nextAgentic) =>
+    estimateMaxReviewCostUsd({ ...request, config, tier: nextTier, agentic: nextAgentic });
+  const initialEstimateUsd = capUsd === null ? null : estimate(tier, agentic);
+  let choice = { tier, agentic, finalEstimateUsd: initialEstimateUsd };
+  for (const nextAgentic of [agentic, false]) {
+    if (choice.finalEstimateUsd === null || choice.finalEstimateUsd <= capUsd) break;
+    const finalEstimateUsd = estimate('fast', nextAgentic);
+    if (finalEstimateUsd !== null && finalEstimateUsd < choice.finalEstimateUsd) {
+      choice = { tier: 'fast', agentic: nextAgentic, finalEstimateUsd };
+    }
+  }
+  return {
+    ...choice,
+    initialEstimateUsd,
+    capUsd,
+    downgraded: choice.tier !== tier || choice.agentic !== agentic,
+    stillOverCap: choice.finalEstimateUsd !== null && choice.finalEstimateUsd > capUsd,
+  };
 }
 
 /**
@@ -865,18 +1057,18 @@ export async function exploreContext({ model, prompt, client, pr, tracked = [], 
     typeof model?.messages?.create !== 'function' ||
     !client
   ) {
-    return { context: '', steps: 0, usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } };
+    return { context: '', steps: 0, usages: [] };
   }
   const maxSteps = tier === 'fast' ? Math.min(2, config.ai.maxToolSteps ?? 6) : (config.ai.maxToolSteps ?? 6);
   if (maxSteps <= 0) {
-    return { context: '', steps: 0, usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } };
+    return { context: '', steps: 0, usages: [] };
   }
 
   const exploreModel = resolveModelForProvider(config.ai.fastModel || config.ai.model, {
     provider: model?.provider,
     tier: 'fast',
   });
-  const explorePayload = `Inspect this PR and fetch any missing cross-file context (callers, sibling implementations, desktop/Electron policies, sync contracts, overview readers, or open overlapping PRs).\n\n${prompt.user.slice(0, 80_000)}`;
+  const explorePayload = `Inspect this PR and fetch any missing cross-file context (callers, sibling implementations, desktop/Electron policies, sync contracts, overview readers, or open overlapping PRs).\n\n${prompt.user.slice(0, EXPLORE_MAX_PROMPT_CHARS)}`;
   // Cache the shared context prefix across multi-turn tool steps on the SAME model.
   const canCache =
     maxSteps > 1 &&
@@ -892,24 +1084,24 @@ export async function exploreContext({ model, prompt, client, pr, tracked = [], 
     },
   ];
   let steps = 0;
-  let input = 0;
-  let output = 0;
-  let cacheRead = 0;
-  let cacheWrite = 0;
+  // One entry per request: some models price each request by its own prompt length.
+  const usages = [];
   let summary = '';
 
   for (let i = 0; i < maxSteps; i++) {
     const response = await model.messages.create({
       model: exploreModel,
-      max_tokens: 2048,
+      max_tokens: EXPLORE_STEP_MAX_OUTPUT_TOKENS,
       system: EXPLORER_SYSTEM,
       tools: AGENTIC_TOOLS,
       messages,
     });
-    input += response.usage?.input_tokens ?? 0;
-    output += response.usage?.output_tokens ?? 0;
-    cacheRead += response.usage?.cache_read_input_tokens ?? 0;
-    cacheWrite += response.usage?.cache_creation_input_tokens ?? 0;
+    usages.push({
+      input: response.usage?.input_tokens ?? 0,
+      output: response.usage?.output_tokens ?? 0,
+      cacheRead: response.usage?.cache_read_input_tokens ?? 0,
+      cacheWrite: response.usage?.cache_creation_input_tokens ?? 0,
+    });
     const toolUses = (response.content ?? []).filter(b => b.type === 'tool_use');
     const textBlock = (response.content ?? []).find(b => b.type === 'text');
     if (textBlock?.text) summary = textBlock.text;
@@ -917,7 +1109,7 @@ export async function exploreContext({ model, prompt, client, pr, tracked = [], 
 
     messages.push({ role: 'assistant', content: response.content });
     const results = [];
-    for (const use of toolUses.slice(0, 4)) {
+    for (const use of toolUses.slice(0, EXPLORE_MAX_TOOL_CALLS_PER_STEP)) {
       steps++;
       const out = await executeReadOnlyTool({
         name: use.name,
@@ -930,7 +1122,11 @@ export async function exploreContext({ model, prompt, client, pr, tracked = [], 
     }
     messages.push({ role: 'user', content: results });
   }
-  return { context: summary.slice(0, 16_000), steps, usage: { input, output, cacheRead, cacheWrite } };
+  return {
+    context: summary.slice(0, EXPLORE_MAX_SUMMARY_CHARS),
+    steps,
+    usages,
+  };
 }
 
 function extractRelevantPatchHunks(patch = '', targetFindings = [], maxChars = 4000) {
@@ -1072,7 +1268,7 @@ export async function verifyFindings({
   const maxEvidenceChars = Math.max(
     1_500,
     Math.min(
-      60_000,
+      VERIFIER_MAX_EVIDENCE_CHARS,
       Math.floor(providerMaxTokens * CHARS_PER_TOKEN) -
         VERIFIER_SYSTEM.length -
         candidatesJson.length -
@@ -1094,7 +1290,7 @@ export async function verifyFindings({
   const evidenceBlock = slimEvidence || prompt.user.slice(0, maxEvidenceChars);
   const response = await model.messages.create({
     model: verifierModel,
-    max_tokens: 4096,
+    max_tokens: VERIFIER_MAX_OUTPUT_TOKENS,
     system: VERIFIER_SYSTEM,
     output_config: {
       effort: 'low',
@@ -1171,7 +1367,7 @@ export async function askClaude({ model, prompt, config, tier = 'deep' }) {
   const response = await model.beta.messages
     .stream({
       model: chosenModel,
-      max_tokens: tier === 'fast' ? 16_000 : 64_000,
+      max_tokens: tier === 'fast' ? FAST_MAX_OUTPUT_TOKENS : DEEP_MAX_OUTPUT_TOKENS,
       betas: ['server-side-fallback-2026-07-01'],
       fallbacks: 'default',
       output_config: {
@@ -1317,6 +1513,7 @@ const TEXT = {
     },
     footer:
       'Requested by a maintainer. It helps whoever reviews and never changes the Centinela status. After a new commit, apply the `centinela: ai-review` label again or comment `/centinela review`.',
+    estimatedCost: usd => ` · Estimated cost: ~$${usd.toFixed(4)}`,
   },
   es: {
     heading: (model, sha) => `**Revisión con IA** · ${model} · commit \`${sha}\``,
@@ -1353,6 +1550,7 @@ const TEXT = {
     },
     footer:
       'Pedida por un mantenedor. Ayuda a quien revisa y nunca cambia el estado de Centinela. Tras un commit nuevo, aplique otra vez la etiqueta `centinela: ai-review` o comente `/centinela review`.',
+    estimatedCost: usd => ` · Costo estimado: ~$${usd.toFixed(4)}`,
   },
 };
 
@@ -1479,11 +1677,20 @@ export function renderAiComment({
   profile = 'assertive',
   linkedIssues = [],
   showAgentPrompt = false,
+  cost = null,
+  costUsd = null,
+  showCost = false,
 }) {
   const text = language === 'es' && formality === 'tu' ? TEXT_ES_TU : TEXT[language];
   const headerLines = [aiMarker(head)];
   const recentRuns = runTimestamps.filter(ts => Number.isFinite(ts) && ts > 0).slice(-MAX_RUN_TIMESTAMPS);
   if (recentRuns.length) headerLines.push(`${AI_RUNS_MARKER}${recentRuns.join(',')} -->`);
+  // Before the markers that grow with the pull request, so truncation never drops the spend.
+  if (cost) {
+    headerLines.push(
+      `${AI_COSTS_MARKER}${cost.month}:${cost.usd.toFixed(6)}${cost.partial ? '+' : ''} -->`
+    );
+  }
   if (blobs) headerLines.push(`${AI_BLOBS_MARKER}${blobs} -->`);
   if (findingsMarker) headerLines.push(`${AI_FINDINGS_MARKER}${findingsMarker} -->`);
   headerLines.push(text.heading(model, head.slice(0, 7)));
@@ -1575,6 +1782,10 @@ export function renderAiComment({
       }
     }
   }
-  sections.push({ key: 'footer', text: `<sub>${text.footer}</sub>` });
+  const costFooter =
+    showCost && typeof costUsd === 'number' && Number.isFinite(costUsd)
+      ? text.estimatedCost(costUsd)
+      : '';
+  sections.push({ key: 'footer', text: `<sub>${text.footer}${costFooter}</sub>` });
   return enforceCommentBudget(sections, MAX_COMMENT_CHARS);
 }
