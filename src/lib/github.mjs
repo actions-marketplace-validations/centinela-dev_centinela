@@ -63,6 +63,11 @@ export function createClient({ token, repo, statusContext = 'centinela', fetchIm
     pullFiles: number => paginate(`/{repo}/pulls/${number}/files`),
     pullCommits: number => paginate(`/{repo}/pulls/${number}/commits`, 250),
     comments: number => paginate(`/{repo}/issues/${number}/comments`),
+    repoIssueComments: (since, limit = 3000) =>
+      paginate(
+        `/{repo}/issues/comments?sort=created&direction=asc${since ? `&since=${encodeURIComponent(since)}` : ''}`,
+        limit
+      ),
     reviewComments: number => paginate(`/{repo}/pulls/${number}/comments`),
     repoReviewComments: (since, limit = 500) =>
       paginate(
