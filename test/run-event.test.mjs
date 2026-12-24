@@ -920,9 +920,8 @@ test('auto-triggered ai-review from triagePullRequest preserves author.maintaine
   assert.equal(events[1].outcome, 'ok');
 });
 
-test("the opt-in label reports a maintainer's clean issue, not anyone else's", async () => {
-  const optIn = { action: 'labeled', eventLabel: config.optInLabel };
-  const run = async (user, association) => {
+test('the opt-in label reports a clean issue only when its review required that label', async () => {
+  const run = async (mode, association) => {
     const events = [];
     await triageIssue({
       client: fakeClient({
@@ -931,12 +930,12 @@ test("the opt-in label reports a maintainer's clean issue, not anyone else's", a
           state: 'open',
           title: 'Check the connection',
           body: 'Opened to start the first run.',
-          user: { login: user, type: 'User' },
+          user: { login: 'alice', type: 'User' },
           author_association: association,
           labels: [{ name: config.optInLabel }],
         },
       }),
-      config: { ...config, issues: { ...config.issues, aiTriage: false } },
+      config: { ...config, mode, issues: { ...config.issues, aiTriage: false } },
       number: 45,
       dryRun: false,
       force: false,
@@ -944,15 +943,16 @@ test("the opt-in label reports a maintainer's clean issue, not anyone else's", a
       version: 'v1',
       env: {},
       log: () => {},
-      labelEvent: optIn,
+      labelEvent: { action: 'labeled', eventLabel: config.optInLabel },
       onRunComplete: event => events.push(event),
     });
-    return events;
+    return events.length;
   };
-  const maintainer = await run('alice', 'OWNER');
-  assert.equal(maintainer.length, 1, 'the label turned a skipped issue into a review');
-  assert.equal(maintainer[0].author.maintainer, true);
-  assert.equal((await run('dev', 'NONE')).length, 0, 'the opened event already reported it');
+  assert.equal(await run('external', 'OWNER'), 1, 'a maintainer was skipped without the label');
+  assert.equal(await run('team', 'NONE'), 1, 'a contributor was skipped without the label');
+  assert.equal(await run('external', 'NONE'), 0, 'the opened event already reported it');
+  assert.equal(await run('team', 'OWNER'), 0, 'the opened event already reported it');
+  assert.equal(await run('all', 'OWNER'), 0, 'the opened event already reported it');
 });
 
 test('clean issues report on each review but not in a backfill, and oversized ai-review reports too-large', async () => {

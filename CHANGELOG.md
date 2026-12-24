@@ -5,7 +5,7 @@ All notable changes to Centinela are documented in this file.
 ## [Unreleased]
 
 ### Fixed
-- **Run event for a maintainer's opted-in issue (`src/centinela.mjs`):** adding the opt-in label to a clean issue a maintainer opened now reports its run. A maintainer's issue is skipped until it has that label, so the label is what turns it into a review; before, neither run reported, and a repository that connected with a maintainer's test issue never showed its first run in Centinela Cloud. The label still does not report other authors' issues, whose opening already did.
+- **Run event for an opted-in issue (`src/centinela.mjs`):** adding the opt-in label to a clean issue that was skipped without it now reports its run: a maintainer's issue in the default mode, an outside contributor's in `team` mode. Before, neither run reported, so a repository that connected with a maintainer's test issue never showed its first run in Centinela Cloud. The label still does not resend an issue that was reviewed without it.
 
 ## [1.16.0] - 2026-12-23
 

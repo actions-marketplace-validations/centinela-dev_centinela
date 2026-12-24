@@ -1143,14 +1143,14 @@ export async function triageIssue({
     defaultBranch,
     maintainer: authorIsMaintainer,
   });
-  const skip = shouldSkip({
+  const skipInput = {
     author: issue.user.login,
     association: issue.author_association,
-    labels,
     draft: false,
     config,
     isMaintainerOverride: authorIsMaintainer,
-  });
+  };
+  const skip = shouldSkip({ ...skipInput, labels });
   if (skip && !force && !runAi) return log(`#${number} skipped: ${skip}`);
 
   const comments = await client.comments(number);
@@ -1202,8 +1202,11 @@ export async function triageIssue({
       if (findings.length || existing) await client.upsertComment(number, existing, body);
       await syncLabels(client, number, labels, wanted, [needsInfo.name]);
       log(`#${number} reviewed (${findings.length} findings)`);
+      const needsOptIn = Boolean(
+        shouldSkip({ ...skipInput, labels: labels.filter(name => name !== config.optInLabel) })
+      );
       const reportsClean =
-        reportClean && (!labelEvent || reportsCleanIssue(labelEvent, config, authorIsMaintainer));
+        reportClean && (!labelEvent || reportsCleanIssue(labelEvent, config, needsOptIn));
       if (reportsClean || findings.length || existing || labelsChanged) {
         await reportRun(
           { onRunComplete, log },
@@ -2412,10 +2415,10 @@ export function relevantEvent(target, config) {
   );
 }
 
-/** A clean issue reports a run unless the label event cannot change its review; the opt-in label turns a maintainer's skipped issue into a review. */
-export function reportsCleanIssue({ action, eventLabel }, config, maintainer = false) {
+/** A clean issue reports a run unless the label event cannot change its review; the opt-in label can, for an issue skipped without it. */
+export function reportsCleanIssue({ action, eventLabel }, config, needsOptIn = false) {
   if (action !== 'labeled' && action !== 'unlabeled') return true;
-  if (maintainer && action === 'labeled' && eventLabel === config.optInLabel) return true;
+  if (needsOptIn && action === 'labeled' && eventLabel === config.optInLabel) return true;
   return eventLabel === config.issues.bugLabel;
 }
 
