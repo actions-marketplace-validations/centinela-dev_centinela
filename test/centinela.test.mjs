@@ -1015,7 +1015,7 @@ test('only the opt-in, approval and bug labels trigger a review', () => {
   assert.ok(!relevantEvent({ action: 'labeled', eventLabel: 'size/XS' }, config));
 });
 
-test('a clean issue reports on content events and bug-label changes, not other label events', () => {
+test('a clean issue reports on content events, bug-label changes and a maintainer opt-in, not other label events', () => {
   for (const action of ['opened', 'reopened', 'edited', null]) {
     assert.ok(reportsCleanIssue({ action }, config), action);
   }
@@ -1025,7 +1025,10 @@ test('a clean issue reports on content events and bug-label changes, not other l
     for (const eventLabel of [config.optInLabel, config.overrideLabel, config.labels.aiTriage.name]) {
       assert.ok(!reportsCleanIssue({ action, eventLabel }, config), `${action} ${eventLabel}`);
     }
-  }
+  }  const optIn = { action: 'labeled', eventLabel: config.optInLabel };
+  assert.ok(reportsCleanIssue(optIn, config, true), 'opt-in turns a maintainer issue into a review');
+  assert.ok(!reportsCleanIssue({ ...optIn, action: 'unlabeled' }, config, true));
+  assert.ok(!reportsCleanIssue({ ...optIn, eventLabel: config.overrideLabel }, config, true));
 });
 
 test('the comment links the project security policy and rules', () => {
