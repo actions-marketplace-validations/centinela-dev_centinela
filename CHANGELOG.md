@@ -4,6 +4,11 @@ All notable changes to Centinela are documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+- **Run event for an opted-in issue (`src/centinela.mjs`):** adding the opt-in label to a clean issue that was skipped without it now reports its run: a maintainer's issue in the default mode, an outside contributor's in `team` mode. Before, neither run reported, so a repository that connected with a maintainer's test issue never showed its first run in Centinela Cloud. A clean issue keeps no record of what was sent, so adding the label again, adding it after `/centinela triage`, or opening an issue with it already set can send the event more than once.
+
+## [1.16.0] - 2026-12-23
+
 ### Added
 - **Cloud server as a reusable workflow input (`.github/workflows/reusable-centinela.yml`):** callers can pass `cloud-url` under `with:`; when it is empty, both jobs use the `CENTINELA_CLOUD_URL` variable as before.
 - **USD spending caps for AI review (`src/lib/ai.mjs`, `src/lib/config.mjs`, `src/lib/github.mjs`, `src/lib/render.mjs`, `src/centinela.mjs`):** added `ai.maxCostUsdPerReview` (worst-case downgrade threshold from `deep` to `fast` and disabling exploration, never hard-aborting), `ai.maxCostUsdPerMonth` (monthly cap on the recorded cost of PR reviews, kept in a `<!-- centinela-ai-costs YYYY-MM:<usd> -->` marker; automatic reviews pause with a status notice when it is reached, when the history cannot be read or when the model has no listed price, and manual `/centinela review` stays available), and `ai.showCost` to display estimated cost in the AI review footer.

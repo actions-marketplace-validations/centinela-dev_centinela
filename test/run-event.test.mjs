@@ -920,6 +920,41 @@ test('auto-triggered ai-review from triagePullRequest preserves author.maintaine
   assert.equal(events[1].outcome, 'ok');
 });
 
+test('the opt-in label reports a clean issue only when its review required that label', async () => {
+  const run = async (mode, association) => {
+    const events = [];
+    await triageIssue({
+      client: fakeClient({
+        issue: {
+          number: 45,
+          state: 'open',
+          title: 'Check the connection',
+          body: 'Opened to start the first run.',
+          user: { login: 'alice', type: 'User' },
+          author_association: association,
+          labels: [{ name: config.optInLabel }],
+        },
+      }),
+      config: { ...config, mode, issues: { ...config.issues, aiTriage: false } },
+      number: 45,
+      dryRun: false,
+      force: false,
+      repo: 'o/r',
+      version: 'v1',
+      env: {},
+      log: () => {},
+      labelEvent: { action: 'labeled', eventLabel: config.optInLabel },
+      onRunComplete: event => events.push(event),
+    });
+    return events.length;
+  };
+  assert.equal(await run('external', 'OWNER'), 1, 'a maintainer was skipped without the label');
+  assert.equal(await run('team', 'NONE'), 1, 'a contributor was skipped without the label');
+  assert.equal(await run('external', 'NONE'), 0, 'the opened event already reported it');
+  assert.equal(await run('team', 'OWNER'), 0, 'the opened event already reported it');
+  assert.equal(await run('all', 'OWNER'), 0, 'the opened event already reported it');
+});
+
 test('clean issues report on each review but not in a backfill, and oversized ai-review reports too-large', async () => {
   const events = [];
   const cleanIssue = {
