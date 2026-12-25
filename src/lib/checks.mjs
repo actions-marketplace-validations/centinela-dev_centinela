@@ -3,6 +3,7 @@ import {
   highestSeverity,
   matcher,
   MAX_PATTERN_LINE_LENGTH,
+  normalizeHeading,
   section,
   sections,
   words,
@@ -416,10 +417,42 @@ const SECURITY = words(
   'vulnerability vulnerabilidad exploit cve xss injection inyección rce bypass'.split(' ')
 );
 const REPRO = ['steps to reproduce', 'pasos para reproducir', 'reproduction', 'reproducción'];
-const EXPECTED = ['expected behavior', 'comportamiento esperado', 'expected', 'esperado'];
+const EXPECTED = [
+  ...['expected behavior', 'comportamiento esperado', 'expected', 'esperado'],
+  ...['what did you expect', 'what you expected', 'qué esperaba', '¿qué esperaba'],
+];
+// GitHub's own bug form asks for the expected and the actual result in this one field.
+const HAPPENED = [
+  ...['what happened', 'what went wrong', 'qué pasó', '¿qué pasó', 'que paso'],
+  ...['qué ocurrió', '¿qué ocurrió', 'qué sucedió', '¿qué sucedió'],
+];
 const ACTUAL = ['actual behavior', 'comportamiento actual', 'actual'];
 const VERSION = ['version', 'versión', 'app version', 'versión de la app'];
 const PLATFORM = ['operating system', 'sistema operativo', 'platform', 'plataforma', 'os'];
+
+// What GitHub writes for a form field left empty; a dropdown writes "None".
+const NO_ANSWER = /^(?:_no response_|none)$/i;
+const BOLD_HEADING = /^\*\*([^*\n]{1,200})\*\*:?[ \t]*\r?$/gm;
+
+/**
+ * A bug report field: its answer, '' when left empty, or null when the report does not have it.
+ * A form can extend the name ("Actual behavior and output"), so a phrase also matches as a prefix;
+ * single words such as "actual" or "os" must match in full.
+ */
+function reportField(parsed, names) {
+  const phrases = names.filter(name => name.includes(' '));
+  let found = null;
+  for (const [heading, content] of parsed) {
+    const matches = heading.split(' / ').some(part => {
+      const title = normalizeHeading(part);
+      return names.includes(title) || phrases.some(phrase => title.startsWith(`${phrase} `));
+    });
+    if (!matches) continue;
+    if (content && !NO_ANSWER.test(content)) return content;
+    found = '';
+  }
+  return found;
+}
 
 const CODE_REF_LINE = /[\w./-]+\.(?:[cm]?[jt]sx?|swift|go|rs|py|sql|sh):\d+/;
 
@@ -454,16 +487,25 @@ export function checkIssue(ctx) {
   }
   if (!isBug || isCodeBugReport(ctx.title, body)) return results;
 
-  const parsed = sections(body);
+  const fields = [REPRO, EXPECTED, ACTUAL, HAPPENED, versionNames, PLATFORM];
+  // Markdown templates often title a field in bold. Other bold lines stay part of their section.
+  const parsed = sections(
+    body.replace(BOLD_HEADING, (line, title) => {
+      const known = new Map([[title.toLowerCase().trim(), '']]);
+      return fields.some(names => reportField(known, names) !== null) ? `### ${title}` : line;
+    })
+  );
   const hasList = /^\s*\d+\.\s+\S/m.test(body);
+  const happened = Boolean(reportField(parsed, HAPPENED));
   const missing = [
     ['steps', REPRO, hasList],
-    ['expected', EXPECTED, false],
-    ['actual', ACTUAL, false],
+    // A field the report does have must be answered there.
+    ['expected', EXPECTED, happened && reportField(parsed, EXPECTED) === null],
+    ['actual', ACTUAL, happened && reportField(parsed, ACTUAL) === null],
     ['version', versionNames, /\bv?\d+\.\d+\.\d+\b/.test(body)],
     ['platform', PLATFORM, /\b(windows|macos|mac os|linux|ubuntu)\b/i.test(body)],
   ]
-    .filter(([, names, fallback]) => !section(parsed, names) && !fallback)
+    .filter(([, names, fallback]) => !reportField(parsed, names) && !fallback)
     .map(([name]) => name);
   if (missing.length) results.push(finding('issue-incomplete', 'blocking', { missing }));
   if (!MEDIA.test(body)) results.push(finding('issue-media', 'suggestion'));
