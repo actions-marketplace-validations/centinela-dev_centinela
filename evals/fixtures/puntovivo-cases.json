@@ -195,5 +195,84 @@
       "mustFind": ["authorship"],
       "mustNotFind": []
     }
+  },
+  {
+    "id": "issue-form-what-happened",
+    "kind": "issue",
+    "title": "Crash when copying a capture",
+    "labels": ["bug"],
+    "body": "### What happened?\n\nI expected a PNG on the clipboard and got an empty image.\n\n### Steps to reproduce\n\n1. Open the editor\n2. Copy the capture\n\n### App version\n\n2.3.0\n\n### macOS version\n\nmacOS 26.6\n\n### Diagnostics (optional)\n\n_No response_",
+    "expect": {
+      "mustFind": [],
+      "mustNotFind": ["issue-incomplete", "issue-empty"]
+    }
+  },
+  {
+    "id": "issue-form-no-response",
+    "kind": "issue",
+    "title": "Crash when copying a capture",
+    "labels": ["bug"],
+    "body": "### Steps to reproduce\n\n1. Open the editor\n2. Copy the capture\n\n### Expected behavior\n\n_No response_\n\n### Actual behavior\n\n_No response_\n\n### App version\n\n2.3.0\n\n### Operating system\n\nmacOS 26.6",
+    "expect": {
+      "mustFind": ["issue-incomplete"],
+      "mustNotFind": []
+    }
+  },
+  {
+    "id": "secret-openai-project-key",
+    "kind": "pr",
+    "title": "chore(client): set the model key",
+    "body": "## What\nSets the model client.\n## Why\nNeeded.\n## How to test\n1. Run npm test.",
+    "files": [
+      {
+        "filename": "config/client.txt",
+        "status": "modified",
+        "additions": 1,
+        "deletions": 0,
+        "patch": "@@ -1,0 +1,1 @@\n+OPENAI_API_KEY=\u0073k-proj-aB3dE5gH7jK9mN1pQ2rS4tU6vW8xY0zaB3dE5gH7jK9mN1pQ2rS4tU6v\n"
+      }
+    ],
+    "expect": {
+      "mustFind": ["secret"],
+      "mustNotFind": []
+    }
+  },
+  {
+    "id": "secret-gemini-key",
+    "kind": "pr",
+    "title": "chore(client): set the model key",
+    "body": "## What\nSets the model client.\n## Why\nNeeded.\n## How to test\n1. Run npm test.",
+    "files": [
+      {
+        "filename": "config/client.txt",
+        "status": "modified",
+        "additions": 1,
+        "deletions": 0,
+        "patch": "@@ -1,0 +1,1 @@\n+GEMINI_API_KEY=\u0041IzaaB3dE5gH7jK9mN1pQ2rS4tU6vW8xY0zaB3d\n"
+      }
+    ],
+    "expect": {
+      "mustFind": ["secret"],
+      "mustNotFind": []
+    }
+  },
+  {
+    "id": "secret-placeholder-key",
+    "kind": "pr",
+    "title": "docs(client): show where the key goes",
+    "body": "## What\nSets the model client.\n## Why\nNeeded.\n## How to test\n1. Run npm test.",
+    "files": [
+      {
+        "filename": "config/client.txt",
+        "status": "modified",
+        "additions": 1,
+        "deletions": 0,
+        "patch": "@@ -1,0 +1,1 @@\n+OPENAI_API_KEY=sk-proj-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n"
+      }
+    ],
+    "expect": {
+      "mustFind": [],
+      "mustNotFind": ["secret"]
+    }
   }
 ]

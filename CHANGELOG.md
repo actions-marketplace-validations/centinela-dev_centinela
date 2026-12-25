@@ -4,6 +4,11 @@ All notable changes to Centinela are documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+- **Complete bug reports flagged as incomplete (`src/lib/checks.mjs`):** the bug report check now accepts GitHub's default "What happened?" field as the expected and the actual result, longer field names such as "Actual behavior and output", and fields titled in bold. Before, a fully answered form with any of those got `needs-info` for data the form never asked for.
+- **Empty form fields counted as answers (`src/lib/checks.mjs`):** `_No response_`, which GitHub writes for an empty issue form field, and `None` no longer satisfy the bug report check.
+- **Secret formats (`src/lib/secrets.mjs`, `src/lib/checks.mjs`, `src/lib/render.mjs`):** the `secret` rule now also recognizes OpenAI and Gemini keys, fine-grained GitHub tokens, npm, Slack, Stripe (live), GitLab and Hugging Face tokens, and Slack and Discord webhook URLs. It knew only AWS, classic GitHub, Anthropic and private keys, so a key for two of the providers Centinela supports left the check green. The finding names the issuer and never the value, keeps the `secret` id so existing suppressions still apply, and skips placeholders such as `sk-proj-xxxx` in the new formats.
+
 ## [1.16.1] - 2026-12-24
 
 ### Fixed

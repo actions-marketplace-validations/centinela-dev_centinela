@@ -19,6 +19,7 @@ export * from './packs.mjs';
 export * from './providers.mjs';
 export * from './render.mjs';
 export * from './run-event.mjs';
+export * from './secrets.mjs';
 export * from './template.mjs';
 export * from './walkthrough.mjs';
 export * from './workflows.mjs';

@@ -2550,3 +2550,160 @@ test('an addressed maintainer-severity thread gets a reply but stays open for a 
   assert.ok(!next.writes.some(w => w[0] === 'reply' || w[0] === 'resolve'));
   assert.ok(!next.writes.some(w => w[0] === 'add' && w.includes('status: waiting-on-author')));
 });
+
+test('issues: complete reports from common bug forms pass and empty answers do not', () => {
+  const missing = body =>
+    checkIssue({ title: 'Crash when printing', body, labels: ['bug'], config }).find(
+      f => f.id === 'issue-incomplete'
+    )?.params.missing ?? [];
+  const steps = '### Steps to reproduce\n\n1. Open sales\n2. Print';
+  const platform = '### macOS version\n\nmacOS 26.6';
+  const version = '### App version\n\n2.3.0';
+
+  // GitHub's default form asks for the expected and the actual result in one field.
+  for (const heading of ['What happened?', 'What went wrong?', '¿Qué pasó?', 'What happened? / ¿Qué pasó?']) {
+    const answer = 'Expected a ticket, got a blank page.';
+    assert.deepEqual(missing([`### ${heading}\n\n${answer}`, steps, version, platform].join('\n\n')), []);
+  }
+  // A form can extend the usual name, or ask the question in full.
+  assert.deepEqual(
+    missing(
+      [
+        steps,
+        '### What did you expect to happen?\n\nA ticket',
+        '### Actual behavior and output\n\nA blank page',
+        version,
+        platform,
+      ].join('\n\n')
+    ),
+    []
+  );
+  // A Markdown template titles its fields in bold; other bold lines stay in their section.
+  assert.deepEqual(
+    missing(
+      [
+        '**Steps to reproduce**\n**Important**\nOpen sales, then print',
+        '**Expected behavior:**\nA ticket',
+        '**Actual behavior**\r\nA blank page',
+        '**App version**\n2.3.0',
+        '**Operating system**\nmacOS',
+      ].join('\n\n')
+    ),
+    []
+  );
+
+  const none = '_No response_';
+  assert.deepEqual(
+    missing(
+      [
+        `### Steps to reproduce\n\n${none}`,
+        `### Expected behavior\n\n${none}`,
+        `### Actual behavior\n\n${none}`,
+        `### App version\n\n${none}`,
+        '### Operating system\n\nNone',
+      ].join('\n\n')
+    ),
+    ['steps', 'expected', 'actual', 'version', 'platform']
+  );
+  assert.deepEqual(missing([`### What happened?\n\n${none}`, steps, version, platform].join('\n\n')), [
+    'expected',
+    'actual',
+  ]);
+  // A field the form has must be answered there, whatever the narrative says.
+  assert.deepEqual(
+    missing(
+      ['### What happened?\n\nA blank page', `### Expected behavior\n\n${none}`, steps, version, platform].join('\n\n')
+    ),
+    ['expected']
+  );
+  // A single-word name does not match a longer, unrelated heading.
+  assert.deepEqual(
+    missing(['### What happened?\n\nA blank page', steps, '### Version control\n\ngit', platform].join('\n\n')),
+    ['version']
+  );
+});
+
+test('the secret rule covers each credential format, names the issuer and never shows the value', () => {
+  // Bodies are built here so the repository holds no string that a secret scanner would flag.
+  const mixed = length => 'aB3dE5gH7jK9mN1pQ2rS4tU6vW8xY0z'.repeat(6).slice(0, length);
+  const letters = length => 'aBcDeFgHiJkLmNoPqRsTuVwXyZ'.repeat(3).slice(0, length);
+  const secretsIn = line =>
+    checkSensitive({ config, files: [file('src/a.ts', [line])] }).filter(f => f.id === 'secret');
+  const cases = [
+    ['AWS', `AKIA${'A1B2C3D4E5F6G7H8'}`],
+    ['GitHub', `ghp_${mixed(36)}`],
+    ['GitHub', `github_pat_${mixed(22)}_${mixed(59)}`],
+    ['Anthropic', `sk-ant-${mixed(30)}`],
+    [null, `-----BEGIN ${'RSA PRIVATE'} KEY-----`],
+    ['OpenAI', `sk-proj-${mixed(120)}`],
+    ['OpenAI', `sk-svcacct-${mixed(120)}`],
+    ['OpenAI', `sk-admin-${mixed(120)}`],
+    ['OpenAI', `sk-${mixed(20)}T3Blbk${'FJ'}${mixed(20)}`],
+    ['Google', `AIza${mixed(35)}`],
+    ['Google', `AQ.Ab${mixed(48)}`],
+    ['npm', `npm_${mixed(36)}`],
+    ['Slack', `xoxb-123456789012-1234567890123-${mixed(24)}`],
+    ['Slack', `https://hooks.slack.com/services/T0AB1CD2E/B0AB1CD2E/${mixed(24)}`],
+    ['Stripe', `sk_live_${mixed(24)}`],
+    ['Stripe', `rk_live_${mixed(24)}`],
+    ['GitLab', `glpat-${mixed(20)}`],
+    ['Hugging Face', `hf_${letters(34)}`],
+    ['Discord', `https://discord.com/api/webhooks/123456789012345678/${mixed(68)}`],
+  ];
+  for (const [provider, value] of cases) {
+    const found = secretsIn(`const key = "${value}";`);
+    assert.deepEqual(
+      found.map(({ severity, params }) => ({ severity, params })),
+      [{ severity: 'blocking', params: { provider } }],
+      `${provider}: ${value.slice(0, 12)}`
+    );
+    for (const language of ['en', 'es']) {
+      const body = renderComment({
+        kind: 'pr',
+        repo: 'o/r',
+        config,
+        author: 'ana',
+        findings: found,
+        language,
+        rulesVersion: 'abc',
+        key: 'k',
+      });
+      if (provider) assert.match(body, new RegExp(language === 'en' ? `for ${provider}` : `de ${provider}`));
+      assert.ok(!body.includes(value.slice(12)), `the comment shows the ${provider} value`);
+    }
+  }
+  for (const nearMiss of [
+    'sk-proj-abc123',
+    `sk-proj-${'x'.repeat(48)}`,
+    'sk-proj-your-openai-api-key-goes-here-please-replace-it',
+    `task-proj-${mixed(60)}`,
+    `AIza${mixed(34)}`,
+    `AIza${mixed(36)}`,
+    `AIza${'X'.repeat(35)}`,
+    `FAQ.About${mixed(40)}`,
+    `github_pat_${mixed(40)}`,
+    'npm_config_registry_and_other_settings_go_here',
+    `npm_${mixed(35)}`,
+    'xoxb-your-token-goes-here-please',
+    `https://hooks.slack.com/services/T00000000/B00000000/${'X'.repeat(24)}`,
+    `sk_test_${mixed(24)}`,
+    'sk_live_YOUR_STRIPE_KEY_HERE',
+    'glpat-xxxxxxxxxxxxxxxxxxxx',
+    'hf_your_hugging_face_token',
+    'https://discord.com/api/webhooks/123456789012345678/your-webhook-token',
+    `"integrity": "sha512-${mixed(86)}=="`,
+  ]) {
+    assert.deepEqual(secretsIn(`const key = "${nearMiss}";`), [], nearMiss.slice(0, 40));
+  }
+  // A placeholder earlier on the line does not hide a real key after it.
+  assert.equal(secretsIn(`sk-proj-${'x'.repeat(48)} sk-proj-${mixed(60)}`).length, 1);
+});
+
+test('the secret rule stays linear on a very long line', () => {
+  for (const unit of ['sk-proj-', 'AIza', 'xoxb-1', 'npm_', 'AQ.Ab', '-----BEGIN ', 'glpat-a']) {
+    const line = unit.repeat(Math.ceil(400_000 / unit.length));
+    const start = performance.now();
+    checkSensitive({ config, files: [file('src/a.ts', [line])] });
+    assert.ok(performance.now() - start < 2_000, `${unit} took too long`);
+  }
+});
