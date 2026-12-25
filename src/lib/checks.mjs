@@ -8,6 +8,7 @@ import {
   sections,
   words,
 } from './core.mjs';
+import { findSecret } from './secrets.mjs';
 import { checkWorkflows } from './workflows.mjs';
 
 export { SEVERITIES } from './core.mjs';
@@ -29,12 +30,6 @@ const TUTEO = words(
 
 const SUSPICIOUS = [
   { id: 'hidden-unicode', severity: 'blocking', pattern: /[‪-‮⁦-⁩​-‍⁠﻿]/ },
-  {
-    id: 'secret',
-    severity: 'blocking',
-    pattern:
-      /AKIA[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9]{36}|sk-ant-[\w-]{20,}|-----BEGIN [A-Z ]*PRIVATE KEY-----/,
-  },
   { id: 'dynamic-code', severity: 'maintainer', pattern: /\beval\s*\(|\bnew\s+Function\s*\(/ },
   {
     id: 'process-spawn',
@@ -267,6 +262,10 @@ export function checkSensitive(ctx) {
       }
       if (COPYRIGHT.test(text) || (hasAuthorKeys && AUTHOR_KEY.test(text))) {
         results.push(finding('authorship', 'maintainer', {}, { file: file.filename, line }));
+      }
+      const secret = findSecret(text);
+      if (secret) {
+        results.push(finding('secret', 'blocking', secret, { file: file.filename, line }));
       }
       for (const rule of SUSPICIOUS) {
         if (rule.id === 'obfuscation' && OBFUSCATION_EXEMPT(file.filename)) continue;

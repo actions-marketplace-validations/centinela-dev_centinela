@@ -2622,3 +2622,88 @@ test('issues: complete reports from common bug forms pass and empty answers do n
     ['version']
   );
 });
+
+test('the secret rule covers each credential format, names the issuer and never shows the value', () => {
+  // Bodies are built here so the repository holds no string that a secret scanner would flag.
+  const mixed = length => 'aB3dE5gH7jK9mN1pQ2rS4tU6vW8xY0z'.repeat(6).slice(0, length);
+  const letters = length => 'aBcDeFgHiJkLmNoPqRsTuVwXyZ'.repeat(3).slice(0, length);
+  const secretsIn = line =>
+    checkSensitive({ config, files: [file('src/a.ts', [line])] }).filter(f => f.id === 'secret');
+  const cases = [
+    ['AWS', `AKIA${'A1B2C3D4E5F6G7H8'}`],
+    ['GitHub', `ghp_${mixed(36)}`],
+    ['GitHub', `github_pat_${mixed(22)}_${mixed(59)}`],
+    ['Anthropic', `sk-ant-${mixed(30)}`],
+    [null, `-----BEGIN ${'RSA PRIVATE'} KEY-----`],
+    ['OpenAI', `sk-proj-${mixed(120)}`],
+    ['OpenAI', `sk-svcacct-${mixed(120)}`],
+    ['OpenAI', `sk-admin-${mixed(120)}`],
+    ['OpenAI', `sk-${mixed(20)}T3Blbk${'FJ'}${mixed(20)}`],
+    ['Google', `AIza${mixed(35)}`],
+    ['Google', `AQ.Ab${mixed(48)}`],
+    ['npm', `npm_${mixed(36)}`],
+    ['Slack', `xoxb-123456789012-1234567890123-${mixed(24)}`],
+    ['Slack', `https://hooks.slack.com/services/T0AB1CD2E/B0AB1CD2E/${mixed(24)}`],
+    ['Stripe', `sk_live_${mixed(24)}`],
+    ['Stripe', `rk_live_${mixed(24)}`],
+    ['GitLab', `glpat-${mixed(20)}`],
+    ['Hugging Face', `hf_${letters(34)}`],
+    ['Discord', `https://discord.com/api/webhooks/123456789012345678/${mixed(68)}`],
+  ];
+  for (const [provider, value] of cases) {
+    const found = secretsIn(`const key = "${value}";`);
+    assert.deepEqual(
+      found.map(({ severity, params }) => ({ severity, params })),
+      [{ severity: 'blocking', params: { provider } }],
+      `${provider}: ${value.slice(0, 12)}`
+    );
+    for (const language of ['en', 'es']) {
+      const body = renderComment({
+        kind: 'pr',
+        repo: 'o/r',
+        config,
+        author: 'ana',
+        findings: found,
+        language,
+        rulesVersion: 'abc',
+        key: 'k',
+      });
+      if (provider) assert.match(body, new RegExp(language === 'en' ? `for ${provider}` : `de ${provider}`));
+      assert.ok(!body.includes(value.slice(12)), `the comment shows the ${provider} value`);
+    }
+  }
+  for (const nearMiss of [
+    'sk-proj-abc123',
+    `sk-proj-${'x'.repeat(48)}`,
+    'sk-proj-your-openai-api-key-goes-here-please-replace-it',
+    `task-proj-${mixed(60)}`,
+    `AIza${mixed(34)}`,
+    `AIza${mixed(36)}`,
+    `AIza${'X'.repeat(35)}`,
+    `FAQ.About${mixed(40)}`,
+    `github_pat_${mixed(40)}`,
+    'npm_config_registry_and_other_settings_go_here',
+    `npm_${mixed(35)}`,
+    'xoxb-your-token-goes-here-please',
+    `https://hooks.slack.com/services/T00000000/B00000000/${'X'.repeat(24)}`,
+    `sk_test_${mixed(24)}`,
+    'sk_live_YOUR_STRIPE_KEY_HERE',
+    'glpat-xxxxxxxxxxxxxxxxxxxx',
+    'hf_your_hugging_face_token',
+    'https://discord.com/api/webhooks/123456789012345678/your-webhook-token',
+    `"integrity": "sha512-${mixed(86)}=="`,
+  ]) {
+    assert.deepEqual(secretsIn(`const key = "${nearMiss}";`), [], nearMiss.slice(0, 40));
+  }
+  // A placeholder earlier on the line does not hide a real key after it.
+  assert.equal(secretsIn(`sk-proj-${'x'.repeat(48)} sk-proj-${mixed(60)}`).length, 1);
+});
+
+test('the secret rule stays linear on a very long line', () => {
+  for (const unit of ['sk-proj-', 'AIza', 'xoxb-1', 'npm_', 'AQ.Ab', '-----BEGIN ', 'glpat-a']) {
+    const line = unit.repeat(Math.ceil(400_000 / unit.length));
+    const start = performance.now();
+    checkSensitive({ config, files: [file('src/a.ts', [line])] });
+    assert.ok(performance.now() - start < 2_000, `${unit} took too long`);
+  }
+});

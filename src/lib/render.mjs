@@ -76,8 +76,8 @@ const MESSAGES = {
     authorship: () => 'It changes authorship, copyright or package author metadata.',
     'hidden-unicode': () =>
       'It contains invisible or bidirectional Unicode characters, which can hide what the code really does. Please remove them.',
-    secret: () =>
-      'It looks like a credential or private key. Please remove it and rotate it if it was real.',
+    secret: p =>
+      `It looks like a credential ${p?.provider ? `for ${p.provider}` : 'or private key'}. Please remove it and rotate it if it was real.`,
     'electron-hardening': () =>
       'It disables an Electron security setting (sandbox, context isolation, web security or node integration). The renderer must stay sandboxed.',
     'electron-preload-node': () =>
@@ -212,8 +212,8 @@ const MESSAGES = {
     authorship: () => 'Cambia autoría, copyright o los metadatos de autor del paquete.',
     'hidden-unicode': () =>
       'Contiene caracteres Unicode invisibles o bidireccionales, que pueden ocultar lo que realmente hace el código. Por favor elimínelos.',
-    secret: () =>
-      'Parece una credencial o clave privada. Por favor elimínela y revóquela si era real.',
+    secret: p =>
+      `Parece una credencial ${p?.provider ? `de ${p.provider}` : 'o clave privada'}. Por favor elimínela y revóquela si era real.`,
     'electron-hardening': () =>
       'Desactiva una protección de Electron (sandbox, aislamiento de contexto, seguridad web o integración con Node). El renderer debe seguir aislado.',
     'electron-preload-node': () =>
@@ -347,8 +347,8 @@ const MESSAGES = {
       `Posible error de escritura ${code(p.typo)}${p.corrections?.length ? `; ¿quisiste decir ${list(p.corrections)}?` : '.'}`,
     'hidden-unicode': () =>
       'Contiene caracteres Unicode invisibles o bidireccionales, que pueden ocultar lo que realmente hace el código. Por favor elimínalos.',
-    secret: () =>
-      'Parece una credencial o clave privada. Por favor elimínala y revócala si era real.',
+    secret: p =>
+      `Parece una credencial ${p?.provider ? `de ${p.provider}` : 'o clave privada'}. Por favor elimínala y revócala si era real.`,
     'electron-preload-node': () =>
       'El script de preload importa un módulo de Node.js. El renderer está aislado, así que el preload solo puede usar `contextBridge` e `ipcRenderer.invoke`; mueve el trabajo al proceso principal detrás de un handler de IPC.',
     'electron-remote': () =>
