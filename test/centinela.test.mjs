@@ -2550,3 +2550,75 @@ test('an addressed maintainer-severity thread gets a reply but stays open for a 
   assert.ok(!next.writes.some(w => w[0] === 'reply' || w[0] === 'resolve'));
   assert.ok(!next.writes.some(w => w[0] === 'add' && w.includes('status: waiting-on-author')));
 });
+
+test('issues: complete reports from common bug forms pass and empty answers do not', () => {
+  const missing = body =>
+    checkIssue({ title: 'Crash when printing', body, labels: ['bug'], config }).find(
+      f => f.id === 'issue-incomplete'
+    )?.params.missing ?? [];
+  const steps = '### Steps to reproduce\n\n1. Open sales\n2. Print';
+  const platform = '### macOS version\n\nmacOS 26.6';
+  const version = '### App version\n\n2.3.0';
+
+  // GitHub's default form asks for the expected and the actual result in one field.
+  for (const heading of ['What happened?', 'What went wrong?', '¿Qué pasó?', 'What happened? / ¿Qué pasó?']) {
+    const answer = 'Expected a ticket, got a blank page.';
+    assert.deepEqual(missing([`### ${heading}\n\n${answer}`, steps, version, platform].join('\n\n')), []);
+  }
+  // A form can extend the usual name, or ask the question in full.
+  assert.deepEqual(
+    missing(
+      [
+        steps,
+        '### What did you expect to happen?\n\nA ticket',
+        '### Actual behavior and output\n\nA blank page',
+        version,
+        platform,
+      ].join('\n\n')
+    ),
+    []
+  );
+  // A Markdown template titles its fields in bold; other bold lines stay in their section.
+  assert.deepEqual(
+    missing(
+      [
+        '**Steps to reproduce**\n**Important**\nOpen sales, then print',
+        '**Expected behavior:**\nA ticket',
+        '**Actual behavior**\r\nA blank page',
+        '**App version**\n2.3.0',
+        '**Operating system**\nmacOS',
+      ].join('\n\n')
+    ),
+    []
+  );
+
+  const none = '_No response_';
+  assert.deepEqual(
+    missing(
+      [
+        `### Steps to reproduce\n\n${none}`,
+        `### Expected behavior\n\n${none}`,
+        `### Actual behavior\n\n${none}`,
+        `### App version\n\n${none}`,
+        '### Operating system\n\nNone',
+      ].join('\n\n')
+    ),
+    ['steps', 'expected', 'actual', 'version', 'platform']
+  );
+  assert.deepEqual(missing([`### What happened?\n\n${none}`, steps, version, platform].join('\n\n')), [
+    'expected',
+    'actual',
+  ]);
+  // A field the form has must be answered there, whatever the narrative says.
+  assert.deepEqual(
+    missing(
+      ['### What happened?\n\nA blank page', `### Expected behavior\n\n${none}`, steps, version, platform].join('\n\n')
+    ),
+    ['expected']
+  );
+  // A single-word name does not match a longer, unrelated heading.
+  assert.deepEqual(
+    missing(['### What happened?\n\nA blank page', steps, '### Version control\n\ngit', platform].join('\n\n')),
+    ['version']
+  );
+});

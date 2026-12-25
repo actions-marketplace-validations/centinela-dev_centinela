@@ -4,6 +4,10 @@ All notable changes to Centinela are documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+- **Complete bug reports flagged as incomplete (`src/lib/checks.mjs`):** the bug report check now accepts GitHub's default "What happened?" field as the expected and the actual result, longer field names such as "Actual behavior and output", and fields titled in bold. Before, a fully answered form with any of those got `needs-info` for data the form never asked for.
+- **Empty form fields counted as answers (`src/lib/checks.mjs`):** `_No response_`, which GitHub writes for an empty issue form field, and `None` no longer satisfy the bug report check.
+
 ## [1.16.1] - 2026-12-24
 
 ### Fixed
