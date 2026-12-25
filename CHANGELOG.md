@@ -4,6 +4,10 @@ All notable changes to Centinela are documented in this file.
 
 ## [Unreleased]
 
+### Security
+- **Explicit secrets instead of `secrets: inherit` (`.github/workflows/reusable-centinela.yml`, `src/cli-init.mjs`, `examples/centinela-execute.yml`):** the reusable workflow declares its four optional secrets, `centinela init` passes them by name, and the Tier 2 example passes none because it uses none. Callers that still use `secrets: inherit` keep working.
+- **Strict federation rule (`README.md`, `README.es.md`):** documented a condition on `workflow_ref` and the `workspace:inference` scope, so another workflow in the same repository cannot use the Claude rule.
+
 ### Fixed
 - **Complete bug reports flagged as incomplete (`src/lib/checks.mjs`):** the bug report check now accepts GitHub's default "What happened?" field as the expected and the actual result, longer field names such as "Actual behavior and output", and fields titled in bold. Before, a fully answered form with any of those got `needs-info` for data the form never asked for.
 - **Empty form fields counted as answers (`src/lib/checks.mjs`):** `_No response_`, which GitHub writes for an empty issue form field, and `None` no longer satisfy the bug report check.

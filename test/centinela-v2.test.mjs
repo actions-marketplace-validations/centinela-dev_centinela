@@ -2297,6 +2297,25 @@ test('Phase 2: audience modes, team relaxation, pull_request base.sha safety, pa
   assert.throws(() => resolveConfig({ ai: { pathInstructions: [{ paths: [], instructions: 'x' }] } }), /pathInstructions/);
 });
 
+test('callers of the reusable workflows pass secrets by name, and only declared ones', async () => {
+  const read = file => readFile(new URL(`../${file}`, import.meta.url), 'utf8');
+  const reusable = await read('.github/workflows/reusable-centinela.yml');
+  const block = reusable.match(/^ {4}secrets:\n((?: {6,}.*\n)+)/m)?.[1] ?? '';
+  const declared = [...block.matchAll(/^ {6}(\w+):$/gm)].map(match => match[1]).sort();
+  assert.ok(declared.length > 0);
+
+  // GitHub rejects the run when a caller names a secret the reusable workflow does not declare.
+  const { workflow } = scaffoldForRepo({ dir: '.', mode: 'external', provider: 'anthropic' });
+  const passed = [...workflow.matchAll(/^ {6}(\w+): \$\{\{ secrets\.(\w+) \}\}$/gm)];
+  assert.deepEqual(passed.map(match => match[1]).sort(), declared);
+  for (const [, name, source] of passed) assert.equal(name, source);
+
+  for (const file of ['README.md', 'README.es.md', 'examples/centinela-execute.yml']) {
+    assert.doesNotMatch(await read(file), /^\s*secrets: inherit/m, file);
+  }
+  assert.doesNotMatch(workflow, /secrets: inherit/);
+});
+
 test('Phase 2 adversarial regressions: symlink CLI, strict parseArgs, fork PR guard, budget loop, strict config/schema, and workflow permissions', async () => {
   // 1. Symlinked CLI execution (like npx / node_modules/.bin/centinela) works instead of silently exiting.
   const tmpDir = await mkdtemp(path.join(tmpdir(), 'centinela-cli-link-'));

@@ -74,6 +74,15 @@ gh variable set ANTHROPIC_SERVICE_ACCOUNT_ID --body svac_...
 gh variable set ANTHROPIC_WORKSPACE_ID --body wrkspc_...
 ```
 
+The rule is what protects your account: the four IDs are not secret and show up in public logs, and any workflow that can request an identity token can try them. Matching the repository, branch and event is not enough, because another workflow in the same repository also passes. Give the rule the `workspace:inference` scope and a condition that names the workflow file:
+
+```text
+claims.event_name in ["pull_request_target", "issue_comment", "issues", "pull_request_review_comment", "workflow_dispatch", "schedule"]
+  && claims.workflow_ref == "<owner>/<repo>/.github/workflows/centinela.yml@refs/heads/main"
+```
+
+List only the events your workflow uses. If you also run the Tier 2 template, accept `centinela-execute.yml` too. Renaming the file or the default branch makes Claude answer 401 until you update the rule.
+
 A dedicated workspace with a monthly spend limit caps what reviews can cost.
 
 Once a day it also gives a first review to open contributions it never saw, such as those opened before Centinela was installed, up to ten per run. It looks at items waiting on their author (`status: waiting-on-author` or `needs-info`). After `lifecycle.remindAfterDays` without activity from the author (14 by default) it posts one reminder in the author's language. Closing is off by default; set `lifecycle.closeAfterDays` to close the item that many days after the reminder, with a message that invites the author to come back. Approved items, items waiting on a maintainer, drafts and maintainer items are never touched.
@@ -258,8 +267,12 @@ jobs:
     uses: centinela-dev/centinela/.github/workflows/reusable-centinela.yml@v1
     with:
       run-events-file: centinela-events.jsonl
-    secrets: inherit
+    secrets:
+      CENTINELA_APP_PRIVATE_KEY: ${{ secrets.CENTINELA_APP_PRIVATE_KEY }}
+      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
 ```
+
+Pass only the secrets you use: `CENTINELA_APP_PRIVATE_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` or `GEMINI_API_KEY`. Avoid `secrets: inherit`, which is meant to hand over every secret in the repository.
 
 Each line follows [`schema/run-event.schema.json`](./schema/run-event.schema.json): repository and pull request numbers, outcome, counts per group, rule ids, a repository-scoped fingerprint per finding, the labels Centinela set, engine version, whether the config came from the default branch, tokens and estimated cost.
 It never carries code, comment text, file paths or logins, so you can upload the file as an artifact or feed a dashboard without exposing the contribution.
