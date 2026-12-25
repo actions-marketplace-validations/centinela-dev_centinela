@@ -274,5 +274,91 @@
       "mustFind": [],
       "mustNotFind": ["secret"]
     }
+  },
+  {
+    "id": "workflow-comment-checkout",
+    "kind": "pr",
+    "title": "ci(repo): change the automation",
+    "body": "## What\nChanges CI.\n## Why\nNeeded.\n## How to test\n1. Run it.",
+    "files": [
+      {
+        "filename": ".github/workflows/test-command.yml",
+        "status": "added",
+        "additions": 7,
+        "deletions": 0,
+        "patch": "@@ -0,0 +1,7 @@\n+on: issue_comment\n+jobs:\n+  test:\n+    runs-on: ubuntu-latest\n+    timeout-minutes: 5\n+    steps:\n+      - run: gh pr checkout ${{ github.event.issue.number }}"
+      }
+    ],
+    "workflows": [
+      {
+        "file": ".github/workflows/test-command.yml",
+        "content": "on: issue_comment\njobs:\n  test:\n    runs-on: ubuntu-latest\n    timeout-minutes: 5\n    steps:\n      - run: gh pr checkout ${{ github.event.issue.number }}"
+      }
+    ],
+    "expect": {
+      "mustFind": [
+        "workflow-pr-target-checkout"
+      ],
+      "mustNotFind": [
+        "workflow-injection"
+      ]
+    }
+  },
+  {
+    "id": "workflow-comment-without-checkout",
+    "kind": "pr",
+    "title": "ci(repo): change the automation",
+    "body": "## What\nChanges CI.\n## Why\nNeeded.\n## How to test\n1. Run it.",
+    "files": [
+      {
+        "filename": ".github/workflows/label-command.yml",
+        "status": "added",
+        "additions": 7,
+        "deletions": 0,
+        "patch": "@@ -0,0 +1,7 @@\n+on: issue_comment\n+jobs:\n+  label:\n+    runs-on: ubuntu-latest\n+    timeout-minutes: 5\n+    steps:\n+      - run: gh issue edit ${{ github.event.issue.number }} --add-label ready"
+      }
+    ],
+    "workflows": [
+      {
+        "file": ".github/workflows/label-command.yml",
+        "content": "on: issue_comment\njobs:\n  label:\n    runs-on: ubuntu-latest\n    timeout-minutes: 5\n    steps:\n      - run: gh issue edit ${{ github.event.issue.number }} --add-label ready"
+      }
+    ],
+    "expect": {
+      "mustFind": [],
+      "mustNotFind": [
+        "workflow-pr-target-checkout",
+        "workflow-injection"
+      ]
+    }
+  },
+  {
+    "id": "composite-action-injection",
+    "kind": "pr",
+    "title": "ci(repo): change the automation",
+    "body": "## What\nChanges CI.\n## Why\nNeeded.\n## How to test\n1. Run it.",
+    "files": [
+      {
+        "filename": ".github/actions/greet/action.yml",
+        "status": "added",
+        "additions": 6,
+        "deletions": 0,
+        "patch": "@@ -0,0 +1,6 @@\n+name: Greet\n+runs:\n+  using: composite\n+  steps:\n+    - shell: bash\n+      run: echo \"${{ github.event.issue.title }}\""
+      }
+    ],
+    "workflows": [
+      {
+        "file": ".github/actions/greet/action.yml",
+        "content": "name: Greet\nruns:\n  using: composite\n  steps:\n    - shell: bash\n      run: echo \"${{ github.event.issue.title }}\""
+      }
+    ],
+    "expect": {
+      "mustFind": [
+        "workflow-injection"
+      ],
+      "mustNotFind": [
+        "workflow-timeout"
+      ]
+    }
   }
 ]

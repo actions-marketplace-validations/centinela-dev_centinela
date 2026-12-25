@@ -204,7 +204,7 @@ Each pack adds rules for added lines and paths that need screenshots, tests or a
 | Swift       | `Package.swift`, an Xcode project or `project.yml`  | Uncommented `@unchecked Sendable`, `nonisolated(unsafe)`, `DispatchQueue.main.sync`, thread sleeps, hand edits to an XcodeGen project |
 | Rust        | `Cargo.toml`                                        | `unsafe` code, changes to `build.rs`                                                                                                  |
 
-Changed workflows are always checked: untrusted text in `run:` scripts, `pull_request_target` jobs that reference the PR head, `permissions: write-all`, third-party actions without a SHA pin, and jobs without `timeout-minutes`.
+Changed workflows and actions (`action.yml`) are always checked: untrusted text in `run:` scripts, `pull_request_target`, `workflow_run` and `issue_comment` jobs that reference the PR head, `permissions: write-all`, third-party actions without a SHA pin, and jobs without `timeout-minutes`.
 
 ## Project rules
 
