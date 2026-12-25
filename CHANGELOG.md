@@ -4,6 +4,9 @@ All notable changes to Centinela are documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+- **Secret formats (`src/lib/secrets.mjs`, `src/lib/checks.mjs`, `src/lib/render.mjs`):** the `secret` rule now also recognizes OpenAI and Gemini keys, fine-grained GitHub tokens, npm, Slack, Stripe (live), GitLab and Hugging Face tokens, and Slack and Discord webhook URLs. It knew only AWS, classic GitHub, Anthropic and private keys, so a key for two of the providers Centinela supports left the check green. The finding names the issuer and never the value, keeps the `secret` id so existing suppressions still apply, and skips placeholders such as `sk-proj-xxxx` in the new formats.
+
 ## [1.16.1] - 2026-12-24
 
 ### Fixed
