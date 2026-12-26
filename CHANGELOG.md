@@ -4,6 +4,8 @@ All notable changes to Centinela are documented in this file.
 
 ## [Unreleased]
 
+## [1.16.2] - 2026-12-25
+
 ### Security
 - **Explicit secrets instead of `secrets: inherit` (`.github/workflows/reusable-centinela.yml`, `src/cli-init.mjs`, `examples/centinela-execute.yml`):** the reusable workflow declares its four optional secrets, `centinela init` passes them by name, and the Tier 2 example passes none because it uses none. Callers that still use `secrets: inherit` keep working.
 - **Strict federation rule (`README.md`, `README.es.md`):** documented a condition on `workflow_ref` and the `workspace:inference` scope, so another workflow in the same repository cannot use the Claude rule.

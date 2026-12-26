@@ -1,6 +1,6 @@
 {
   "name": "centinela-dev",
-  "version": "1.16.1",
+  "version": "1.16.2",
   "description": "Zero-checkout GitHub Action and BYOK AI code reviewer for pull requests and issues.",
   "license": "Apache-2.0",
   "type": "module",
