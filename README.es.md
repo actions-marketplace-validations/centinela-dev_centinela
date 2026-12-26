@@ -67,6 +67,15 @@ Un mantenedor aplica la etiqueta `centinela: ai-review` a una pull request, o co
 
 Soporta tanto llaves BYOK sin SDK (`anthropic-api-key`, `gemini-api-key`, `openai-api-key` + `openai-base-url` opcional, o `github-models-token` con `models: read`) como [federación de identidad](https://platform.claude.com/docs/en/manage-claude/wif-providers/github-actions) sin guardar ninguna API key; la configuración está en el [README en inglés](./README.md#ai-review-smart-issue-triage-and-self-learning).
 
+La regla de federación es lo que protege su cuenta: los cuatro IDs no son secretos y aparecen en logs públicos, y cualquier workflow que pueda pedir un token de identidad puede intentar usarlos. No basta con exigir el repositorio, la rama y el evento, porque otro workflow del mismo repositorio también cumple. Dé a la regla el scope `workspace:inference` y una condición que nombre el archivo del workflow:
+
+```text
+claims.event_name in ["pull_request_target", "issue_comment", "issues", "pull_request_review_comment", "workflow_dispatch", "schedule"]
+  && claims.workflow_ref == "<owner>/<repo>/.github/workflows/centinela.yml@refs/heads/main"
+```
+
+Incluya solo los eventos que use su workflow. Si también usa la plantilla de Nivel 2, acepte además `centinela-execute.yml`. Si cambia el nombre del archivo o de la rama principal, Claude responde 401 hasta que actualice la regla.
+
 Una vez al día también da una primera revisión a las contribuciones abiertas que nunca vio, como las abiertas antes de instalar Centinela, hasta diez por ejecución. Revisa lo que espera al autor (`status: waiting-on-author` o `needs-info`). Tras `lifecycle.remindAfterDays` sin actividad del autor (14 por defecto) publica un único recordatorio en su idioma. El cierre está apagado por defecto; con `lifecycle.closeAfterDays` cierra la contribución esos días después del recordatorio, con un mensaje que invita a retomarla. Nunca toca contribuciones aprobadas, que esperan a un mantenedor, borradores ni las de mantenedores.
 
 ## Cómo se mantiene seguro
@@ -177,8 +186,12 @@ jobs:
     uses: centinela-dev/centinela/.github/workflows/reusable-centinela.yml@v1
     with:
       run-events-file: centinela-events.jsonl
-    secrets: inherit
+    secrets:
+      CENTINELA_APP_PRIVATE_KEY: ${{ secrets.CENTINELA_APP_PRIVATE_KEY }}
+      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
 ```
+
+Pase solo los secretos que use: `CENTINELA_APP_PRIVATE_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` o `GEMINI_API_KEY`. Evite `secrets: inherit`, pensado para entregar todos los secretos del repositorio.
 
 Cada línea sigue [`schema/run-event.schema.json`](./schema/run-event.schema.json): números de repositorio y de pull request, resultado, conteos por grupo, ids de reglas, una huella acotada al repositorio por hallazgo, las etiquetas que Centinela aplicó, versión del motor, si la configuración salió de la rama principal, tokens y costo estimado.
 Nunca incluye código, texto de comentarios, rutas de archivos ni logins, así que puede subir el archivo como artefacto o alimentar un tablero sin exponer la contribución.

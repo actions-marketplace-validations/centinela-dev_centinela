@@ -23,6 +23,19 @@ on:
         required: false
         type: string
         default: ''
+    secrets:
+      CENTINELA_APP_PRIVATE_KEY:
+        description: Private key of the Centinela GitHub App, to post with its name.
+        required: false
+      ANTHROPIC_API_KEY:
+        description: Anthropic API key; not needed with workload identity federation.
+        required: false
+      OPENAI_API_KEY:
+        description: OpenAI (or compatible) API key.
+        required: false
+      GEMINI_API_KEY:
+        description: Google Gemini API key.
+        required: false
 
 permissions: {}
 

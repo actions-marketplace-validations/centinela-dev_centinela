@@ -195,7 +195,11 @@ jobs:
       checks: read
       id-token: write
     uses: centinela-dev/centinela/.github/workflows/reusable-centinela.yml@v1
-    secrets: inherit
+    secrets:
+      CENTINELA_APP_PRIVATE_KEY: \${{ secrets.CENTINELA_APP_PRIVATE_KEY }}
+      ANTHROPIC_API_KEY: \${{ secrets.ANTHROPIC_API_KEY }}
+      OPENAI_API_KEY: \${{ secrets.OPENAI_API_KEY }}
+      GEMINI_API_KEY: \${{ secrets.GEMINI_API_KEY }}
 `;
 }
 
