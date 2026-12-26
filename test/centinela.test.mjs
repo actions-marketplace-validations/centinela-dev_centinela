@@ -2707,3 +2707,103 @@ test('the secret rule stays linear on a very long line', () => {
     assert.ok(performance.now() - start < 2_000, `${unit} took too long`);
   }
 });
+
+test('comment workflows and composite actions get the privileged checkout and injection checks', async () => {
+  const { checkWorkflows, isWorkflowOrAction } = await import('../src/lib/workflows.mjs');
+  const check = (filename, content) => {
+    const lines = content.split('\n');
+    const findings = checkWorkflows({
+      files: [file(filename, lines, { status: 'added', patch: `@@ -0,0 +1,${lines.length} @@\n${lines.map(l => `+${l}`).join('\n')}` })],
+      owner: 'o',
+      workflows: [{ file: filename, content }],
+    });
+    return findings.map(f => `${f.id}:${f.severity}:${f.line}`);
+  };
+  const workflow = (on, ...steps) =>
+    [`on: ${on}`, 'jobs:', '  a:', '    runs-on: ubuntu-latest', '    timeout-minutes: 5', '    steps:', ...steps].join('\n');
+  const path = '.github/workflows/a.yml';
+
+  for (const step of [
+    '      - run: gh pr checkout ${{ github.event.issue.number }}',
+    '      - run: git fetch origin pull/${{ github.event.issue.number }}/head',
+    '      - run: git fetch origin "pull/$NUMBER/merge"',
+    '          ref: refs/pull/${{ github.event.issue.number }}/merge',
+    '          ref: refs/pull/${{ github.event.pull_request.number || github.event.issue.number }}/head',
+  ]) {
+    assert.deepEqual(check(path, workflow('issue_comment', step)), ['workflow-pr-target-checkout:blocking:7'], step);
+  }
+  for (const step of [
+    '          ref: ${{ steps.pr.outputs.head_sha }}',
+    "          repository: '${{ needs.find.outputs.repo }}'",
+  ]) {
+    assert.deepEqual(check(path, workflow('issue_comment', step)), ['workflow-pr-target-checkout:maintainer:7'], step);
+    assert.deepEqual(check(path, workflow('push', step)), [], 'a computed ref is ordinary elsewhere');
+  }
+  for (const [on, step] of [
+    ['issue_comment', '      - uses: actions/checkout@v7'],
+    ['issue_comment', '      - run: gh pr comment ${{ github.event.issue.number }} --body ok'],
+    // Empty on a comment event, so only the unprivileged trigger can check it out.
+    ['[pull_request, issue_comment]', '          ref: ${{ github.event.pull_request.head.sha }}'],
+    ['[pull_request, issue_comment]', '          ref: refs/pull/${{ github.event.pull_request.number }}/head'],
+    ['pull_request', '      - run: gh pr checkout 1'],
+  ]) {
+    assert.deepEqual(check(path, workflow(on, step)), [], step);
+  }
+  // Adding the trigger reviews the steps that were already there.
+  const existing = workflow('[push, issue_comment]', '      - run: gh pr checkout "$NUMBER"');
+  assert.deepEqual(
+    checkWorkflows({
+      files: [file(path, [], { status: 'modified', patch: '@@ -1,1 +1,1 @@\n-on: push\n+on: [push, issue_comment]' })],
+      owner: 'o',
+      workflows: [{ file: path, content: existing }],
+    }).map(f => `${f.id}:${f.line}`),
+    ['workflow-pr-target-checkout:7']
+  );
+
+  const action = (...steps) => ['name: A', 'runs:', '  using: composite', '  steps:', ...steps].join('\n');
+  assert.deepEqual(
+    check(
+      '.github/actions/a/action.yml',
+      action(
+        '    - shell: bash',
+        '      run: echo "${{ github.event.comment.body }}"',
+        '    - uses: actions/checkout@v7',
+        '      with:',
+        '        ref: ${{ github.event.pull_request.head.sha }}',
+        '    - uses: someone/tool@v2'
+      )
+    ),
+    ['workflow-injection:blocking:6', 'workflow-pr-target-checkout:maintainer:9', 'workflow-unpinned-action:suggestion:10']
+  );
+  assert.deepEqual(check('action.yaml', action('    - shell: bash', '      run: echo "$BODY"')), []);
+
+  assert.ok(isWorkflowOrAction('action.yml') && isWorkflowOrAction('.github/actions/a/b/action.yaml'));
+  assert.ok(!isWorkflowOrAction('src/action.ts') && !isWorkflowOrAction('docs/my-action.yml'));
+
+  const render = (language, params) =>
+    renderComment({
+      kind: 'pr', repo: 'o/r', config, author: 'ana', language, rulesVersion: 'abc', key: 'k',
+      findings: [{ id: 'workflow-pr-target-checkout', severity: 'maintainer', params, file: path, line: 7 }],
+    });
+  assert.match(render('en', { via: 'action' }), /This action checks out/);
+  assert.match(render('es', { via: 'computed' }), /se ejecuta con comentarios/);
+  assert.match(render('en', {}), /`issue_comment`/);
+});
+
+test('a pull request review reads changed composite actions', async () => {
+  process.env.TYPOS_BIN = '/nonexistent/typos';
+  const pr = {
+    state: 'open', draft: false, title: 'ci(repo): add an action', body: BODY, user: { login: 'ana' },
+    author_association: 'CONTRIBUTOR', labels: [], head: { sha: 'h' }, base: { sha: 'b' },
+  };
+  const name = '.github/actions/a/action.yml';
+  const content = 'runs:\n  using: composite\n  steps:\n    - shell: bash\n      run: echo "${{ github.head_ref }}"';
+  const client = fakeClient({ pr });
+  client.tree = async () => [];
+  client.fileAt = async (path, ref) => (path === name && ref === 'h' ? content : null);
+  client.pullFiles = async () => [file(name, content.split('\n'), { status: 'added' })];
+  const { findings } = await triagePullRequest({
+    number: 1, dryRun: true, force: false, repo: 'o/r', version: 'v', log: () => {}, client, config: defaults,
+  });
+  assert.ok(findings.some(f => f.id === 'workflow-injection' && f.file === name));
+});

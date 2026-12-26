@@ -132,10 +132,14 @@ const MESSAGES = {
       'It adds `unsafe` code. A maintainer needs to review it; please document the invariants that make it sound.',
     'workflow-injection': () =>
       'It expands text a contributor controls (a title, body, branch name or message) inside a `run:` script, which allows command injection. Please pass it through `env:` and quote the variable.',
-    'workflow-pr-target-checkout': () =>
-      'A privileged workflow (`pull_request_target` or `workflow_run`) checks out or references the pull request head. That job holds a write token, so contributed code must never run in it.',
+    'workflow-pr-target-checkout': p =>
+      p?.via === 'action'
+        ? 'This action checks out or references the pull request head. If a workflow with a write token calls it, contributed code runs with that token. A maintainer needs to confirm which workflows use it.'
+        : p?.via === 'computed'
+          ? 'A workflow that runs on comments checks out a ref from an earlier step, which is often the pull request head. That job can hold a write token and secrets, so a maintainer needs to confirm that no contributed code runs in it.'
+          : 'A privileged workflow (`pull_request_target`, `workflow_run` or `issue_comment`) checks out or references the pull request head. That job can hold a write token, so contributed code must never run in it.',
     'workflow-unread': () =>
-      'The workflow could not be read, so it was not checked. A maintainer needs to review it by hand.',
+      'The workflow or action could not be read, so it was not checked. A maintainer needs to review it by hand.',
     'workflow-write-all': () =>
       'It grants `permissions: write-all`. Please grant only the permissions the job needs.',
     'workflow-unpinned-action': () =>
@@ -268,10 +272,14 @@ const MESSAGES = {
       'Agrega código `unsafe`. Un mantenedor debe revisarlo; por favor documente las invariantes que lo hacen correcto.',
     'workflow-injection': () =>
       'Expande texto que controla un colaborador (un título, cuerpo, nombre de rama o mensaje) dentro de un script `run:`, lo que permite inyectar comandos. Por favor páselo por `env:` y use la variable entre comillas.',
-    'workflow-pr-target-checkout': () =>
-      'Un workflow privilegiado (`pull_request_target` o `workflow_run`) descarga o referencia el head de la pull request. Ese job tiene un token con permisos de escritura, así que nunca debe ejecutar código contribuido.',
+    'workflow-pr-target-checkout': p =>
+      p?.via === 'action'
+        ? 'Esta action descarga o referencia el head de la pull request. Si la usa un workflow con un token con permisos de escritura, el código contribuido se ejecuta con ese token. Un mantenedor debe confirmar qué workflows la usan.'
+        : p?.via === 'computed'
+          ? 'Un workflow que se ejecuta con comentarios descarga una ref calculada en un paso anterior, que suele ser el head de la pull request. Ese job puede tener un token con permisos de escritura y secretos, así que un mantenedor debe confirmar que no ejecuta código contribuido.'
+          : 'Un workflow privilegiado (`pull_request_target`, `workflow_run` o `issue_comment`) descarga o referencia el head de la pull request. Ese job puede tener un token con permisos de escritura, así que nunca debe ejecutar código contribuido.',
     'workflow-unread': () =>
-      'No se pudo leer el workflow, así que no se revisó. Un mantenedor debe revisarlo a mano.',
+      'No se pudo leer el workflow o la action, así que no se revisó. Un mantenedor debe revisarlo a mano.',
     'workflow-write-all': () =>
       'Otorga `permissions: write-all`. Por favor otorgue solo los permisos que el job necesita.',
     'workflow-unpinned-action': () =>

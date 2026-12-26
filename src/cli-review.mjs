@@ -32,7 +32,7 @@ import { dependencyChanges, findAstGrepFindings, findTypos, localeGaps } from '.
 import { applyStack, detectStack } from './lib/packs.mjs';
 import { resolveUiLanguage } from './lib/render.mjs';
 import { buildAgentPrompt, buildWalkthrough, estimateEffort } from './lib/walkthrough.mjs';
-import { checkWorkflows, isWorkflow } from './lib/workflows.mjs';
+import { checkWorkflows, isWorkflowOrAction } from './lib/workflows.mjs';
 
 export const REVIEW_USAGE = `Usage:
   centinela review [--dir .] [--staged | --base <ref>] [--format text|json|prompt]
@@ -404,7 +404,7 @@ export async function reviewLocalRepo({
   const { config: effective, rules } = applyStack(config, stack);
   const fileAt = (file, ref) => localSource.fileAt(file, ref);
   const workflows = [];
-  for (const file of files.filter(f => isWorkflow(f.filename) && f.status !== 'removed')) {
+  for (const file of files.filter(f => isWorkflowOrAction(f.filename) && f.status !== 'removed')) {
     const content = workflows.length < 30 ? await fileAt(file.filename, 'head') : null;
     workflows.push({ file: file.filename, content });
   }
