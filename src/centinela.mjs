@@ -19,7 +19,7 @@ import { createClient } from './lib/github.mjs';
 import { collectHygiene } from './lib/hygiene.mjs';
 import { applyStack, detectStack } from './lib/packs.mjs';
 import { findContributing, loadTemplateSections } from './lib/template.mjs';
-import { isWorkflow } from './lib/workflows.mjs';
+import { isWorkflowOrAction } from './lib/workflows.mjs';
 import { renderComment, resolveUiLanguage } from './lib/render.mjs';
 import { cloudReporter } from './lib/cloud.mjs';
 import { buildRunEvent, summarizeUsage } from './lib/run-event.mjs';
@@ -729,7 +729,7 @@ export async function triagePullRequest({
   }
   // Fetch a bounded number; the rest are reported unread so a maintainer reviews them.
   const workflows = [];
-  for (const file of files.filter(f => isWorkflow(f.filename) && f.status !== 'removed')) {
+  for (const file of files.filter(f => isWorkflowOrAction(f.filename) && f.status !== 'removed')) {
     const content = workflows.length < 30 ? await fileAt(file.filename, pr.head.sha) : null;
     workflows.push({ file: file.filename, content });
   }
