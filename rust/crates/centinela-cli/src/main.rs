@@ -1,7 +1,9 @@
+mod check_config;
 mod engine;
 
 use centinela_ai::dispatch_ai;
 use centinela_core::bridge::{BridgeRequest, BridgeResponse, dispatch_core};
+use check_config::run_check_config;
 use clap::{Parser, Subcommand};
 use engine::{EngineMode, delegate_to_node, resolve_engine_mode};
 use std::env;
@@ -46,7 +48,7 @@ enum Commands {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
-    /// Validate a Centinela config file locally (delegated to Node in Wave 0, native in Wave 1)
+    /// Validate a Centinela config file locally (native in Rust, or Node with CENTINELA_ENGINE=node)
     #[command(name = "check-config", disable_help_flag = true)]
     CheckConfig {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
@@ -142,11 +144,6 @@ fn main() -> ExitCode {
             full.extend(args);
             delegate_to_node(&full)
         }
-        Some(Commands::CheckConfig { args }) => {
-            let mut full = Vec::with_capacity(args.len() + 1);
-            full.push("check-config".to_owned());
-            full.extend(args);
-            delegate_to_node(&full)
-        }
+        Some(Commands::CheckConfig { args }) => run_check_config(&args),
     }
 }

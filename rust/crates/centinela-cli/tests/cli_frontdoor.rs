@@ -71,22 +71,147 @@ fn invalid_engine_env_fails_closed_with_exit_2() {
 }
 
 #[test]
-fn unported_subcommand_delegates_to_node_and_preserves_exit_code() {
-    let help = Command::new(bin_path())
-        .args(["check-config", "--help"])
-        .current_dir(repo_root())
-        .output()
-        .expect("check-config --help");
-    assert!(help.status.success());
-    assert!(String::from_utf8_lossy(&help.stdout).contains("centinela check-config"));
+fn native_check_config_matches_node_engine_across_cases() {
+    for engine in ["rust", "node"] {
+        let help = Command::new(bin_path())
+            .args(["check-config", "--help"])
+            .env("CENTINELA_ENGINE", engine)
+            .current_dir(repo_root())
+            .output()
+            .expect("check-config --help");
+        assert!(help.status.success(), "{engine}: --help should succeed");
+        assert_eq!(
+            String::from_utf8_lossy(&help.stdout).trim(),
+            "Usage:\n  centinela check-config [path]   Validate .github/centinela.json (or a given file)"
+        );
 
-    let missing = Command::new(bin_path())
-        .args(["check-config", "does-not-exist.json"])
+        let missing = Command::new(bin_path())
+            .args(["check-config", "does-not-exist.json"])
+            .env("CENTINELA_ENGINE", engine)
+            .current_dir(repo_root())
+            .output()
+            .expect("check-config missing");
+        assert_eq!(missing.status.code(), Some(1), "{engine}: missing file exit 1");
+        assert_eq!(
+            String::from_utf8_lossy(&missing.stderr).trim(),
+            "centinela: config file not found: does-not-exist.json"
+        );
+
+        let dir = Command::new(bin_path())
+            .args(["check-config", "src"])
+            .env("CENTINELA_ENGINE", engine)
+            .current_dir(repo_root())
+            .output()
+            .expect("check-config dir");
+        assert_eq!(dir.status.code(), Some(1), "{engine}: directory exit 1");
+        assert_eq!(
+            String::from_utf8_lossy(&dir.stderr).trim(),
+            "centinela: not a config file: src"
+        );
+
+        let extra_arg = Command::new(bin_path())
+            .args(["check-config", "a.json", "b.json"])
+            .env("CENTINELA_ENGINE", engine)
+            .current_dir(repo_root())
+            .output()
+            .expect("check-config extra positional");
+        assert_eq!(extra_arg.status.code(), Some(1));
+        assert_eq!(
+            String::from_utf8_lossy(&extra_arg.stderr).trim(),
+            "centinela check-config: expected at most one config file path"
+        );
+
+        let unknown_flag = Command::new(bin_path())
+            .args(["check-config", "--bogus"])
+            .env("CENTINELA_ENGINE", engine)
+            .current_dir(repo_root())
+            .output()
+            .expect("check-config unknown flag");
+        assert_eq!(unknown_flag.status.code(), Some(1));
+        assert!(
+            String::from_utf8_lossy(&unknown_flag.stderr).contains("centinela check-config:"),
+            "{engine}: unknown flag prefix"
+        );
+
+        let valid = Command::new(bin_path())
+            .args(["check-config", ".github/centinela.json"])
+            .env("CENTINELA_ENGINE", engine)
+            .current_dir(repo_root())
+            .output()
+            .expect("check-config valid repo config");
+        assert!(
+            valid.status.success(),
+            "{engine}: repo config failed: {}",
+            String::from_utf8_lossy(&valid.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&valid.stdout).starts_with("OK .github/centinela.json (mode="),
+            "{engine}: stdout={}",
+            String::from_utf8_lossy(&valid.stdout)
+        );
+    }
+
+    // Exact stdout parity on repo config between native Rust and Node engines.
+    let rust_ok = Command::new(bin_path())
+        .args(["check-config", ".github/centinela.json"])
+        .env("CENTINELA_ENGINE", "rust")
         .current_dir(repo_root())
         .output()
-        .expect("check-config missing");
-    assert!(!missing.status.success());
-    assert!(String::from_utf8_lossy(&missing.stderr).contains("config file not found"));
+        .expect("rust valid");
+    let node_ok = Command::new(bin_path())
+        .args(["check-config", ".github/centinela.json"])
+        .env("CENTINELA_ENGINE", "node")
+        .current_dir(repo_root())
+        .output()
+        .expect("node valid");
+    assert_eq!(rust_ok.stdout, node_ok.stdout);
+}
+
+#[test]
+fn native_check_config_rejects_invalid_and_warns_on_redos() {
+    let dir = std::env::temp_dir().join(format!("centinela-check-cfg-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+
+    let bad_path = dir.join("bad.json");
+    std::fs::write(&bad_path, r#"{"unknownKey": true}"#).unwrap();
+    let bad = Command::new(bin_path())
+        .args(["check-config", bad_path.to_str().unwrap()])
+        .env("CENTINELA_ENGINE", "rust")
+        .output()
+        .expect("bad config");
+    assert_eq!(bad.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&bad.stderr).contains(r#"unknown config key "unknownKey""#)
+    );
+
+    let warn_path = dir.join("warn.json");
+    std::fs::write(
+        &warn_path,
+        r#"{"rules":{"custom":[{"id":"slow","severity":"suggestion","message":"avoid","pattern":"(a+)+$"}]}}"#,
+    )
+    .unwrap();
+    let warned = Command::new(bin_path())
+        .args(["check-config", warn_path.to_str().unwrap()])
+        .env("CENTINELA_ENGINE", "rust")
+        .output()
+        .expect("warn config");
+    assert!(warned.status.success());
+    let stdout = String::from_utf8_lossy(&warned.stdout);
+    assert!(stdout.contains("rules.custom[0].pattern may stall the review"));
+    assert!(stdout.contains("OK "));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn unported_subcommand_still_delegates_to_node() {
+    let help = Command::new(bin_path())
+        .args(["doctor", "--help"])
+        .current_dir(repo_root())
+        .output()
+        .expect("doctor --help");
+    assert!(help.status.success());
+    assert!(String::from_utf8_lossy(&help.stdout).contains("centinela doctor"));
 }
 
 #[test]
