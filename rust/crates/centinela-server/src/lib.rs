@@ -1,0 +1,376 @@
+//! Self-hostable metadata-only Centinela HTTP server (Axum + bundled SQLite).
+
+pub mod auth;
+pub mod storage;
+pub mod validate;
+
+use crate::auth::{verify_bearer_token, verify_github_signature};
+use crate::storage::{Store, SummaryFilter, WebhookDelivery};
+use crate::validate::validate_run_event;
+use axum::body::Bytes;
+use axum::extract::{DefaultBodyLimit, Query, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use centinela_core::config::parse_config_with_warn;
+use centinela_core::hash::sha256_hex;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::sync::{Arc, Mutex};
+
+const MAX_API_BODY_BYTES: usize = 256 * 1024;
+const MAX_WEBHOOK_BODY_BYTES: usize = 2 * 1024 * 1024;
+
+#[derive(Debug, Clone, Default)]
+pub struct ServerConfig {
+    pub api_token: Option<String>,
+    pub webhook_secret: Option<String>,
+}
+
+pub struct AppState {
+    pub store: Mutex<Store>,
+    pub config: ServerConfig,
+}
+
+impl AppState {
+    pub fn new(store: Store, config: ServerConfig) -> Self {
+        Self {
+            store: Mutex::new(store),
+            config,
+        }
+    }
+}
+
+fn error_response(status: StatusCode, slug: &str, message: &str) -> Response {
+    (
+        status,
+        Json(json!({
+            "error": slug,
+            "message": message,
+        })),
+    )
+        .into_response()
+}
+
+fn check_api_auth(headers: &HeaderMap, config: &ServerConfig) -> Result<(), Response> {
+    let Some(ref expected) = config.api_token else {
+        return Ok(());
+    };
+    let auth_header = headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok());
+    if verify_bearer_token(expected, auth_header) {
+        Ok(())
+    } else {
+        Err(error_response(
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+            "missing or invalid bearer token",
+        ))
+    }
+}
+
+async fn healthz(State(state): State<Arc<AppState>>) -> Response {
+    let store = match state.store.lock() {
+        Ok(guard) => guard,
+        Err(_) => {
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "storage-error",
+                "storage lock poisoned",
+            );
+        }
+    };
+    if let Err(err) = store.ping() {
+        return error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "storage-error",
+            &err.to_string(),
+        );
+    }
+    (
+        StatusCode::OK,
+        Json(json!({
+            "status": "ok",
+            "version": env!("CARGO_PKG_VERSION"),
+        })),
+    )
+        .into_response()
+}
+
+async fn ingest_event(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Err(resp) = check_api_auth(&headers, &state.config) {
+        return resp;
+    }
+
+    let payload: Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(err) => {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid-json",
+                &format!("invalid JSON body: {err}"),
+            );
+        }
+    };
+
+    let validated = match validate_run_event(&payload) {
+        Ok(v) => v,
+        Err(msg) => {
+            return error_response(StatusCode::BAD_REQUEST, "invalid-event", &msg);
+        }
+    };
+
+    let idem_key = headers
+        .get("x-idempotency-key")
+        .and_then(|v| v.to_str().ok());
+
+    let mut store = match state.store.lock() {
+        Ok(guard) => guard,
+        Err(_) => {
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "storage-error",
+                "storage lock poisoned",
+            );
+        }
+    };
+
+    match store.insert_run_event(&validated, idem_key) {
+        Ok((event_key, inserted)) => {
+            let status = if inserted {
+                StatusCode::CREATED
+            } else {
+                StatusCode::OK
+            };
+            (
+                status,
+                Json(json!({
+                    "accepted": true,
+                    "deduplicated": !inserted,
+                    "eventKey": event_key,
+                })),
+            )
+                .into_response()
+        }
+        Err(err) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "storage-error",
+            &err.to_string(),
+        ),
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct SummaryQuery {
+    repository_id: Option<i64>,
+    owner_id: Option<i64>,
+    phase: Option<String>,
+    kind: Option<String>,
+}
+
+async fn events_summary(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(query): Query<SummaryQuery>,
+) -> Response {
+    if let Err(resp) = check_api_auth(&headers, &state.config) {
+        return resp;
+    }
+
+    let filter = SummaryFilter {
+        repository_id: query.repository_id,
+        owner_id: query.owner_id,
+        phase: query.phase,
+        kind: query.kind,
+    };
+
+    let store = match state.store.lock() {
+        Ok(guard) => guard,
+        Err(_) => {
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "storage-error",
+                "storage lock poisoned",
+            );
+        }
+    };
+
+    match store.summarize_events(&filter) {
+        Ok(summary) => (StatusCode::OK, Json(summary)).into_response(),
+        Err(err) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "storage-error",
+            &err.to_string(),
+        ),
+    }
+}
+
+async fn check_config(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Err(resp) = check_api_auth(&headers, &state.config) {
+        return resp;
+    }
+
+    let raw = match std::str::from_utf8(&body) {
+        Ok(s) => s,
+        Err(_) => {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid-config",
+                "configuration payload must be valid UTF-8 JSON",
+            );
+        }
+    };
+
+    let mut warnings = Vec::new();
+    match parse_config_with_warn(raw, &mut |w| warnings.push(w)) {
+        Ok(resolved) => (
+            StatusCode::OK,
+            Json(json!({
+                "ok": true,
+                "warnings": warnings,
+                "config": resolved,
+            })),
+        )
+            .into_response(),
+        Err(err) => error_response(StatusCode::BAD_REQUEST, "invalid-config", &err),
+    }
+}
+
+async fn github_webhook(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let Some(ref secret) = state.config.webhook_secret else {
+        return error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "webhook-unconfigured",
+            "CENTINELA_WEBHOOK_SECRET is not configured",
+        );
+    };
+
+    let signature = headers
+        .get("x-hub-signature-256")
+        .and_then(|v| v.to_str().ok());
+    if !verify_github_signature(secret, signature, &body) {
+        return error_response(
+            StatusCode::UNAUTHORIZED,
+            "invalid-signature",
+            "missing or invalid X-Hub-Signature-256 signature",
+        );
+    }
+
+    let event = headers
+        .get("x-github-event")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 64)
+        .unwrap_or("unknown")
+        .to_owned();
+
+    let payload: Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(err) => {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid-json",
+                &format!("invalid webhook JSON: {err}"),
+            );
+        }
+    };
+
+    let delivery_id = headers
+        .get("x-github-delivery")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 128)
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| sha256_hex(&String::from_utf8_lossy(&body)));
+
+    // Persist only immutable numeric identifiers and event type; never store diffs, prose, or logins.
+    let action = payload
+        .get("action")
+        .and_then(Value::as_str)
+        .filter(|s| s.len() <= 64)
+        .map(ToOwned::to_owned);
+    let repository_id = payload
+        .pointer("/repository/id")
+        .and_then(Value::as_i64)
+        .filter(|id| *id > 0);
+    let owner_id = payload
+        .pointer("/repository/owner/id")
+        .and_then(Value::as_i64)
+        .filter(|id| *id > 0);
+    let item_number = payload
+        .pointer("/pull_request/number")
+        .or_else(|| payload.pointer("/issue/number"))
+        .and_then(Value::as_i64)
+        .filter(|n| *n > 0);
+
+    let delivery = WebhookDelivery {
+        delivery_id: delivery_id.clone(),
+        event: event.clone(),
+        action: action.clone(),
+        repository_id,
+        owner_id,
+        item_number,
+    };
+
+    let store = match state.store.lock() {
+        Ok(guard) => guard,
+        Err(_) => {
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "storage-error",
+                "storage lock poisoned",
+            );
+        }
+    };
+
+    match store.record_webhook_delivery(&delivery) {
+        Ok(inserted) => (
+            StatusCode::ACCEPTED,
+            Json(json!({
+                "accepted": true,
+                "deduplicated": !inserted,
+                "deliveryId": delivery_id,
+                "event": event,
+                "action": action,
+            })),
+        )
+            .into_response(),
+        Err(err) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "storage-error",
+            &err.to_string(),
+        ),
+    }
+}
+
+pub fn build_router(state: Arc<AppState>) -> Router {
+    let api_routes = Router::new()
+        .route("/v1/events", post(ingest_event))
+        .route("/v1/events/summary", get(events_summary))
+        .route("/v1/check-config", post(check_config))
+        .layer(DefaultBodyLimit::max(MAX_API_BODY_BYTES));
+
+    let webhook_routes = Router::new()
+        .route("/webhooks/github", post(github_webhook))
+        .layer(DefaultBodyLimit::max(MAX_WEBHOOK_BODY_BYTES));
+
+    Router::new()
+        .route("/healthz", get(healthz))
+        .merge(api_routes)
+        .merge(webhook_routes)
+        .with_state(state)
+}
