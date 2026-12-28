@@ -178,6 +178,8 @@ pub struct PrFile {
     pub patch: Option<String>,
     #[serde(default)]
     pub previous_filename: Option<String>,
+    #[serde(default)]
+    pub sha: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
