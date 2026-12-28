@@ -52,7 +52,8 @@
     "CHANGELOG.md",
     "README.md",
     "README.es.md",
-    "LICENSE"
+    "LICENSE",
+    "NOTICE"
   ],
   "engines": {
     "node": ">=26.13.1"
