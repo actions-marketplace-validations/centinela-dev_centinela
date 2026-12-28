@@ -75,10 +75,8 @@ name = "centinela-ai"
 version = "1.16.3"
 dependencies = [
  "centinela-core",
- "regex",
  "serde",
  "serde_json",
- "thiserror",
 ]
 
 [[package]]
@@ -95,6 +93,7 @@ dependencies = [
 name = "centinela-core"
 version = "1.16.3"
 dependencies = [
+ "regex",
  "serde",
  "serde_json",
  "sha2",
