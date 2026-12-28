@@ -780,3 +780,26 @@ echo '{"type":"typo","path":"./src/util.js","line_num":1,"typo":"teh","correctio
         assert!(out.status.success(), "{}", text(&out));
     }
 }
+
+#[tokio::test]
+async fn the_retired_github_models_provider_stops_the_run_before_any_write() {
+    let token = ("GITHUB_MODELS_TOKEN", "t");
+    let other = ("OPENAI_API_KEY", "k");
+    let selected = ("CENTINELA_AI_PROVIDER", "github-models");
+    for (config, envs) in [
+        (json!({ "ai": { "provider": "github-models" } }), &[token, other][..]),
+        (json!({}), &[selected, other]),
+        (json!({}), &[token]),
+    ] {
+        let srv = repo(config.clone()).await;
+        let payload = json!({ "action": "opened", "issue": { "number": 12 } });
+        let out = event(&srv, "retired-provider", "issues", payload, envs);
+        assert!(!out.status.success(), "{config} {envs:?}: {}", text(&out));
+        assert!(
+            text(&out).contains("supported providers: auto, anthropic, openai, gemini"),
+            "{}",
+            text(&out)
+        );
+        assert!(writes(&srv).await.is_empty(), "{}", text(&out));
+    }
+}

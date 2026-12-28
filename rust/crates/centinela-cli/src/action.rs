@@ -20,7 +20,7 @@ use centinela_ai::issues::{
 };
 use centinela_ai::providers::{
     AI_PROVIDERS, ModelClient, ProviderEnv, ProviderKind, TokenUsage, ai_configured,
-    invalid_provider_setting, resolve_provider,
+    invalid_provider_setting, resolve_provider, retired_provider_setting,
 };
 use centinela_ai::review::{
     BuildPromptInput, BuiltPrompt, PrContext, RenderAiCommentInput, ask_claude, build_prompt,
@@ -2577,7 +2577,7 @@ pub async fn run_ai_review(
         return Ok(true);
     }
     let Some(ref model) = active_model else {
-        log("no AI provider is configured; set ANTHROPIC_API_KEY, GEMINI_API_KEY, OPENAI_API_KEY, GITHUB_MODELS_TOKEN or Anthropic WIF variables".to_owned());
+        log("no AI provider is configured; set ANTHROPIC_API_KEY, GEMINI_API_KEY, OPENAI_API_KEY or Anthropic WIF variables".to_owned());
         return Ok(false);
     };
 
@@ -4119,6 +4119,10 @@ pub fn run_action(args: &[String]) -> ExitCode {
         .await?;
 
         let prov_env = ProviderEnv::from_map(&env);
+        let cfg_provider = config.pointer("/ai/provider").and_then(Value::as_str);
+        if let Some(message) = retired_provider_setting(&prov_env, cfg_provider) {
+            return Err(format!("centinela: {message}"));
+        }
         if let Some(bad) = invalid_provider_setting(&prov_env)
             && config
                 .pointer("/ai/provider")
