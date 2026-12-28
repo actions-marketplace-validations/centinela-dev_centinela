@@ -12,6 +12,9 @@ path = "src/main.rs"
 
 [dependencies]
 centinela-ai = { path = "../centinela-ai" }
+centinela-context = { path = "../centinela-context" }
 centinela-core = { path = "../centinela-core" }
 clap.workspace = true
+regex.workspace = true
+serde.workspace = true
 serde_json.workspace = true

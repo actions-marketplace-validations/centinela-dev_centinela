@@ -1,9 +1,18 @@
 mod check_config;
+mod doctor;
 mod engine;
+mod external_tools;
+mod init;
+mod mcp;
+mod review;
 
 use centinela_ai::dispatch_ai;
 use centinela_core::bridge::{BridgeRequest, BridgeResponse, dispatch_core};
 use check_config::run_check_config;
+use doctor::run_doctor;
+use init::run_init;
+use mcp::run_mcp;
+use review::run_review;
 use clap::{Parser, Subcommand};
 use engine::{EngineMode, delegate_to_node, resolve_engine_mode};
 use std::env;
@@ -30,19 +39,19 @@ struct Cli {
 enum Commands {
     /// Print version and exit
     Version,
-    /// Scaffold .github/centinela.json and workflow (delegated to Node in Wave 0)
+    /// Scaffold .github/centinela.json and workflow
     #[command(disable_help_flag = true)]
     Init {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
-    /// Review local git changes (delegated to Node in Wave 0)
+    /// Review local git changes (native deterministic; `--ai` delegates to Node)
     #[command(disable_help_flag = true)]
     Review {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
-    /// Diagnose config, provider credentials, binaries, and workflow (delegated to Node in Wave 0)
+    /// Diagnose config, provider credentials, binaries, and workflow
     #[command(disable_help_flag = true)]
     Doctor {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
@@ -54,6 +63,8 @@ enum Commands {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
+    /// Run local MCP (Model Context Protocol) JSON-RPC server over stdio
+    Mcp,
     /// JSON parity bridge reading a single request from stdin and writing a JSON response to stdout
     Bridge,
 }
@@ -126,24 +137,10 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Some(Commands::Bridge) => run_bridge(),
-        Some(Commands::Init { args }) => {
-            let mut full = Vec::with_capacity(args.len() + 1);
-            full.push("init".to_owned());
-            full.extend(args);
-            delegate_to_node(&full)
-        }
-        Some(Commands::Review { args }) => {
-            let mut full = Vec::with_capacity(args.len() + 1);
-            full.push("review".to_owned());
-            full.extend(args);
-            delegate_to_node(&full)
-        }
-        Some(Commands::Doctor { args }) => {
-            let mut full = Vec::with_capacity(args.len() + 1);
-            full.push("doctor".to_owned());
-            full.extend(args);
-            delegate_to_node(&full)
-        }
+        Some(Commands::Init { args }) => run_init(&args),
+        Some(Commands::Review { args }) => run_review(&args),
+        Some(Commands::Doctor { args }) => run_doctor(&args),
         Some(Commands::CheckConfig { args }) => run_check_config(&args),
+        Some(Commands::Mcp) => run_mcp(),
     }
 }

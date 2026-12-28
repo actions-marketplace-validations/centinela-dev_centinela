@@ -204,14 +204,32 @@ fn native_check_config_rejects_invalid_and_warns_on_redos() {
 }
 
 #[test]
-fn unported_subcommand_still_delegates_to_node() {
+fn node_engine_kill_switch_and_ai_flag_delegate_to_node() {
     let help = Command::new(bin_path())
         .args(["doctor", "--help"])
+        .env("CENTINELA_ENGINE", "node")
         .current_dir(repo_root())
         .output()
-        .expect("doctor --help");
+        .expect("doctor --help via node");
     assert!(help.status.success());
     assert!(String::from_utf8_lossy(&help.stdout).contains("centinela doctor"));
+
+    // `--ai` delegates to Node and matches `CENTINELA_ENGINE=node` output verbatim.
+    let ai_rust = Command::new(bin_path())
+        .args(["review", "--ai", "--staged", "--dir", "does-not-exist-dir"])
+        .env("CENTINELA_ENGINE", "rust")
+        .current_dir(repo_root())
+        .output()
+        .expect("review --ai delegation");
+    let ai_node = Command::new(bin_path())
+        .args(["review", "--ai", "--staged", "--dir", "does-not-exist-dir"])
+        .env("CENTINELA_ENGINE", "node")
+        .current_dir(repo_root())
+        .output()
+        .expect("review --ai node");
+    assert!(!ai_rust.status.success());
+    assert_eq!(ai_rust.status.code(), ai_node.status.code());
+    assert_eq!(ai_rust.stderr, ai_node.stderr);
 }
 
 #[test]
@@ -243,4 +261,18 @@ fn bridge_dispatches_core_and_ai_operations() {
     let (ok, err) = run_bridge(json!({ "op": "nonexistent" }));
     assert!(!ok);
     assert_eq!(err["ok"], false);
+
+    // Empty stdin must fail closed with non-zero exit status and JSON error.
+    let mut empty = Command::new(bin_path())
+        .arg("bridge")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn bridge empty stdin");
+    drop(empty.stdin.take());
+    let empty_out = empty.wait_with_output().expect("wait bridge empty stdin");
+    assert!(!empty_out.status.success());
+    let empty_json: Value = serde_json::from_slice(&empty_out.stdout).expect("valid error JSON");
+    assert_eq!(empty_json["ok"], false);
 }
