@@ -1308,9 +1308,10 @@ async fn find_locale_gaps(
         .and_then(Value::as_array)
         .map(|a| a.iter().filter_map(Value::as_str).collect())
         .unwrap_or_default();
-    let Some(dir) = dir.map(|d| d.trim_end_matches('/')) else {
+    let Some(dir) = dir.filter(|d| !d.is_empty() && languages.len() > 1) else {
         return Ok(gaps);
     };
+    let dir = dir.trim_end_matches('/');
     for file in files {
         let Some((lang, suffix)) = file
             .filename
@@ -1724,7 +1725,11 @@ pub async fn triage_pull_request(
         .filter(|f| is_workflow_or_action(&f.filename) && f.status.as_deref() != Some("removed"))
     {
         let content = if workflows.len() < 30 {
-            client.file_at(&f.filename, head_sha).await.ok().flatten()
+            // A finding saved from a failed read would survive reruns, since the head is unchanged.
+            client
+                .file_at(&f.filename, head_sha)
+                .await
+                .map_err(|e| e.to_string())?
         } else {
             None
         };
@@ -1795,7 +1800,8 @@ pub async fn triage_pull_request(
         .and_then(Value::as_array)
         .filter(|a| !a.is_empty())
     {
-        for file in ast_grep_targets(&files, ast_rules) {
+        let bin = options.env.get("AST_GREP_BIN").map(String::as_str);
+        for file in ast_grep_targets(&files, ast_rules, bin) {
             if let Entry::Vacant(slot) = head_cache.entry(file) {
                 let txt = client.file_at(slot.key(), head_sha).await.ok().flatten();
                 slot.insert(txt);
@@ -1806,7 +1812,6 @@ pub async fn triage_pull_request(
             .get("CENTINELA_REQUIRE_AST_GREP")
             .map(String::as_str)
             == Some("1");
-        let bin = options.env.get("AST_GREP_BIN").map(String::as_str);
         match find_ast_grep_findings(&files, ast_rules, bin, |p| head_cache.get(p).cloned().flatten()) {
             Some(found) => found,
             None if req => {
@@ -2199,14 +2204,20 @@ pub async fn triage_pull_request(
                 .pointer(&format!("/labels/size/{bucket}/color"))
                 .and_then(Value::as_str)
             {
-                let _ = client.ensure_label(label, color).await;
+                client
+                    .ensure_label(label, color)
+                    .await
+                    .map_err(|e| e.to_string())?;
             }
         } else if let Some(obj) = config.get("labels").and_then(Value::as_object) {
             for val in obj.values() {
                 if val.get("name").and_then(Value::as_str) == Some(label.as_str())
                     && let Some(color) = val.get("color").and_then(Value::as_str)
                 {
-                    let _ = client.ensure_label(label, color).await;
+                    client
+                        .ensure_label(label, color)
+                        .await
+                        .map_err(|e| e.to_string())?;
                 }
             }
         }
@@ -2960,15 +2971,13 @@ pub async fn run_ai_review(
 }
 
 /// The trusted ref to read from: the event's, else the default branch.
-async fn default_ref(client: &GitHubClient, git_ref: Option<&str>) -> String {
+async fn default_ref(client: &GitHubClient, git_ref: Option<&str>) -> Result<String, String> {
     if let Some(r) = git_ref.filter(|r| !r.is_empty()) {
-        return r.to_owned();
+        return Ok(r.to_owned());
     }
-    let repo = client.repository().await.unwrap_or_default();
-    repo.get("default_branch")
-        .and_then(Value::as_str)
-        .unwrap_or("main")
-        .to_owned()
+    let repo = client.repository().await.map_err(|e| e.to_string())?;
+    let branch = repo.get("default_branch").and_then(Value::as_str);
+    Ok(branch.unwrap_or("main").to_owned())
 }
 
 /// Native issue triage (deterministic + semantic AI with verified-merged close guard).
@@ -3062,7 +3071,7 @@ pub async fn triage_issue(
         let findings = compared.findings;
         let mut welcome = welcome_for(assoc, config, &[]);
         if let Some(info) = welcome.as_mut().filter(|w| w.link.is_none()) {
-            let tree_ref = default_ref(client, options.git_ref.as_deref()).await;
+            let tree_ref = default_ref(client, options.git_ref.as_deref()).await?;
             let tracked = client.tree(&tree_ref).await.unwrap_or_default();
             info.link = find_contributing(&tracked).map(Value::String);
         }
@@ -3100,7 +3109,10 @@ pub async fn triage_issue(
             let mut wanted = HashSet::new();
             if findings.iter().any(|f| f.severity == "blocking") {
                 wanted.insert(needs_info_name.to_owned());
-                let _ = client.ensure_label(needs_info_name, needs_info_color).await;
+                client
+                    .ensure_label(needs_info_name, needs_info_color)
+                    .await
+                    .map_err(|e| e.to_string())?;
             }
             if !findings.is_empty() || existing.is_some() {
                 client
@@ -3198,7 +3210,9 @@ pub async fn triage_issue(
         {
             return Ok(true);
         }
-        let base_ref = default_ref(client, options.git_ref.as_deref()).await;
+        let base_ref = default_ref(client, options.git_ref.as_deref())
+            .await
+            .unwrap_or_else(|_| "main".to_owned());
         let rule_paths: Vec<String> = config
             .pointer("/ai/rules")
             .and_then(Value::as_array)
@@ -3298,7 +3312,10 @@ pub async fn triage_issue(
                         } else {
                             "ededed"
                         };
-                        let _ = client.ensure_label(name, color).await;
+                        client
+                            .ensure_label(name, color)
+                            .await
+                            .map_err(|e| e.to_string())?;
                     }
                     if !to_add.is_empty() {
                         client
@@ -3397,8 +3414,9 @@ pub async fn run_command(
             if !dry
                 && let Some(id) = cid
             {
-                let _ = client.react(id, content).await;
+                client.react(id, content).await.map_err(|e| e.to_string())?;
             }
+            Ok::<(), String>(())
         }
     };
 
@@ -3408,21 +3426,24 @@ pub async fn run_command(
         } else {
             "confused"
         })
-        .await;
+        .await?;
         let txt = help_text(&command.language, formality);
         if options.dry_run {
             log(txt);
         } else {
-            let _ = client.comment(options.number, &txt).await;
+            client
+                .comment(options.number, &txt)
+                .await
+                .map_err(|e| e.to_string())?;
         }
         return Ok(());
     }
 
-    react("eyes").await;
+    react("eyes").await?;
     match command.name.as_str() {
         "review" => {
             if kind != "pr" {
-                react("confused").await;
+                react("confused").await?;
                 return Ok(());
             }
             let ok = match run_ai_review(options, command.again, command.full, "deep", false, log)
@@ -3434,11 +3455,11 @@ pub async fn run_command(
                     false
                 }
             };
-            react(if ok { "+1" } else { "confused" }).await;
+            react(if ok { "+1" } else { "confused" }).await?;
         }
         "triage" => {
             if kind != "issue" {
-                react("confused").await;
+                react("confused").await?;
                 return Ok(());
             }
             let ok = match triage_issue(options, true, log).await {
@@ -3448,11 +3469,11 @@ pub async fn run_command(
                     false
                 }
             };
-            react(if ok { "+1" } else { "confused" }).await;
+            react(if ok { "+1" } else { "confused" }).await?;
         }
         "pause" => {
             if kind != "pr" {
-                react("confused").await;
+                react("confused").await?;
                 return Ok(());
             }
             let paused_name = config
@@ -3491,13 +3512,16 @@ pub async fn run_command(
             if options.dry_run {
                 log(msg);
             } else {
-                let _ = client.comment(options.number, &msg).await;
+                client
+                    .comment(options.number, &msg)
+                    .await
+                    .map_err(|e| e.to_string())?;
             }
-            react("+1").await;
+            react("+1").await?;
         }
         "resume" => {
             if kind != "pr" {
-                react("confused").await;
+                react("confused").await?;
                 return Ok(());
             }
             let paused_name = config
@@ -3510,7 +3534,7 @@ pub async fn run_command(
                 log(format!(
                     "could not remove paused label ({paused_name}): {err}"
                 ));
-                react("confused").await;
+                react("confused").await?;
                 return Ok(());
             }
             let recheck_opts = RunOptions {
@@ -3518,11 +3542,11 @@ pub async fn run_command(
                 ..options.clone()
             };
             triage_pull_request(&recheck_opts, log).await?;
-            react("+1").await;
+            react("+1").await?;
         }
         "resolve" => {
             if kind != "pr" {
-                react("confused").await;
+                react("confused").await?;
                 return Ok(());
             }
             let raw_threads = client.review_threads(options.number).await.unwrap_or_default();
@@ -3587,21 +3611,24 @@ pub async fn run_command(
             if options.dry_run {
                 log(msg);
             } else {
-                let _ = client.comment(options.number, &msg).await;
+                client
+                    .comment(options.number, &msg)
+                    .await
+                    .map_err(|e| e.to_string())?;
             }
             react(if !targets.is_empty() && resolved_count == 0 {
                 "confused"
             } else {
                 "+1"
             })
-            .await;
+            .await?;
         }
         "draft-pr" | "fix-nits" => {
             log(format!(
                 "command /centinela {} is handled by the Tier 2 execution workflow",
                 command.name
             ));
-            react("+1").await;
+            react("+1").await?;
         }
         _ => {
             let recheck_opts = RunOptions {
@@ -3613,7 +3640,7 @@ pub async fn run_command(
             } else {
                 triage_issue(&recheck_opts, false, log).await?;
             }
-            react("+1").await;
+            react("+1").await?;
         }
     }
     Ok(())
@@ -3738,7 +3765,9 @@ pub async fn run_conversation(
     } else {
         None
     };
-    let base_ref = default_ref(client, item.pointer("/base/ref").and_then(Value::as_str)).await;
+    let base_ref = default_ref(client, item.pointer("/base/ref").and_then(Value::as_str))
+        .await
+        .unwrap_or_else(|_| "main".to_owned());
     let rule_paths: Vec<String> = config
         .pointer("/ai/rules")
         .and_then(Value::as_array)

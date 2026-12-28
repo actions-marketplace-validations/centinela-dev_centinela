@@ -184,20 +184,27 @@ async fn a_streamed_character_or_line_break_split_between_chunks_survives() {
 }
 
 #[tokio::test]
-async fn an_issue_answer_with_an_unclosed_fence_is_still_read() {
-    let srv = MockServer::start().await;
+async fn an_issue_answer_in_any_json_fence_is_read() {
     let answer = json!({
         "kind": "bug", "labels": [], "duplicateOf": null, "fixedByPr": null, "closeIfFixed": false,
         "needsClarification": false, "questions": [], "relevantFiles": [],
         "contributionBrief": "", "summary": "Readable."
     });
-    let (model, client) = model_answering(&srv, &format!("```json\n{answer}")).await;
     let issue = json!({ "number": 5, "title": "Crash", "body": "It crashes.", "user": {} });
     let cfg = resolve_config(&json!({})).unwrap();
-    let out = triage_issue_with_ai(&model, &client, &issue, &[], &[], &[], "main", "en", &cfg)
-        .await
-        .unwrap();
-    assert_eq!(out.result.expect("triage result").summary, "Readable.");
+    for text in [
+        format!("```json\n{answer}"),
+        format!("```JSON\n{answer}\n```"),
+        format!("```\n{answer}\n```"),
+        format!("{answer}\n```"),
+    ] {
+        let srv = MockServer::start().await;
+        let (model, client) = model_answering(&srv, &text).await;
+        let out = triage_issue_with_ai(&model, &client, &issue, &[], &[], &[], "main", "en", &cfg)
+            .await
+            .unwrap();
+        assert_eq!(out.result.expect(&text).summary, "Readable.");
+    }
 }
 
 #[tokio::test]

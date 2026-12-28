@@ -209,14 +209,17 @@ pub fn find_typos(
     Ok(Some(results))
 }
 
-fn resolve_ast_grep_binary(requested: Option<&str>) -> (Option<String>, bool) {
+fn resolve_ast_grep_binary(binary: Option<&str>) -> (Option<String>, bool) {
+    let requested = binary
+        .map(str::to_owned)
+        .or_else(|| std::env::var("AST_GREP_BIN").ok());
     let check_ident = |bin: &str| -> Result<bool, std::io::Error> {
         let out = capture(Command::new(bin).arg("--version"), VERSION_TIMEOUT)?;
         let combined = format!("{}{}", out.stdout, out.stderr).to_ascii_lowercase();
         Ok(out.success() && combined.contains("ast-grep"))
     };
 
-    if let Some(req) = requested.filter(|s| !s.is_empty()) {
+    if let Some(req) = requested.as_deref().filter(|s| !s.is_empty()) {
         let bin = pin_binary(req);
         return match check_ident(&bin) {
             Ok(true) => (Some(bin), false),
@@ -281,13 +284,18 @@ fn is_scannable(filename: &str) -> bool {
 }
 
 /// The files `find_ast_grep_findings` will read, for callers that must fetch them first.
-pub fn ast_grep_targets(files: &[PrFile], rules: &[Value]) -> Vec<String> {
-    wanted_files(&match_rules(files, rules))
+/// None when there is no binary to scan them with.
+pub fn ast_grep_targets(files: &[PrFile], rules: &[Value], binary: Option<&str>) -> Vec<String> {
+    let targets: Vec<String> = wanted_files(&match_rules(files, rules))
         .into_iter()
         .filter(|f| is_scannable(&f.filename) && !added_lines(f.patch.as_deref()).is_empty())
         .take(MAX_AST_GREP_FILES)
         .map(|f| f.filename.clone())
-        .collect()
+        .collect();
+    if targets.is_empty() || resolve_ast_grep_binary(binary).0.is_none() {
+        return Vec::new();
+    }
+    targets
 }
 
 /// Runs external `ast-grep` structural rules inside an isolated temp directory with fail-visible unchecked reporting.
@@ -330,10 +338,7 @@ where
             .collect()
     };
 
-    let requested = binary
-        .map(str::to_owned)
-        .or_else(|| std::env::var("AST_GREP_BIN").ok().filter(|s| !s.is_empty()));
-    let (resolved_bin, rejected) = resolve_ast_grep_binary(requested.as_deref());
+    let (resolved_bin, rejected) = resolve_ast_grep_binary(binary);
     let Some(bin) = resolved_bin else {
         if !rejected {
             return None;

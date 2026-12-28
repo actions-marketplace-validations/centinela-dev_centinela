@@ -505,11 +505,14 @@ pub async fn triage_issue_with_ai(
         });
     }
     let raw = resp.first_text().unwrap_or("").trim();
-    let unopened = raw
-        .strip_prefix("```json")
-        .or_else(|| raw.strip_prefix("```"))
-        .unwrap_or(raw)
-        .trim();
+    let unopened = match raw.strip_prefix("```") {
+        Some(rest) => match rest.get(..4) {
+            Some(tag) if tag.eq_ignore_ascii_case("json") => &rest[4..],
+            _ => rest,
+        },
+        None => raw,
+    }
+    .trim();
     let stripped = unopened.strip_suffix("```").unwrap_or(unopened).trim();
 
     let Ok(parsed) = serde_json::from_str::<Value>(stripped) else {

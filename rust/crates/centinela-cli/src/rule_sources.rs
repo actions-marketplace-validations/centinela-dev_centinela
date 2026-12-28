@@ -20,6 +20,7 @@ const RULE_SOURCES: &[(&str, &str)] = embed![
     "centinela-ai/src/providers.rs",
     "centinela-ai/src/review.rs",
     "centinela-cli/src/action.rs",
+    "centinela-cli/src/external_tools.rs",
     "centinela-core/src/bridge.rs",
     "centinela-core/src/checks.rs",
     "centinela-core/src/commands.rs",
@@ -45,6 +46,7 @@ const RULE_SOURCES: &[(&str, &str)] = embed![
     "centinela-core/src/time_util.rs",
     "centinela-core/src/walkthrough.rs",
     "centinela-core/src/workflows.rs",
+    "centinela-github/src/registry.rs",
 ];
 
 /// Version of the rules in force: the embedded sources and defaults plus the resolved config.
@@ -79,7 +81,11 @@ mod tests {
     #[test]
     fn every_rule_source_on_disk_is_embedded() {
         let root = crates_dir();
-        let mut found = vec![root.join("centinela-cli/src/action.rs")];
+        let mut found = vec![
+            root.join("centinela-cli/src/action.rs"),
+            root.join("centinela-cli/src/external_tools.rs"),
+            root.join("centinela-github/src/registry.rs"),
+        ];
         rust_files(&root.join("centinela-ai/src"), &mut found);
         rust_files(&root.join("centinela-core/src"), &mut found);
         let mut on_disk: Vec<String> = found

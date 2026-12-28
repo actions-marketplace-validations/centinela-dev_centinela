@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::process::{Command, Output};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use wiremock::matchers::{method, path, query_param};
+use wiremock::matchers::{body_partial_json, method, path, query_param};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
 async fn route(srv: &MockServer, verb: &str, at: &str, status: u16, body: Value) {
@@ -461,6 +461,18 @@ async fn locale_parity_reads_the_unchanged_sibling_before_reporting_a_gap() {
 }
 
 #[tokio::test]
+async fn locale_parity_with_one_language_reads_nothing() {
+    let parity = json!({ "dir": "locales", "languages": ["en"] });
+    let srv = repo(json!({ "language": { "localeParity": parity } })).await;
+    let file = "locales/en/app.json";
+    mount_pr(&srv, json!([changed(file, "\"bye\": \"Bye\"")]), json!([])).await;
+    let at = format!("/repos/o/r/contents/{file}");
+    route(&srv, "GET", &at, 502, json!({})).await;
+    let out = action(&srv, &["--pr", "7"], &[]);
+    assert!(out.status.success(), "{}", text(&out));
+}
+
+#[tokio::test]
 async fn an_unreadable_pr_template_fails_the_run_instead_of_requiring_nothing() {
     let srv = repo(json!({ "pullRequest": { "sections": "template" } })).await;
     let template = ".github/PULL_REQUEST_TEMPLATE.md";
@@ -469,6 +481,150 @@ async fn an_unreadable_pr_template_fails_the_run_instead_of_requiring_nothing() 
     let at = format!("/repos/o/r/contents/{template}");
     route(&srv, "GET", &at, 502, json!({})).await;
     let out = action(&srv, &["--pr", "7"], &[]);
+    assert!(!out.status.success(), "{}", text(&out));
+    assert!(writes(&srv).await.is_empty());
+}
+
+#[tokio::test]
+async fn an_unreadable_workflow_fails_the_run_and_a_missing_one_is_reported() {
+    for (status, reported) in [(502, false), (404, true)] {
+        let srv = repo(json!({})).await;
+        let file = ".github/workflows/ci.yml";
+        mount_pr(&srv, json!([changed(file, "on: push")]), json!([])).await;
+        let at = format!("/repos/o/r/contents/{file}");
+        route(&srv, "GET", &at, status, json!({})).await;
+        let out = action(&srv, &["--pr", "7"], &[]);
+        assert_eq!(out.status.success(), reported, "{}", text(&out));
+        if reported {
+            assert!(comment_on(&srv, &out).await.contains("ci.yml"));
+        } else {
+            assert!(writes(&srv).await.is_empty());
+        }
+    }
+}
+
+/// An issue #12 whose empty body makes it blocking.
+async fn mount_empty_issue(srv: &MockServer, association: &str) {
+    let issue = json!({
+        "number": 12, "state": "open", "title": "Crash", "body": "",
+        "author_association": association,
+        "user": { "login": "contrib", "type": "User" },
+        "labels": [{ "name": "bug" }]
+    });
+    route(srv, "GET", "/repos/o/r/issues/12", 200, issue).await;
+    route(srv, "GET", "/repos/o/r/issues/12/comments", 200, json!([])).await;
+}
+
+async fn failing(verb: &str, at: &str, srv: &MockServer) {
+    Mock::given(method(verb))
+        .and(path(at))
+        .respond_with(ResponseTemplate::new(500).set_body_json(json!({})))
+        .with_priority(1)
+        .mount(srv)
+        .await;
+}
+
+async fn failing_label(srv: &MockServer, name: &str) {
+    Mock::given(method("POST"))
+        .and(path("/repos/o/r/labels"))
+        .and(body_partial_json(json!({ "name": name })))
+        .respond_with(ResponseTemplate::new(500).set_body_json(json!({})))
+        .with_priority(1)
+        .mount(srv)
+        .await;
+}
+
+#[tokio::test]
+async fn a_label_that_cannot_be_created_fails_the_run_before_the_comment() {
+    for (label, target) in [
+        ("size/XS", ["--pr", "7"]),
+        ("status: ready-for-maintainer", ["--pr", "7"]),
+        ("needs-info", ["--issue", "12"]),
+    ] {
+        let srv = repo(json!({})).await;
+        failing_label(&srv, label).await;
+        mount_pr(&srv, json!([changed("src/util.js", "x();")]), json!([])).await;
+        mount_empty_issue(&srv, "CONTRIBUTOR").await;
+        let out = action(&srv, &target, &[]);
+        assert!(!out.status.success(), "{label}: {}", text(&out));
+        let sent = writes(&srv).await;
+        assert!(!sent.is_empty(), "{label}: {}", text(&out));
+        assert!(sent.iter().all(|r| r.url.path() == "/repos/o/r/labels"));
+    }
+}
+
+#[tokio::test]
+async fn an_ai_label_that_cannot_be_created_is_reported_and_not_added() {
+    let srv = repo(json!({})).await;
+    failing_label(&srv, "area:core").await;
+    let issue = json!({
+        "number": 12, "state": "open", "title": "Crash on start", "body": "It crashes.",
+        "author_association": "OWNER", "user": { "login": "maint", "type": "User" }, "labels": []
+    });
+    route(&srv, "GET", "/repos/o/r/issues/12", 200, issue).await;
+    route(&srv, "GET", "/repos/o/r/issues/12/comments", 200, json!([])).await;
+    let answer = json!({
+        "kind": "bug", "labels": ["area:core"], "duplicateOf": null, "fixedByPr": null,
+        "closeIfFixed": false, "needsClarification": false, "questions": [], "relevantFiles": [],
+        "contributionBrief": "", "summary": "Known."
+    });
+    let completion = json!({ "model": "m", "choices": [{
+        "finish_reason": "stop", "message": { "content": answer.to_string() }
+    }] });
+    route(&srv, "POST", "/chat/completions", 200, completion).await;
+    let payload = json!({
+        "action": "labeled",
+        "issue": { "number": 12 },
+        "label": { "name": "centinela: triage" }
+    });
+    let envs = [("OPENAI_API_KEY", "k"), ("OPENAI_BASE_URL", &srv.uri())];
+    let out = event(&srv, "ai-label", "issues", payload, &envs);
+    assert!(text(&out).contains("labeled action"), "{}", text(&out));
+    let sent = writes(&srv).await;
+    let bodies: Vec<_> = sent
+        .iter()
+        .map(|r| String::from_utf8_lossy(&r.body))
+        .collect();
+    // The creation attempt, and no request adding it to the issue.
+    assert_eq!(
+        bodies.iter().filter(|b| b.contains("area:core")).count(),
+        1,
+        "{bodies:?}"
+    );
+}
+
+#[tokio::test]
+async fn commands_fail_when_their_answer_or_reaction_cannot_be_posted() {
+    let reply = "/repos/o/r/issues/5/comments";
+    let reaction = "/repos/o/r/issues/comments/50/reactions";
+    for (command, broken) in [
+        ("help", reply),
+        ("help", reaction),
+        ("pause", reply),
+        ("resolve", reply),
+    ] {
+        let srv = repo(json!({})).await;
+        failing("POST", broken, &srv).await;
+        let body = command_event(&format!("/centinela {command}"), "OWNER");
+        let out = event(&srv, "answer", "issue_comment", body, &[]);
+        assert!(!out.status.success(), "{command} {broken}: {}", text(&out));
+        assert!(text(&out).contains(broken), "{command}: {}", text(&out));
+    }
+}
+
+#[tokio::test]
+async fn an_unknown_default_branch_fails_first_time_issue_triage() {
+    let srv = repo(json!({})).await;
+    failing("GET", "/repos/o/r", &srv).await;
+    mount_empty_issue(&srv, "FIRST_TIMER").await;
+    let file = std::env::temp_dir().join(format!("centinela-config-{}.json", std::process::id()));
+    std::fs::write(&file, "{}").unwrap();
+    let out = action(
+        &srv,
+        &["--issue", "12", "--config", file.to_str().unwrap()],
+        &[],
+    );
+    let _ = std::fs::remove_file(&file);
     assert!(!out.status.success(), "{}", text(&out));
     assert!(writes(&srv).await.is_empty());
 }
@@ -576,6 +732,16 @@ echo '{"type":"typo","path":"./src/util.js","line_num":1,"typo":"teh","correctio
             "id": "no-foo", "language": "ts", "pattern": "foo()",
             "message": "no foo", "severity": "suggestion", "paths": ["src/**"]
         });
+        let files = json!([changed("src/a.ts", "foo();")]);
+        let srv = repo(json!({ "rules": { "astGrep": [rule.clone()] } })).await;
+        mount_pr(&srv, files, json!([])).await;
+        let missing = [("AST_GREP_BIN", "/centinela-no-such-binary")];
+        let out = action(&srv, &["--pr", "7"], &missing);
+        assert!(out.status.success(), "{}", text(&out));
+        let seen = srv.received_requests().await.unwrap();
+        let wasted = seen.iter().any(|r| r.url.path().ends_with("src/a.ts"));
+        assert!(!wasted, "nothing can scan the file without a binary");
+
         let srv = repo(json!({ "rules": { "astGrep": [rule] } })).await;
         let mut files: Vec<Value> = (0..45)
             .map(|i| changed(&format!("src/f{i}.ts"), "foo();"))
