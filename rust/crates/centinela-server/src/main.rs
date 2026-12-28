@@ -33,13 +33,13 @@ async fn main() {
         eprintln!("centinela-server: warning: CENTINELA_API_TOKEN is not set; any local process can use the API");
     }
 
-    let store = match resolve_db_path(env::var("CENTINELA_DB_PATH").ok().as_deref()) {
+    let store = match resolve_db_path(env::var_os("CENTINELA_DB_PATH")) {
         Some(path) => {
             let store = Store::open_file(&path).unwrap_or_else(|err| {
-                eprintln!("centinela-server: failed to open sqlite db at {path}: {err}");
+                eprintln!("centinela-server: failed to open sqlite db at {}: {err}", path.display());
                 std::process::exit(1);
             });
-            eprintln!("centinela-server: storing events in {path}");
+            eprintln!("centinela-server: storing events in {}", path.display());
             store
         }
         None => {

@@ -1,7 +1,9 @@
 //! Constant-time webhook signature and bearer token verification.
 
+use axum::http::uri::Authority;
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
+use std::net::IpAddr;
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -66,4 +68,32 @@ pub fn verify_bearer_token(expected: &str, auth_header: Option<&str>) -> bool {
         HmacSha256::new_from_slice(b"centinela-bearer-auth").expect("fixed key valid");
     provided_mac.update(provided.as_bytes());
     provided_mac.verify_slice(&expected_tag).is_ok()
+}
+
+/// Whether a `Host` header names this machine: `localhost` or a loopback address, on any port.
+pub fn is_loopback_host(host: Option<&str>) -> bool {
+    let Some(authority) = host.and_then(|h| h.trim().parse::<Authority>().ok()) else {
+        return false;
+    };
+    let name = authority.host().trim_start_matches('[').trim_end_matches(']');
+    name.eq_ignore_ascii_case("localhost")
+        || name
+            .parse::<IpAddr>()
+            .is_ok_and(|ip| ip.to_canonical().is_loopback())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_names_of_this_machine_are_loopback_hosts() {
+        for host in ["localhost", "LOCALHOST:8787", "127.0.0.1:8787", "127.9.9.9", "[::1]:8787"] {
+            assert!(is_loopback_host(Some(host)), "{host}");
+        }
+        for host in ["evil.test:8787", "127.0.0.1.evil.test", "localhost.evil.test", "10.0.0.5", ""] {
+            assert!(!is_loopback_host(Some(host)), "{host}");
+        }
+        assert!(!is_loopback_host(None));
+    }
 }

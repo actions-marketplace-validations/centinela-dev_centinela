@@ -15,6 +15,8 @@ pub enum StorageError {
     Sqlite(#[from] rusqlite::Error),
     #[error("serialization error: {0}")]
     Json(#[from] serde_json::Error),
+    #[error("{0}")]
+    Schema(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -81,10 +83,11 @@ pub struct Store {
     conn: Connection,
 }
 
-const SCHEMA_SQL: &str = r#"
-PRAGMA foreign_keys = ON;
+/// Written to `PRAGMA user_version`; raise it with every change to `SCHEMA_SQL`.
+const SCHEMA_VERSION: i64 = 1;
 
-CREATE TABLE IF NOT EXISTS run_events (
+const SCHEMA_SQL: &str = r#"
+CREATE TABLE run_events (
     event_key TEXT PRIMARY KEY,
     content_sha256 TEXT NOT NULL,
     phase TEXT NOT NULL,
@@ -123,10 +126,10 @@ CREATE TABLE IF NOT EXISTS run_events (
     usage_provider TEXT
 );
 
-CREATE INDEX IF NOT EXISTS idx_run_events_repo_phase
+CREATE INDEX idx_run_events_repo_phase
     ON run_events (repository_id, owner_id, phase, kind);
 
-CREATE TABLE IF NOT EXISTS run_findings (
+CREATE TABLE run_findings (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     event_key TEXT NOT NULL REFERENCES run_events(event_key) ON DELETE CASCADE,
     rule_id TEXT NOT NULL,
@@ -135,13 +138,13 @@ CREATE TABLE IF NOT EXISTS run_findings (
     is_new INTEGER NOT NULL
 );
 
-CREATE INDEX IF NOT EXISTS idx_run_findings_rule
+CREATE INDEX idx_run_findings_rule
     ON run_findings (rule_id);
 
-CREATE INDEX IF NOT EXISTS idx_run_findings_event_rule
+CREATE INDEX idx_run_findings_event_rule
     ON run_findings (event_key, rule_id);
 
-CREATE TABLE IF NOT EXISTS webhook_deliveries (
+CREATE TABLE webhook_deliveries (
     delivery_id TEXT PRIMARY KEY,
     event TEXT NOT NULL,
     action TEXT,
@@ -152,19 +155,39 @@ CREATE TABLE IF NOT EXISTS webhook_deliveries (
 );
 "#;
 
+/// Creates the tables in an empty database and refuses one this version did not write.
+fn init_schema(conn: &mut Connection) -> Result<(), StorageError> {
+    conn.pragma_update(None, "foreign_keys", "ON")?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let version: i64 = tx.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    if version == SCHEMA_VERSION {
+        return Ok(());
+    }
+    let objects: i64 = tx.query_row("SELECT COUNT(*) FROM sqlite_master", [], |row| row.get(0))?;
+    if version != 0 || objects > 0 {
+        return Err(StorageError::Schema(format!(
+            "the database has schema version {version}, not {SCHEMA_VERSION}; use another CENTINELA_DB_PATH or move the file away"
+        )));
+    }
+    tx.execute_batch(SCHEMA_SQL)?;
+    tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    tx.commit()?;
+    Ok(())
+}
+
 impl Store {
     pub fn open_in_memory() -> Result<Self, StorageError> {
-        let conn = Connection::open_in_memory()?;
-        conn.execute_batch(SCHEMA_SQL)?;
+        let mut conn = Connection::open_in_memory()?;
+        init_schema(&mut conn)?;
         Ok(Self { conn })
     }
 
     pub fn open_file(path: impl AsRef<Path>) -> Result<Self, StorageError> {
-        let conn = Connection::open(path)?;
+        let mut conn = Connection::open(path)?;
         conn.busy_timeout(Duration::from_secs(5))?;
+        init_schema(&mut conn)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
-        conn.execute_batch(SCHEMA_SQL)?;
         Ok(Self { conn })
     }
 
@@ -543,5 +566,26 @@ mod tests {
                 .any(|line| line.contains("idx_run_findings_event_rule")),
             "expected idx_run_findings_event_rule in plan: {rules_plan:?}"
         );
+    }
+    #[test]
+    fn a_database_from_another_schema_is_refused_and_left_alone() {
+        let dir = std::env::temp_dir().join(format!("centinela-schema-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, sql) in [
+            ("old.db", "CREATE TABLE run_events (event_key TEXT PRIMARY KEY);"),
+            ("newer.db", "PRAGMA user_version = 99;"),
+        ] {
+            let path = dir.join(name);
+            Connection::open(&path).unwrap().execute_batch(sql).unwrap();
+            let before = std::fs::read(&path).unwrap();
+            let err = Store::open_file(&path).err().expect(name).to_string();
+            assert!(err.contains("schema version"), "{name}: {err}");
+            assert_eq!(std::fs::read(&path).unwrap(), before, "{name}");
+        }
+
+        let path = dir.join("ours.db");
+        Store::open_file(&path).unwrap();
+        Store::open_file(&path).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

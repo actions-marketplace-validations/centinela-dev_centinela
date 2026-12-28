@@ -10,7 +10,8 @@ branding:
 #   1. Bump the versions, copy this file to action.yml and run release.yml by hand without publishing.
 #   2. Take SHA256SUMS.txt from that run's bundle, then pin and commit:
 #      node scripts/pin-action-checksums.mjs --checksums SHA256SUMS.txt --action action.yml
-#   3. Tag that commit. The release is published only if the tag builds the same digests.
+#   3. Tag that commit. The binaries are uploaded only if the tag builds the same digests. A release
+#      created by hand is public before that check, and the Action cannot install until it passes.
 inputs:
   app-client-id:
     description: Client ID of the GitHub App that posts as Centinela. Leave empty to post as github-actions.

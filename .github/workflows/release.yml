@@ -237,11 +237,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ steps.meta.outputs.version }}
         run: |
-          if gh release view "$VERSION" >/dev/null 2>&1; then
-            gh release upload "$VERSION" dist/release/*
-            exit 0
-          fi
-          flags=(--verify-tag --title "$VERSION" --generate-notes)
           # Otherwise GitHub marks a release candidate as the latest release.
-          if [[ "$VERSION" == *-* ]]; then flags+=(--prerelease); fi
-          gh release create "$VERSION" dist/release/* "${flags[@]}"
+          prerelease=()
+          if [[ "$VERSION" == *-* ]]; then prerelease=(--prerelease); fi
+          if gh release view "$VERSION" >/dev/null 2>&1; then
+            if [ "${#prerelease[@]}" -gt 0 ]; then gh release edit "$VERSION" --prerelease; fi
+            gh release upload "$VERSION" dist/release/*
+          else
+            gh release create "$VERSION" dist/release/* --verify-tag --title "$VERSION" --generate-notes "${prerelease[@]}"
+          fi

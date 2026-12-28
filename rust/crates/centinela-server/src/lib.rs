@@ -5,7 +5,7 @@ pub mod startup;
 pub mod storage;
 pub mod validate;
 
-use crate::auth::{verify_bearer_token, verify_github_signature};
+use crate::auth::{is_loopback_host, verify_bearer_token, verify_github_signature};
 use crate::storage::{InsertOutcome, Store, SummaryFilter, WebhookDelivery};
 use crate::validate::validate_run_event;
 use axum::body::Bytes;
@@ -62,7 +62,16 @@ fn error_response(status: StatusCode, slug: &str, message: &str) -> Response {
 
 fn check_api_auth(headers: &HeaderMap, config: &ServerConfig) -> Result<(), Response> {
     let Some(ref expected) = config.api_token else {
-        return Ok(());
+        // Without a token, a web page open on this machine could post events or read the summary.
+        let host = headers.get("host").and_then(|v| v.to_str().ok());
+        if is_loopback_host(host) && !headers.contains_key("origin") {
+            return Ok(());
+        }
+        return Err(error_response(
+            StatusCode::FORBIDDEN,
+            "local-requests-only",
+            "without CENTINELA_API_TOKEN, only non-browser requests to a loopback host are accepted",
+        ));
     };
     let auth_header = headers
         .get("authorization")

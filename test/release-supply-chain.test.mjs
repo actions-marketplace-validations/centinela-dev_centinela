@@ -324,8 +324,8 @@ test('a manual run publishes a tag only from that tag', () => {
 
 test('publishing never creates a tag and marks release candidates as prereleases', () => {
   const releaseYml = readFileSync(new URL('.github/workflows/release.yml', ROOT), 'utf8');
-  const publish = version => {
-    const stub = 'gh() { if [ "$2" = view ]; then return 1; fi; printf "%s\\n" "$@"; }\n';
+  const publish = (version, exists = false) => {
+    const stub = `gh() { if [ "$2" = view ]; then return ${exists ? 0 : 1}; fi; printf "%s\\n" "$@"; }\n`;
     const { status, stdout } = runStep(stub + stepScript(releaseYml, 'Publish GitHub Release assets'), {
       VERSION: version,
     });
@@ -336,6 +336,12 @@ test('publishing never creates a tag and marks release candidates as prereleases
   assert.ok(publish('v2.0.0').includes('--verify-tag'));
   assert.ok(!publish('v2.0.0').includes('--prerelease'));
   assert.ok(publish('v2.0.0-rc.1').includes('--prerelease'));
+
+  // A release made by hand before the workflow finished.
+  assert.ok(!publish('v2.0.0', true).includes('edit'));
+  const candidate = publish('v2.0.0-rc.1', true);
+  assert.ok(candidate.includes('--prerelease'));
+  assert.ok(candidate.indexOf('edit') < candidate.indexOf('upload'));
 });
 
 test('a v2 release is published only after its digests match the ones pinned in action.yml', () => {

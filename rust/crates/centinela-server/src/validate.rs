@@ -82,6 +82,8 @@ pub struct ValidatedRunEvent {
     pub usage_cache_write: Option<i64>,
     pub usage_usd: Option<f64>,
     pub usage_provider: Option<String>,
+    /// Not stored, but part of what makes two events the same.
+    pub usage_models: Vec<String>,
     pub findings: Vec<ValidatedFinding>,
 }
 
@@ -362,9 +364,9 @@ pub fn validate_run_event(value: &Value) -> Result<ValidatedRunEvent, String> {
         _ => return Err("size must be null or { label, lines }".to_owned()),
     };
 
-    let (usage_input, usage_output, usage_cache_read, usage_cache_write, usage_usd, usage_provider) =
+    let (usage_input, usage_output, usage_cache_read, usage_cache_write, usage_usd, usage_provider, usage_models) =
         match obj.get("usage") {
-            Some(Value::Null) => (None, None, None, None, None, None),
+            Some(Value::Null) => (None, None, None, None, None, None, Vec::new()),
             Some(Value::Object(u)) => {
                 check_allowed_keys(
                     u,
@@ -398,14 +400,11 @@ pub fn validate_run_event(value: &Value) -> Result<ValidatedRunEvent, String> {
                     .get("models")
                     .and_then(Value::as_array)
                     .ok_or_else(|| "usage.models must be an array".to_owned())?;
-                for m in models {
-                    let valid = m
-                        .as_str()
-                        .is_some_and(|s| s.chars().count() <= MAX_ID);
-                    if !valid {
-                        return Err("usage.models items must be strings up to 80 chars".to_owned());
-                    }
-                }
+                let models = models
+                    .iter()
+                    .map(|m| m.as_str().filter(|s| s.chars().count() <= MAX_ID).map(str::to_owned))
+                    .collect::<Option<Vec<_>>>()
+                    .ok_or_else(|| "usage.models items must be strings up to 80 chars".to_owned())?;
                 let provider = req_nullable_short_string(u, "provider", MAX_ID)?;
                 (
                     Some(input),
@@ -414,6 +413,7 @@ pub fn validate_run_event(value: &Value) -> Result<ValidatedRunEvent, String> {
                     Some(cache_write),
                     usd,
                     provider,
+                    models,
                 )
             }
             _ => return Err("usage must be null or an object".to_owned()),
@@ -454,6 +454,7 @@ pub fn validate_run_event(value: &Value) -> Result<ValidatedRunEvent, String> {
         usage_cache_write,
         usage_usd,
         usage_provider,
+        usage_models,
         findings,
     })
 }

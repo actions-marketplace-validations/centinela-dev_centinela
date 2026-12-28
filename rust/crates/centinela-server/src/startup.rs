@@ -1,6 +1,8 @@
 //! Startup settings that decide who can reach the API and whether events survive a restart.
 
+use std::ffi::OsString;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 
 pub const DEFAULT_DB_PATH: &str = "centinela-server.db";
 
@@ -17,10 +19,14 @@ pub fn resolve_api_token(raw: Option<&str>, addr: SocketAddr) -> Result<Option<S
 }
 
 /// Reads `CENTINELA_DB_PATH`. `None` means in-memory storage, used only for an explicit `:memory:`.
-pub fn resolve_db_path(raw: Option<&str>) -> Option<String> {
-    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+pub fn resolve_db_path(raw: Option<OsString>) -> Option<PathBuf> {
+    let raw = raw.unwrap_or_default();
+    match raw.to_str().map(str::trim) {
+        Some("") => Some(DEFAULT_DB_PATH.into()),
         Some(":memory:") => None,
-        path => Some(path.unwrap_or(DEFAULT_DB_PATH).to_owned()),
+        Some(path) => Some(path.into()),
+        // A path does not have to be UTF-8.
+        None => Some(raw.into()),
     }
 }
 
@@ -45,9 +51,18 @@ mod tests {
 
     #[test]
     fn events_go_to_a_file_unless_memory_is_asked_for() {
-        assert_eq!(resolve_db_path(None).as_deref(), Some(DEFAULT_DB_PATH));
-        assert_eq!(resolve_db_path(Some(" ")).as_deref(), Some(DEFAULT_DB_PATH));
-        assert_eq!(resolve_db_path(Some("/data/c.db")).as_deref(), Some("/data/c.db"));
-        assert_eq!(resolve_db_path(Some(":memory:")), None);
+        let resolve = |raw: &str| resolve_db_path(Some(raw.into()));
+        assert_eq!(resolve_db_path(None), Some(DEFAULT_DB_PATH.into()));
+        assert_eq!(resolve(" "), Some(DEFAULT_DB_PATH.into()));
+        assert_eq!(resolve("/data/c.db"), Some("/data/c.db".into()));
+        assert_eq!(resolve(":memory:"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_path_that_is_not_utf8_is_kept() {
+        use std::os::unix::ffi::OsStringExt;
+        let raw = OsString::from_vec(b"/data/\xff.db".to_vec());
+        assert_eq!(resolve_db_path(Some(raw.clone())), Some(raw.into()));
     }
 }

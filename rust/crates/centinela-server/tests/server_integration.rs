@@ -211,6 +211,7 @@ async fn check_config_validates_and_rejects_bad_configs() {
         app.clone()
             .oneshot(
                 Request::post("/v1/check-config")
+                    .header("host", "localhost")
                     .header("content-type", "application/json")
                     .body(Body::from(r#"{"language":{"output":"es","formality":"tu"}}"#))
                     .unwrap(),
@@ -227,6 +228,7 @@ async fn check_config_validates_and_rejects_bad_configs() {
     let (status, body) = response_json(
         app.oneshot(
             Request::post("/v1/check-config")
+                .header("host", "localhost")
                 .header("content-type", "application/json")
                 .body(Body::from(r#"{"mode":"bogus-mode"}"#))
                 .unwrap(),
@@ -431,6 +433,7 @@ async fn summary_survives_extreme_integers_without_overflow() {
             app.clone()
                 .oneshot(
                     Request::post("/v1/events")
+                        .header("host", "localhost")
                         .header("content-type", "application/json")
                         .body(Body::from(ev.to_string()))
                         .unwrap(),
@@ -445,6 +448,7 @@ async fn summary_survives_extreme_integers_without_overflow() {
     let (status, summary) = response_json(
         app.oneshot(
             Request::get("/v1/events/summary?repository_id=1001")
+                .header("host", "localhost")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -468,7 +472,9 @@ fn open_app(webhook_secret: Option<&str>) -> axum::Router {
     )))
 }
 
-async fn send(app: &axum::Router, request: Request<Body>) -> (StatusCode, Value) {
+async fn send(app: &axum::Router, mut request: Request<Body>) -> (StatusCode, Value) {
+    let host = "127.0.0.1:8787".parse().unwrap();
+    request.headers_mut().entry("host").or_insert(host);
     response_json(app.clone().oneshot(request).await.unwrap()).await
 }
 
@@ -494,10 +500,13 @@ async fn an_idempotency_key_belongs_to_one_repository_and_one_payload() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["deduplicated"], true);
 
-    let changed = sample_run_event(11, "abcdef1234567", "triage");
-    let (status, body) = send(&app, post_event(&changed, Some("k"))).await;
-    assert_eq!(status, StatusCode::CONFLICT);
-    assert_eq!(body["error"], "idempotency-conflict");
+    let mut other_model = first.clone();
+    other_model["usage"]["models"] = json!(["gpt-6-luna"]);
+    for changed in [sample_run_event(11, "abcdef1234567", "triage"), other_model] {
+        let (status, body) = send(&app, post_event(&changed, Some("k"))).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body["error"], "idempotency-conflict");
+    }
 
     let summary = Request::get("/v1/events/summary?repository_id=2002");
     let (_, summary) = send(&app, summary.body(Body::empty()).unwrap()).await;
@@ -579,4 +588,42 @@ async fn a_slow_config_check_does_not_hold_up_other_requests() {
             assert_eq!(status, StatusCode::OK);
         }
     }
+}
+
+#[tokio::test]
+async fn without_a_token_the_api_ignores_requests_from_web_pages() {
+    let event = sample_run_event(1, "abcdef1234567", "triage").to_string();
+    let post = |host: &str, origin: Option<&str>, token: Option<&str>| {
+        let mut request = Request::post("/v1/events").header("host", host);
+        if let Some(origin) = origin {
+            request = request.header("origin", origin);
+        }
+        if let Some(token) = token {
+            request = request.header("authorization", format!("Bearer {token}"));
+        }
+        request.body(Body::from(event.clone())).unwrap()
+    };
+
+    let app = open_app(None);
+    for request in [
+        post("127.0.0.1:8787", Some("https://evil.test"), None),
+        post("evil.test:8787", None, None),
+    ] {
+        let (status, body) = send(&app, request).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(body["error"], "local-requests-only");
+    }
+    for path in ["/v1/events/summary", "/v1/check-config"] {
+        let method = if path.ends_with("summary") { "GET" } else { "POST" };
+        let request = Request::builder().method(method).uri(path).header("host", "evil.test");
+        let (status, _) = send(&app, request.body(Body::from("{}")).unwrap()).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{path}");
+    }
+    let health = Request::get("/healthz").header("host", "evil.test");
+    assert_eq!(send(&app, health.body(Body::empty()).unwrap()).await.0, StatusCode::OK);
+
+    let config = ServerConfig { api_token: Some("t".to_owned()), webhook_secret: None };
+    let with_token = build_router(Arc::new(AppState::new(Store::open_in_memory().unwrap(), config)));
+    let request = post("centinela.example", Some("https://dash.example"), Some("t"));
+    assert_eq!(send(&with_token, request).await.0, StatusCode::CREATED);
 }
