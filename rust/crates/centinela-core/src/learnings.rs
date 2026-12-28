@@ -798,6 +798,19 @@ pub fn sanitize_prose(text: &str, max: usize) -> String {
     out.trim().to_owned()
 }
 
+/// Escapes model prose for a comment, code spans included, and keeps its line breaks.
+pub fn escape_prose(text: &str, max: usize) -> String {
+    static MENTION_RE: OnceLock<Regex> = OnceLock::new();
+    static IMAGE_RE: OnceLock<Regex> = OnceLock::new();
+    let mention_re = MENTION_RE.get_or_init(|| Regex::new(r"@([0-9A-Za-z_])").unwrap());
+    // The whole run of `!`: removing only one would turn `!![` into a live image.
+    let image_re = IMAGE_RE.get_or_init(|| Regex::new(r"!+\[").unwrap());
+    let clipped = slice_utf16(text, max);
+    let mentions = mention_re.replace_all(clipped, "@\u{200b}$1");
+    let images = image_re.replace_all(&mentions, "[");
+    images.replace('<', "&lt;").trim().to_owned()
+}
+
 pub fn sanitize_xml_text(value: &str, max: usize) -> String {
     static CTRL_RE: OnceLock<Regex> = OnceLock::new();
     static TAG_RE: OnceLock<Regex> = OnceLock::new();

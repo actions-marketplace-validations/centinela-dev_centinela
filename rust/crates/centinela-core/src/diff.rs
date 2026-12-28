@@ -29,6 +29,7 @@ impl DiffFile {
             deletions: Some(self.deletions),
             patch: self.patch.clone(),
             previous_filename: self.previous_filename.clone(),
+            sha: None,
         }
     }
 }

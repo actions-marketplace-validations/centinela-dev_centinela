@@ -1,12 +1,37 @@
-//! GitHub REST/GraphQL boundary types for Centinela (HTTP transport lands in Wave 3).
+//! GitHub REST/GraphQL client, Actions OIDC, Cloud reporter, and event-policy checks.
+
+pub mod client;
+pub mod cloud;
+pub mod event_policy;
+pub mod oidc;
+pub mod registry;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum GitHubError {
-    #[error("invalid repository reference {0:?}: expected owner/name")]
+    #[error("centinela: a GitHub token is required")]
+    MissingToken,
+    #[error("centinela: invalid repository {0}")]
     InvalidRepo(String),
+    #[error("centinela: {method} {url} failed with {status}: {body}")]
+    Http {
+        method: String,
+        url: String,
+        status: u16,
+        body: String,
+    },
+    #[error("centinela: transport error: {0}")]
+    Transport(String),
+    #[error("centinela: decode error: {0}")]
+    Decode(String),
+    #[error("{0}")]
+    GraphQl(String),
+    #[error("{0}")]
+    Oidc(String),
+    #[error("{0}")]
+    Cloud(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -28,7 +53,13 @@ impl RepoRef {
                 && s.bytes()
                     .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
         };
-        if !valid(owner) || !valid(name) || owner == "." || owner == ".." || name == "." || name == ".." {
+        if !valid(owner)
+            || !valid(name)
+            || owner == "."
+            || owner == ".."
+            || name == "."
+            || name == ".."
+        {
             return Err(GitHubError::InvalidRepo(input.to_owned()));
         }
         Ok(Self {

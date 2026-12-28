@@ -4,6 +4,7 @@
 
 pub mod bridge;
 pub mod checks;
+pub mod commands;
 pub mod config;
 pub mod core;
 pub mod diff;
@@ -14,6 +15,7 @@ pub mod hash;
 pub mod hygiene;
 pub mod language;
 pub mod learnings;
+pub mod lifecycle;
 pub mod packs;
 pub mod pricing;
 pub mod regex_risk;

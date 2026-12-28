@@ -204,7 +204,7 @@ fn native_check_config_rejects_invalid_and_warns_on_redos() {
 }
 
 #[test]
-fn node_engine_kill_switch_and_ai_flag_delegate_to_node() {
+fn node_engine_kill_switch_and_native_ai_review_error_parity() {
     let help = Command::new(bin_path())
         .args(["doctor", "--help"])
         .env("CENTINELA_ENGINE", "node")
@@ -214,22 +214,47 @@ fn node_engine_kill_switch_and_ai_flag_delegate_to_node() {
     assert!(help.status.success());
     assert!(String::from_utf8_lossy(&help.stdout).contains("centinela doctor"));
 
-    // `--ai` delegates to Node and matches `CENTINELA_ENGINE=node` output verbatim.
+    // Create a tiny git repo with a staged file so `--ai` exercises credential checks natively.
+    let dir = std::env::temp_dir().join(format!("centinela-ai-cred-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let run_git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(&dir)
+            .output()
+            .expect("git");
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    };
+    run_git(&["init", "-q", "-b", "main"]);
+    run_git(&["config", "user.email", "test@example.com"]);
+    run_git(&["config", "user.name", "Test"]);
+    std::fs::write(dir.join("app.js"), "export const a = 1;\n").unwrap();
+    run_git(&["add", "app.js"]);
+    run_git(&["commit", "-q", "-m", "init"]);
+    std::fs::write(dir.join("app.js"), "export const a = 2;\n").unwrap();
+    run_git(&["add", "app.js"]);
+
     let ai_rust = Command::new(bin_path())
-        .args(["review", "--ai", "--staged", "--dir", "does-not-exist-dir"])
+        .args(["review", "--ai", "--staged", "--dir", dir.to_str().unwrap()])
         .env("CENTINELA_ENGINE", "rust")
-        .current_dir(repo_root())
+        // Node prints the same error, so make it unavailable.
+        .env("CENTINELA_NODE_BIN", "centinela-no-such-node")
+        .env_remove("ANTHROPIC_API_KEY")
+        .env_remove("GEMINI_API_KEY")
+        .env_remove("OPENAI_API_KEY")
+        .env_remove("GITHUB_MODELS_TOKEN")
+        .env_remove("ANTHROPIC_FEDERATION_RULE_ID")
+        .env_remove("ANTHROPIC_ORGANIZATION_ID")
         .output()
-        .expect("review --ai delegation");
-    let ai_node = Command::new(bin_path())
-        .args(["review", "--ai", "--staged", "--dir", "does-not-exist-dir"])
-        .env("CENTINELA_ENGINE", "node")
-        .current_dir(repo_root())
-        .output()
-        .expect("review --ai node");
+        .expect("review --ai native");
     assert!(!ai_rust.status.success());
-    assert_eq!(ai_rust.status.code(), ai_node.status.code());
-    assert_eq!(ai_rust.stderr, ai_node.stderr);
+    let stderr = String::from_utf8_lossy(&ai_rust.stderr);
+    assert!(
+        stderr.contains("centinela review --ai: no AI provider credentials configured"),
+        "stderr={stderr}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

@@ -1,4 +1,10 @@
-//! Multi-provider AI pricing and telemetry boundary for Centinela (HTTP adapters land in Wave 3).
+//! Multi-provider LLM HTTP adapters, WIF, SSE streaming, pricing, budgets, explorer, and verifier.
+
+pub mod budget;
+pub mod conversation;
+pub mod issues;
+pub mod providers;
+pub mod review;
 
 pub use centinela_core::pricing::{
     CostEstimate, GEMINI_3_8_FLASH_DOUBLING_MS, RawUsage, estimate_cost_usd,
