@@ -803,3 +803,59 @@ async fn the_retired_github_models_provider_stops_the_run_before_any_write() {
         assert!(writes(&srv).await.is_empty(), "{}", text(&out));
     }
 }
+
+#[tokio::test]
+async fn a_failed_explorer_still_leaves_a_review_and_its_cost() {
+    let srv = repo(json!({})).await;
+    let files = json!([changed("src/util.js", "export const y = 2;")]);
+    mount_pr(&srv, files, json!([])).await;
+    let finding = json!({
+        "file": "src/util.js", "startLine": 0, "line": 2, "category": "correctness",
+        "severity": "suggestion", "title": "Unused export", "detail": "Nothing reads y.",
+        "suggestion": ""
+    });
+    let review = json!({ "summary": "Adds y.", "findings": [finding], "linkedIssues": [] });
+    let choice = |finish: &str, message: Value| {
+        json!({
+            "model": "gpt-6-luna",
+            "choices": [{ "finish_reason": finish, "message": message }],
+            "usage": { "prompt_tokens": 1000, "completion_tokens": 100 }
+        })
+    };
+    let call = json!({ "id": "c1", "function": { "name": "nope", "arguments": "{}" } });
+    let ai = |name: Option<&str>, status: u16, body: Value, times: u64| {
+        let matcher = match name {
+            Some(name) => json!({ "response_format": { "json_schema": { "name": name } } }),
+            None => json!({ "reasoning_effort": "none" }),
+        };
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .and(body_partial_json(matcher))
+            .respond_with(ResponseTemplate::new(status).set_body_json(body))
+            .up_to_n_times(times)
+    };
+    // Explorer: one paid step, then an error.
+    ai(None, 200, choice("tool_calls", json!({ "tool_calls": [call] })), 1).mount(&srv).await;
+    ai(None, 500, json!({}), 1).mount(&srv).await;
+    // Review, then a verifier answer cut off by its output limit.
+    let answer = choice("stop", json!({ "content": review.to_string() }));
+    ai(Some("centinela_output"), 200, answer, 1).mount(&srv).await;
+    let cut = choice("length", json!({ "content": "{\"decisions\":" }));
+    ai(Some("centinela_output"), 200, cut, 1).mount(&srv).await;
+
+    let envs = [("OPENAI_API_KEY", "k"), ("OPENAI_BASE_URL", &srv.uri())];
+    let out = action(&srv, &["--pr", "7"], &envs);
+    let log = text(&out);
+    assert!(out.status.success(), "{log}");
+    assert!(log.contains("explorer stopped early"), "{log}");
+    assert!(log.contains("usage (explore, gpt-6-luna)"), "{log}");
+    assert!(log.contains("verifier answer was unusable (truncated)"), "{log}");
+    let sent = writes(&srv).await;
+    let comment = sent
+        .iter()
+        .map(|r| String::from_utf8_lossy(&r.body).into_owned())
+        .find(|b| b.contains("<!-- centinela-ai-costs"))
+        .unwrap_or_else(|| panic!("no AI comment: {log}"));
+    // Three paid calls of 1000 input and 100 output tokens at $0.10 and $0.50 per million.
+    assert!(comment.contains(":0.000450 -->"), "{comment}");
+}

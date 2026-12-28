@@ -1078,6 +1078,8 @@ async fn check_monthly_ai_budget(
         prompt_tokens: 0,
         config,
         provider,
+        // Only the missing price matters here, not the amount.
+        responses_api: false,
         tier,
         agentic: config.pointer("/ai/agentic").and_then(Value::as_bool) != Some(false),
         max_input_tokens: config
@@ -2597,6 +2599,7 @@ pub async fn run_ai_review(
         prompt_tokens: prompt.tokens,
         config,
         provider: Some(model.provider()),
+        responses_api: model.uses_responses_api(),
         tier: &effective_tier,
         agentic: effective_agentic,
         max_input_tokens: effective_max_tokens,
@@ -2627,8 +2630,10 @@ pub async fn run_ai_review(
             config,
             &effective_tier,
         )
-        .await
-        .map_err(|e| e.to_string())?;
+        .await;
+        if let Some(err) = &explored.error {
+            log(format!("explorer stopped early, reviewing with the context it left: {err}"));
+        }
         let exp_model = tier_model(config, model.provider(), "fast");
         for u in &explored.usages {
             record_usage(
@@ -2713,6 +2718,9 @@ pub async fn run_ai_review(
                 // The review is already paid for: keep it and its cost.
                 Err(err) => log(format!("verifier failed, keeping every finding: {err}")),
                 Ok(verified) => {
+                    if let Some(err) = verified.error {
+                        log(format!("verifier answer was unusable ({err}), keeping every finding"));
+                    }
                     if verified.dropped > 0 {
                         log(format!(
                             "verifier filtered {} low-signal finding(s)",

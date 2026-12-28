@@ -409,9 +409,7 @@ async fn explorer_verifier_budgets_and_ai_comment_render_contracts() {
     });
     assert!(prompt.user.contains("[redacted-tag]"));
 
-    let explored = explore_context(&ai, &prompt, &gh, &pr, &[], &cfg, "deep")
-        .await
-        .unwrap();
+    let explored = explore_context(&ai, &prompt, &gh, &pr, &[], &cfg, "deep").await;
     assert_eq!(explored.steps, 1);
     assert_eq!(explored.usages.len(), 2);
     assert!(explored.context.contains("src/auth.ts:1"));
@@ -487,6 +485,7 @@ async fn explorer_verifier_budgets_and_ai_comment_render_contracts() {
         prompt_tokens: 10_000,
         config: &cap_cfg,
         provider: Some(ProviderKind::Anthropic),
+        responses_api: false,
         tier: "deep",
         agentic: true,
         max_input_tokens: 180_000,

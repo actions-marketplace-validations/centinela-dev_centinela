@@ -19,6 +19,9 @@ pub const GEMINI_API: &str = "https://generativelanguage.googleapis.com/v1beta";
 pub const REQUEST_TIMEOUT_SECS: u64 = 8 * 60;
 const OAUTH_BETA: &str = "oauth-2025-04-20";
 
+/// What OpenAI recommends reserving for a reasoning model, whose reasoning counts as output.
+const REASONING_MIN_OUTPUT_TOKENS: usize = 25_000;
+const REASONING_MAX_OUTPUT_TOKENS: usize = 128_000;
 /// Synthetic id prefix for Gemini tool calls that arrive without one.
 const GEMINI_CALL_PREFIX: &str = "gemini-call-";
 /// Content block holding a Responses turn's raw output items, replayed verbatim on the next call.
@@ -288,6 +291,48 @@ pub fn ai_configured(env: &ProviderEnv, config_provider: Option<&str>) -> bool {
 fn fast_tier_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"(?i)sonnet|haiku|mini|flash|nano|lite|luna").expect("fast tier re"))
+}
+
+/// GPT-5.6 and later reason, take every `ai.effort` value and bill cache writes on their own.
+pub fn is_gpt_5_6_or_later(model: &str) -> bool {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| Regex::new(r"(?i)gpt-(\d+)(?:\.(\d+))?").expect("gpt version re"));
+    re.captures(model).is_some_and(|caps| {
+        let part = |i| caps.get(i).and_then(|m| m.as_str().parse::<u32>().ok()).unwrap_or(0);
+        (part(1), part(2)) >= (5, 6)
+    })
+}
+
+/// The output limit a call that asks for `requested` tokens is sent with.
+pub fn output_token_limit(
+    provider: ProviderKind,
+    model: &str,
+    responses_api: bool,
+    requested: usize,
+) -> usize {
+    if responses_api && is_gpt_5_6_or_later(model) {
+        return requested.clamp(REASONING_MIN_OUTPUT_TOKENS, REASONING_MAX_OUTPUT_TOKENS);
+    }
+    provider_capabilities(provider)
+        .max_output_tokens
+        .map_or(requested, |cap| requested.min(cap))
+}
+
+/// OpenAI itself, regional hosts included; compatible servers may only offer chat completions.
+fn is_openai_url(base_url: &str) -> bool {
+    reqwest::Url::parse(base_url).is_ok_and(|url| {
+        url.scheme() == "https"
+            && url
+                .host_str()
+                .is_some_and(|h| h == "api.openai.com" || h.ends_with(".api.openai.com"))
+    })
+}
+
+/// No redirects: neither credentials nor the diff may reach another host.
+fn http_client() -> Result<reqwest::Client, reqwest::Error> {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
 }
 
 fn matches_provider_model(name: &str, provider: ProviderKind) -> bool {
@@ -950,25 +995,25 @@ pub struct ModelClient {
     auth: ModelAuth,
     http: reqwest::Client,
     timeout: Duration,
+    responses_api: bool,
 }
 
 impl ModelClient {
     pub fn new(provider: ProviderKind, base_url: impl Into<String>, auth: ModelAuth) -> Self {
-        let http = reqwest::Client::builder()
-            .build()
-            .expect("ai reqwest client");
+        let base_url = base_url.into().trim_end_matches('/').to_owned();
         Self {
             provider,
-            base_url: base_url.into().trim_end_matches('/').to_owned(),
+            responses_api: provider == ProviderKind::OpenAi && is_openai_url(&base_url),
+            base_url,
             auth,
-            http,
+            http: http_client().expect("ai reqwest client"),
             timeout: Duration::from_secs(REQUEST_TIMEOUT_SECS),
         }
     }
 
-    /// Replaces the HTTP client, for example to pin DNS.
-    pub fn with_http(mut self, http: reqwest::Client) -> Self {
-        self.http = http;
+    /// Overrides the API chosen from the base URL.
+    pub fn with_responses_api(mut self, on: bool) -> Self {
+        self.responses_api = on;
         self
     }
 
@@ -994,11 +1039,7 @@ impl ModelClient {
                 ModelAuth::ApiKey(env.anthropic_api_key.clone().unwrap_or_default()),
             )),
             ProviderKind::AnthropicWif => {
-                // No redirects: neither the JWT nor the access token may reach another host.
-                let http = reqwest::Client::builder()
-                    .redirect(reqwest::redirect::Policy::none())
-                    .build()
-                    .map_err(|e| AiError::Transport(e.to_string()))?;
+                let http = http_client().map_err(|e| AiError::Transport(e.to_string()))?;
                 let jwt = if let Some(path) = env
                     .anthropic_identity_token_file
                     .as_deref()
@@ -1036,6 +1077,7 @@ impl ModelClient {
                     auth: ModelAuth::AnthropicWif { access_token },
                     http,
                     timeout: Duration::from_secs(REQUEST_TIMEOUT_SECS),
+                    responses_api: false,
                 })
             }
             ProviderKind::OpenAi => Ok(Self::new(
@@ -1207,15 +1249,12 @@ impl ModelClient {
         }
     }
 
-    /// OpenAI itself gets the Responses API; compatible servers may only offer chat completions.
     pub fn uses_responses_api(&self) -> bool {
-        self.provider == ProviderKind::OpenAi
-            && reqwest::Url::parse(&self.base_url)
-                .is_ok_and(|url| url.host_str() == Some("api.openai.com"))
+        self.responses_api
     }
 
     async fn openai_request(&self, req: &ModelRequest) -> Result<ModelResponse, AiError> {
-        if self.uses_responses_api() {
+        if self.responses_api {
             self.openai_responses_request(req).await
         } else {
             self.openai_chat_request(req).await
@@ -1254,14 +1293,16 @@ impl ModelClient {
         &self,
         req: &ModelRequest,
     ) -> Result<ModelResponse, AiError> {
-        let caps = self.capabilities();
         let model = resolve_model_for_provider(Some(&req.model), Some(self.provider), None);
-        let max_out = caps
-            .max_output_tokens
-            .map_or(req.max_tokens, |cap| req.max_tokens.min(cap));
+        let max_out = output_token_limit(self.provider, &model, true, req.max_tokens);
         let mut body = Map::new();
         body.insert("model".to_owned(), Value::String(model.clone()));
         body.insert("store".to_owned(), Value::Bool(false));
+        if let Some(effort) = &req.effort
+            && is_gpt_5_6_or_later(&model)
+        {
+            body.insert("reasoning".to_owned(), json!({ "effort": effort }));
+        }
         let instructions = flatten_text(req.system.as_ref());
         if !instructions.is_empty() {
             body.insert("instructions".to_owned(), Value::String(instructions));
@@ -1479,6 +1520,10 @@ impl ModelClient {
             .pointer("/usage/prompt_tokens_details/cached_tokens")
             .and_then(Value::as_u64)
             .unwrap_or(0);
+        let written_tokens = data
+            .pointer("/usage/prompt_tokens_details/cache_write_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
         let completion_tokens = data
             .pointer("/usage/completion_tokens")
             .and_then(Value::as_u64)
@@ -1493,10 +1538,10 @@ impl ModelClient {
             stop_reason: stop_reason.to_owned(),
             content,
             usage: TokenUsage {
-                input_tokens: prompt_tokens.saturating_sub(cached_tokens),
+                input_tokens: prompt_tokens.saturating_sub(cached_tokens + written_tokens),
                 output_tokens: completion_tokens,
                 cache_read_input_tokens: cached_tokens,
-                cache_creation_input_tokens: 0,
+                cache_creation_input_tokens: written_tokens,
             },
         })
     }

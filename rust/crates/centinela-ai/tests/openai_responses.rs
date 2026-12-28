@@ -1,10 +1,14 @@
 //! OpenAI Responses adapter, its routing against chat completions, and the live provider defaults.
 
+use centinela_ai::budget::{EstimateReviewCostInput, estimate_max_review_cost_usd};
 use centinela_ai::providers::{
     AiError, ModelAuth, ModelClient, ModelRequest, ProviderEnv, ProviderKind,
     provider_capabilities, resolve_model_for_provider, resolve_provider, retired_provider_setting,
 };
-use centinela_ai::review::{BuildPromptInput, PrContext, build_prompt, explore_context};
+use centinela_ai::review::{
+    AiFinding, BuildPromptInput, BuiltPrompt, PrContext, build_prompt, explore_context,
+    verify_findings,
+};
 use centinela_core::config::resolve_config;
 use centinela_core::pricing::{RawUsage, estimate_cost_usd};
 use centinela_github::client::GitHubClient;
@@ -14,19 +18,11 @@ use std::time::Duration;
 use wiremock::matchers::{header, method, path, path_regex};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
-/// A client whose base URL names `host`, with that host resolved to the mock server.
-fn client_at(srv: &MockServer, host: &str, suffix: &str) -> ModelClient {
-    let http = reqwest::Client::builder()
-        .no_proxy()
-        .resolve(host, *srv.address())
-        .build()
-        .unwrap();
-    ModelClient::new(
-        ProviderKind::OpenAi,
-        format!("http://{host}:{}/v1{suffix}", srv.address().port()),
-        ModelAuth::ApiKey("oai-key".to_owned()),
-    )
-    .with_http(http)
+/// An OpenAI client on the mock server, whose URL alone would select chat completions.
+fn client_at(srv: &MockServer, responses_api: bool) -> ModelClient {
+    let auth = ModelAuth::ApiKey("oai-key".to_owned());
+    ModelClient::new(ProviderKind::OpenAi, format!("{}/v1/", srv.uri()), auth)
+        .with_responses_api(responses_api)
 }
 
 async fn openai_answering(template: ResponseTemplate) -> (MockServer, ModelClient) {
@@ -37,7 +33,7 @@ async fn openai_answering(template: ResponseTemplate) -> (MockServer, ModelClien
         .respond_with(template)
         .mount(&srv)
         .await;
-    let client = client_at(&srv, "api.openai.com", "");
+    let client = client_at(&srv, true);
     (srv, client)
 }
 
@@ -48,6 +44,39 @@ fn ask(text: &str) -> ModelRequest {
         messages: vec![json!({ "role": "user", "content": text })],
         ..Default::default()
     }
+}
+
+fn pr() -> PrContext {
+    PrContext {
+        number: 5,
+        title: "feat: login".to_owned(),
+        body: String::new(),
+        base_sha: "base1".to_owned(),
+        base_ref: "main".to_owned(),
+        head_sha: "head1".to_owned(),
+    }
+}
+
+fn prompt(pr: &PrContext, config: &Value) -> BuiltPrompt {
+    build_prompt(&BuildPromptInput {
+        pr,
+        files: &[],
+        unchanged_files: &[],
+        rules: &[],
+        path_instructions: &[],
+        learnings: &[],
+        glossary: &[],
+        existing_reviews: &[],
+        ci_failures: &[],
+        linked_issues: &[],
+        explored_context: "",
+        contents: &BTreeMap::new(),
+        related: &BTreeMap::new(),
+        stack: &[],
+        language: "en",
+        max_input_tokens: None,
+        config,
+    })
 }
 
 fn message(text: &str) -> Value {
@@ -77,7 +106,11 @@ async fn only_openai_itself_gets_the_responses_api() {
         (Some("https://API.OpenAI.com/v1"), true),
         (Some("https://openrouter.ai/api/v1"), false),
         (Some("http://localhost:11434/v1/"), false),
+        (Some("https://eu.api.openai.com/v1"), true),
+        (Some("https://us.api.openai.com/v1/"), true),
+        (Some("http://api.openai.com/v1"), false),
         (Some("https://api.openai.com.example.test/v1"), false),
+        (Some("https://eu.api.openai.com.example.test/v1"), false),
         (Some("https://notapi.openai.com/v1"), false),
         (Some("https://api.openai.com@example.test/v1"), false),
         (Some("https://example.test/api.openai.com/v1"), false),
@@ -108,25 +141,19 @@ async fn each_route_calls_its_own_endpoint() {
         .mount(&srv)
         .await;
 
-    for (host, suffix, expected) in [
-        ("api.openai.com", "", "from responses"),
-        ("api.openai.com", "/", "from responses"),
-        ("openrouter.ai", "", "from chat"),
-        ("openrouter.ai", "/", "from chat"),
-        ("api.openai.com.example.test", "", "from chat"),
-    ] {
-        let resp = client_at(&srv, host, suffix).create(&ask("hi")).await.unwrap();
-        assert_eq!(resp.first_text(), Some(expected), "host={host} suffix={suffix}");
+    for (responses_api, expected) in [(true, "from responses"), (false, "from chat")] {
+        let resp = client_at(&srv, responses_api).create(&ask("hi")).await.unwrap();
+        assert_eq!(resp.first_text(), Some(expected));
     }
     let mut with_tools = ask("hi");
     with_tools.tools = vec![json!({ "name": "read_file", "input_schema": { "type": "object" } })];
-    client_at(&srv, "openrouter.ai", "").create(&with_tools).await.unwrap();
+    client_at(&srv, false).create(&with_tools).await.unwrap();
     let sent = bodies(&srv).await;
-    assert_eq!(sent[5]["reasoning_effort"], "none");
-    assert!(sent[2].get("reasoning_effort").is_none());
+    assert_eq!(sent[2]["reasoning_effort"], "none");
+    assert!(sent[1].get("reasoning_effort").is_none());
     assert_eq!(sent[0]["store"], false);
-    assert!(sent[2].get("store").is_none(), "compatible servers get the plain chat request");
-    assert!(sent[2].get("messages").is_some());
+    assert!(sent[1].get("store").is_none(), "compatible servers get the plain chat request");
+    assert!(sent[1].get("messages").is_some());
 }
 
 #[tokio::test]
@@ -152,6 +179,7 @@ async fn responses_request_and_answer_follow_the_documented_shapes() {
     let resp = client
         .create(&ModelRequest {
             system: Some(json!([{ "type": "text", "text": "Be brief." }])),
+            effort: Some("max".to_owned()),
             tools: vec![json!({
                 "name": "read_file",
                 "description": "Reads a file",
@@ -174,7 +202,8 @@ async fn responses_request_and_answer_follow_the_documented_shapes() {
             "store": false,
             "instructions": "Be brief.",
             "input": [{ "role": "user", "content": "review this" }],
-            "max_output_tokens": 16_384,
+            "max_output_tokens": 64_000,
+            "reasoning": { "effort": "max" },
             "tools": [{
                 "type": "function",
                 "name": "read_file",
@@ -253,38 +282,11 @@ async fn the_explorer_replays_every_output_item_with_its_tool_results() {
         .mount(&srv)
         .await;
     let gh = GitHubClient::with_base_url("t", "o/r", "centinela", srv.uri()).unwrap();
-    let pr = PrContext {
-        number: 5,
-        title: "feat: login".to_owned(),
-        body: String::new(),
-        base_sha: "base1".to_owned(),
-        base_ref: "main".to_owned(),
-        head_sha: "head1".to_owned(),
-    };
+    let pr = pr();
     let config = resolve_config(&json!({})).unwrap();
-    let prompt = build_prompt(&BuildPromptInput {
-        pr: &pr,
-        files: &[],
-        unchanged_files: &[],
-        rules: &[],
-        path_instructions: &[],
-        learnings: &[],
-        glossary: &[],
-        existing_reviews: &[],
-        ci_failures: &[],
-        linked_issues: &[],
-        explored_context: "",
-        contents: &BTreeMap::new(),
-        related: &BTreeMap::new(),
-        stack: &[],
-        language: "en",
-        max_input_tokens: None,
-        config: &config,
-    });
-    let model = client_at(&srv, "api.openai.com", "");
-    let explored = explore_context(&model, &prompt, &gh, &pr, &[], &config, "deep")
-        .await
-        .unwrap();
+    let prompt = prompt(&pr, &config);
+    let model = client_at(&srv, true);
+    let explored = explore_context(&model, &prompt, &gh, &pr, &[], &config, "deep").await;
 
     assert_eq!(explored.steps, 1);
     assert_eq!(explored.context, "auth.ts defines check()");
@@ -302,6 +304,9 @@ async fn the_explorer_replays_every_output_item_with_its_tool_results() {
     assert_eq!(input[3]["call_id"], "call_9");
     assert!(input[3]["output"].as_str().unwrap().contains("check()"));
     assert_eq!(input.len(), 4);
+    assert_eq!(sent[0]["reasoning"]["effort"], "low");
+    assert_eq!(sent[0]["max_output_tokens"], 25_000);
+    assert_eq!(explored.error, None);
 }
 
 #[tokio::test]
@@ -454,4 +459,184 @@ async fn gemini_tool_results_carry_the_id_of_their_call() {
     assert_eq!(sent[2]["parts"][0]["functionResponse"]["id"], "fc-7");
     assert_eq!(sent[2]["parts"][0]["functionResponse"]["name"], "read_file");
     assert!(sent[2]["parts"][1]["functionResponse"].get("id").is_none());
+}
+
+#[tokio::test]
+async fn every_parallel_tool_call_gets_a_result() {
+    let calls: Vec<Value> = (0..6)
+        .map(|i| json!({ "type": "tool_use", "id": format!("t{i}"), "name": "nope", "input": {} }))
+        .collect();
+    let srv = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "model": "claude-sonnet-5-5", "stop_reason": "tool_use", "content": calls,
+            "usage": { "input_tokens": 10, "output_tokens": 5 }
+        })))
+        .up_to_n_times(1)
+        .mount(&srv)
+        .await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(500).set_body_string("boom"))
+        .mount(&srv)
+        .await;
+    let gh = GitHubClient::with_base_url("t", "o/r", "centinela", srv.uri()).unwrap();
+    let (pr, config) = (pr(), resolve_config(&json!({})).unwrap());
+    let auth = ModelAuth::ApiKey("k".to_owned());
+    let model = ModelClient::new(ProviderKind::Anthropic, srv.uri(), auth);
+    let explored =
+        explore_context(&model, &prompt(&pr, &config), &gh, &pr, &[], &config, "deep").await;
+
+    let sent = bodies(&srv).await;
+    let results = sent[1]["messages"][2]["content"].as_array().unwrap();
+    let ids: Vec<&str> = results.iter().map(|r| r["tool_use_id"].as_str().unwrap()).collect();
+    assert_eq!(ids, ["t0", "t1", "t2", "t3", "t4", "t5"]);
+    let skipped = |r: &&Value| r["content"].as_str().unwrap().starts_with("Skipped");
+    assert_eq!(results.iter().filter(skipped).count(), 2);
+    assert_eq!(explored.steps, 4);
+    assert!(sent[0].get("output_config").is_none(), "Anthropic keeps its default effort");
+
+    // The failed second call keeps what the first one cost.
+    assert_eq!(explored.usages.len(), 1);
+    assert_eq!(explored.context, "");
+    assert!(explored.error.unwrap().contains("boom"));
+}
+
+#[tokio::test]
+async fn unusable_explorer_and_verifier_answers_are_reported() {
+    let (pr, config) = (pr(), resolve_config(&json!({})).unwrap());
+    let prompt = prompt(&pr, &config);
+    let finding: AiFinding = serde_json::from_value(json!({
+        "file": "a.ts", "startLine": 0, "line": 1, "category": "correctness",
+        "severity": "suggestion", "title": "t", "detail": "d", "suggestion": ""
+    }))
+    .unwrap();
+    let drop_it = r#"{"decisions":[{"index":0,"keep":false,"reason":"r","severity":"suggestion"}]}"#;
+    let refusal = json!({ "type": "message", "content": [
+        { "type": "output_text", "text": drop_it }, { "type": "refusal", "refusal": "No." }
+    ] });
+    let truncated = json!({ "reason": "max_output_tokens" });
+    for (body, error, kept) in [
+        (json!({ "status": "completed", "output": [message(drop_it)] }), None, 0),
+        (json!({ "status": "completed", "output": [message("oops")] }), Some("unreadable"), 1),
+        (json!({ "status": "completed", "output": [refusal] }), Some("refusal"), 1),
+        (
+            json!({ "status": "incomplete", "incomplete_details": truncated, "output": [] }),
+            Some("truncated"),
+            1,
+        ),
+    ] {
+        let (srv, client) =
+            openai_answering(ResponseTemplate::new(200).set_body_json(&body)).await;
+        let audit = verify_findings(
+            &client,
+            &prompt,
+            std::slice::from_ref(&finding),
+            &[],
+            &BTreeMap::new(),
+            &[],
+            &[],
+            "",
+            &config,
+        )
+        .await
+        .unwrap();
+        assert_eq!((audit.error, audit.findings.len()), (error, kept), "{body}");
+        assert_eq!(bodies(&srv).await[0]["max_output_tokens"], 25_000);
+
+        let gh = GitHubClient::with_base_url("t", "o/r", "centinela", srv.uri()).unwrap();
+        let explored = explore_context(&client, &prompt, &gh, &pr, &[], &config, "deep").await;
+        let ended_badly = matches!(error, Some("refusal" | "truncated"));
+        assert_eq!(explored.error.is_some(), ended_badly, "{body}");
+    }
+}
+
+#[tokio::test]
+async fn older_models_and_compatible_servers_keep_the_lower_limits() {
+    let answer = json!({
+        "status": "completed",
+        "output": [message("ok")],
+        "choices": [{ "finish_reason": "stop", "message": { "content": "ok" } }],
+        "usage": {
+            "prompt_tokens": 100,
+            "prompt_tokens_details": { "cached_tokens": 30, "cache_write_tokens": 50 }
+        }
+    });
+    let srv = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(answer))
+        .mount(&srv)
+        .await;
+    for (model, responses_api, limit) in [
+        ("gpt-6.2-sol", true, 64_000),
+        ("gpt-5.6-terra", true, 64_000),
+        ("gpt-5.5", true, 16_384),
+        ("gpt-5-2025-08-07", true, 16_384),
+        ("gpt-4.1", true, 16_384),
+        ("gpt-6.2-sol", false, 16_384),
+    ] {
+        let req = ModelRequest {
+            model: model.to_owned(),
+            effort: Some("xhigh".to_owned()),
+            ..ask("x")
+        };
+        let resp = client_at(&srv, responses_api).create(&req).await.unwrap();
+        let sent = bodies(&srv).await.pop().unwrap();
+        let field = if responses_api { "max_output_tokens" } else { "max_completion_tokens" };
+        assert_eq!(sent[field], limit, "{model}");
+        assert_eq!(sent.get("reasoning").is_some(), limit == 64_000, "{model}");
+        if !responses_api {
+            assert_eq!(resp.usage.input_tokens, 20);
+            assert_eq!(resp.usage.cache_read_input_tokens, 30);
+            assert_eq!(resp.usage.cache_creation_input_tokens, 50);
+        }
+    }
+}
+
+#[test]
+fn the_worst_case_estimate_covers_cache_writes_and_reasoning() {
+    let estimate = |ai: Value, responses_api: bool| {
+        let config = resolve_config(&json!({ "ai": ai })).unwrap();
+        estimate_max_review_cost_usd(&EstimateReviewCostInput {
+            prompt_tokens: 100_000,
+            config: &config,
+            provider: Some(ProviderKind::OpenAi),
+            responses_api,
+            tier: "deep",
+            agentic: false,
+            max_input_tokens: 180_000,
+            now_ms: 0,
+        })
+        .unwrap()
+    };
+    // Input at 1.25x the $2 rate, plus the $10 output rate over the limit really sent.
+    let review = json!({ "verify": false });
+    assert!((estimate(review.clone(), true) - (0.25 + 0.64)).abs() < 1e-9);
+    assert!((estimate(review, false) - (0.25 + 0.16384)).abs() < 1e-9);
+    // gpt-4.1 writes no billed cache: $2.50 in, $10 out.
+    let older = json!({ "verify": false, "model": "gpt-4.1" });
+    assert!((estimate(older, true) - (0.25 + 0.16384)).abs() < 1e-9);
+
+    let verified = estimate(json!({}), true) - estimate(json!({ "verify": false }), true);
+    let expected = ((60_000.0_f64 / 2.3).ceil() + (30_000.0_f64 / 2.3).ceil()) * 0.125 / 1e6
+        + 25_000.0 * 0.5 / 1e6;
+    assert!((verified - expected).abs() < 2e-6, "{verified} vs {expected}");
+}
+
+#[tokio::test]
+async fn a_redirect_never_carries_the_key_or_the_diff_to_another_host() {
+    let elsewhere = MockServer::start().await;
+    let gateway = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(
+            ResponseTemplate::new(307).insert_header("location", format!("{}/x", elsewhere.uri())),
+        )
+        .mount(&gateway)
+        .await;
+    for provider in [ProviderKind::Anthropic, ProviderKind::Gemini, ProviderKind::OpenAi] {
+        let auth = ModelAuth::ApiKey("secret".to_owned());
+        let client = ModelClient::new(provider, gateway.uri(), auth);
+        let err = client.create(&ask("diff")).await.unwrap_err().to_string();
+        assert!(err.contains("307"), "{err}");
+    }
+    assert!(elsewhere.received_requests().await.unwrap().is_empty());
 }

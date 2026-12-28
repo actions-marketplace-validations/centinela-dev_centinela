@@ -712,6 +712,11 @@ pub fn review_local_repo_with_ai(
                 )
                 .await
                 .map_err(|e| format!("centinela review --ai: {e}"))?;
+                if let Some(err) = audit.error {
+                    eprintln!(
+                        "centinela review --ai: verifier answer was unusable ({err}), keeping every finding"
+                    );
+                }
                 verified = audit.findings;
             }
             Ok(verified)
