@@ -3,6 +3,7 @@
 use crate::engine::delegate_to_node;
 use crate::external_tools::{ast_grep_targets, find_ast_grep_findings, find_typos};
 use crate::process::unicode_env;
+use crate::rule_sources;
 use centinela_ai::budget::{
     AI_MANUAL_MARKER, AI_MARKER, EstimateReviewCostInput, add_ai_cost, apply_review_cost_cap,
     check_auto_review_quota, estimate_max_review_cost_usd, format_usage_telemetry, read_ai_cost,
@@ -42,7 +43,7 @@ use centinela_core::core::{
     Finding, ParsedMarker, compare_findings, is_first_timer, parse_marker, read_marker,
 };
 use centinela_core::enrich::{changed_dependencies, locale_gaps_with_reader, pinned_version};
-use centinela_core::hash::{review_key, rules_version};
+use centinela_core::hash::review_key;
 use centinela_core::hygiene::{
     BranchPrInfo, CheckRunInfo, OpenPullInfo, check_branch_state, check_ci_failures,
     check_migration_collisions, check_pr_overlap,
@@ -86,7 +87,6 @@ const MAX_DEPENDENCIES: usize = 10;
 const MAX_LOCALE_GAPS: usize = 10;
 const BACKFILL_LIMIT: usize = 10;
 const BACKFILL_SCAN: usize = 50;
-const CANONICAL_DEFAULTS: &str = include_str!("../../../../src/defaults.json");
 
 fn now_epoch_ms() -> i64 {
     SystemTime::now()
@@ -4128,7 +4128,7 @@ pub fn run_action(args: &[String]) -> ExitCode {
                 (env.get("GITHUB_ACTIONS").map(String::as_str) == Some("true"))
                     .then(|| "github-actions[bot]".to_owned())
             });
-        let version = rules_version(&[CANONICAL_DEFAULTS], &config).map_err(|e| e.to_string())?;
+        let version = rule_sources::version(&config)?;
         let oidc = OidcEnv::from_pairs(
             env.get("ACTIONS_ID_TOKEN_REQUEST_URL").map(String::as_str),
             env.get("ACTIONS_ID_TOKEN_REQUEST_TOKEN").map(String::as_str),

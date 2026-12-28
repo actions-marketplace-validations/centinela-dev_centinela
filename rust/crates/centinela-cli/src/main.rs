@@ -8,6 +8,7 @@ mod init;
 mod mcp;
 mod process;
 mod review;
+mod rule_sources;
 
 use action::run_action;
 
