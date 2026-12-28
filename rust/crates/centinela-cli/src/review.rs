@@ -14,7 +14,7 @@ use centinela_core::checks::{
     check_sensitive, check_size,
 };
 use centinela_core::config::{parse_config_with_warn, resolve_config_with_warn};
-use centinela_core::core::Finding;
+use centinela_core::core::{Finding, slice_utf16, utf16_len};
 use centinela_core::diff::{DiffFile, parse_unified_diff, untracked_entry};
 use centinela_core::enrich::{changed_dependencies, locale_gaps_with_reader, pinned_version};
 use centinela_core::packs::{apply_stack, detect_packs, manifest_paths};
@@ -578,8 +578,8 @@ pub fn review_local_repo_with_ai(
                         break;
                     }
                     if let Some(text) = source.file_at(p, "base") {
-                        let clipped: String = text.chars().take(rules_left).collect();
-                        rules_left = rules_left.saturating_sub(clipped.len());
+                        let clipped = slice_utf16(&text, rules_left).to_owned();
+                        rules_left = rules_left.saturating_sub(utf16_len(&clipped));
                         project_rules.push(RuleDoc {
                             file: p.to_owned(),
                             text: clipped,
@@ -606,10 +606,9 @@ pub fn review_local_repo_with_ai(
                 .take(40)
             {
                 if let Some(text) = source.file_at(&f.filename, "head")
-                    && text.len() <= 120_000
-                    && text.len() <= content_budget
+                    && utf16_len(&text) <= content_budget.min(120_000)
                 {
-                    content_budget = content_budget.saturating_sub(text.len());
+                    content_budget = content_budget.saturating_sub(utf16_len(&text));
                     contents.insert(f.filename.clone(), text);
                 }
             }
@@ -644,10 +643,9 @@ pub fn review_local_repo_with_ai(
                     break;
                 }
                 if let Some(text) = source.file_at(&file, "head")
-                    && text.len() <= 30_000
-                    && text.len() <= rel_left
+                    && utf16_len(&text) <= rel_left.min(30_000)
                 {
-                    rel_left = rel_left.saturating_sub(text.len());
+                    rel_left = rel_left.saturating_sub(utf16_len(&text));
                     related.insert(file, text);
                 }
             }

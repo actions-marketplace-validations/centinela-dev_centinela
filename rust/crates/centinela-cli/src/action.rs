@@ -1,7 +1,8 @@
 //! Native GitHub Actions orchestrator (`centinela action`) matching `src/centinela.mjs`.
 
 use crate::engine::delegate_to_node;
-use crate::external_tools::{find_ast_grep_findings, find_typos};
+use crate::external_tools::{ast_grep_targets, find_ast_grep_findings, find_typos};
+use crate::process::unicode_env;
 use centinela_ai::budget::{
     AI_MANUAL_MARKER, AI_MARKER, EstimateReviewCostInput, add_ai_cost, apply_review_cost_cap,
     check_auto_review_quota, estimate_max_review_cost_usd, format_usage_telemetry, read_ai_cost,
@@ -18,7 +19,7 @@ use centinela_ai::issues::{
 };
 use centinela_ai::providers::{
     AI_PROVIDERS, ModelClient, ProviderEnv, ProviderKind, TokenUsage, ai_configured,
-    invalid_provider_setting, resolve_model_for_provider, resolve_provider,
+    invalid_provider_setting, resolve_provider,
 };
 use centinela_ai::review::{
     BuildPromptInput, BuiltPrompt, PrContext, RenderAiCommentInput, ask_claude, build_prompt,
@@ -26,11 +27,11 @@ use centinela_ai::review::{
     load_project_rules, load_related_files, plan_inline, posted_fingerprints, read_ai_blobs,
     read_ai_findings, read_ai_head, read_ai_run_timestamps, render_ai_comment, review_body,
     review_comment_payload, select_incremental_files, select_review_tier, serialize_blob_map,
-    serialize_findings, valid_findings, verify_findings,
+    serialize_findings, tier_model, valid_findings, verifier_model, verify_findings,
 };
 use centinela_core::checks::{
-    DependencyInfo, GlossaryEntry, PrCommit, PrFile, PrTotals, PullRequestCheckInput, check_issue,
-    check_pull_request_with_warn, size_of,
+    DependencyInfo, GlossaryEntry, LocaleGap, PrCommit, PrFile, PrTotals, PullRequestCheckInput,
+    check_issue, check_pull_request_with_warn, size_of,
 };
 use centinela_core::commands::{
     MAINTAINER_ASSOCIATIONS, WRITE_PERMISSIONS, can_run, help_text, known_command, parse_command,
@@ -70,6 +71,7 @@ use centinela_github::cloud::CloudReporter;
 use centinela_github::oidc::OidcEnv;
 use centinela_github::registry::{NPM_REGISTRY, RegistryInfo, registry_info};
 use serde_json::{Map, Value, json};
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write as _;
@@ -81,6 +83,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub const CONFIG_PATH: &str = ".github/centinela.json";
 const MONTHLY_COMMENTS_LIMIT: usize = 3000;
 const MAX_DEPENDENCIES: usize = 10;
+const MAX_LOCALE_GAPS: usize = 10;
 const BACKFILL_LIMIT: usize = 10;
 const BACKFILL_SCAN: usize = 50;
 const CANONICAL_DEFAULTS: &str = include_str!("../../../../src/defaults.json");
@@ -495,7 +498,7 @@ pub async fn load_config(
             .await
             .map_err(|e| e.to_string())?
     };
-    let Some(raw) = raw_text else {
+    let Some(raw) = raw_text.filter(|t| !t.is_empty()) else {
         return resolve_config(&json!({}));
     };
     let mut parsed: Value =
@@ -1290,6 +1293,60 @@ async fn dependency_changes(
     Ok(found)
 }
 
+/// Keys a changed locale file has and its siblings in the other languages lack.
+async fn find_locale_gaps(
+    client: &GitHubClient,
+    files: &[PrFile],
+    parity: Option<&Value>,
+    head_sha: &str,
+    cache: &mut HashMap<String, Option<String>>,
+) -> Result<Vec<LocaleGap>, String> {
+    let mut gaps = Vec::new();
+    let dir = parity.and_then(|p| p.get("dir")).and_then(Value::as_str);
+    let languages: Vec<&str> = parity
+        .and_then(|p| p.get("languages"))
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    let Some(dir) = dir.map(|d| d.trim_end_matches('/')) else {
+        return Ok(gaps);
+    };
+    for file in files {
+        let Some((lang, suffix)) = file
+            .filename
+            .strip_prefix(&format!("{dir}/"))
+            .and_then(|rest| rest.split_once('/'))
+        else {
+            continue;
+        };
+        if !languages.contains(&lang)
+            || !suffix.ends_with(".json")
+            || file.status.as_deref() == Some("removed")
+        {
+            continue;
+        }
+        for language in &languages {
+            let path = format!("{dir}/{language}/{suffix}");
+            if let Entry::Vacant(slot) = cache.entry(path) {
+                // A failed read must not look like a sibling with every key missing.
+                let read = client.file_at(slot.key(), head_sha).await;
+                slot.insert(read.map_err(|e| e.to_string())?);
+            }
+        }
+        let left = MAX_LOCALE_GAPS - gaps.len();
+        gaps.extend(locale_gaps_with_reader(
+            std::slice::from_ref(file),
+            parity,
+            left,
+            |p| cache.get(p).cloned().flatten(),
+        ));
+        if gaps.len() >= MAX_LOCALE_GAPS {
+            break;
+        }
+    }
+    Ok(gaps)
+}
+
 /// Branch, migration, overlap and CI findings, matching `collectHygiene` in `src/lib/hygiene.mjs`.
 #[allow(clippy::too_many_arguments)]
 async fn collect_hygiene(
@@ -1650,8 +1707,7 @@ pub async fn triage_pull_request(
             let tpl_text = client
                 .file_at(&tpl_path, base_sha)
                 .await
-                .ok()
-                .flatten()
+                .map_err(|e| e.to_string())?
                 .unwrap_or_default();
             serde_json::to_value(template_sections(&tpl_text)).unwrap_or_else(|_| json!([]))
         } else {
@@ -1681,33 +1737,14 @@ pub async fn triage_pull_request(
     let dependencies =
         dependency_changes(client, NPM_REGISTRY, &files, base_sha, head_sha, started_at).await?;
     let mut head_cache: HashMap<String, Option<String>> = HashMap::new();
-    // Pre-fetch locale parity sibling files if configured.
-    if let Some(lp) = effective.pointer("/language/localeParity")
-        && let Some(dir) = lp.get("dir").and_then(Value::as_str)
-    {
-        let prefix = format!("{}/", dir.trim_end_matches('/'));
-        let mut to_read = HashSet::new();
-        for f in &files {
-            if f.filename.starts_with(&prefix) && f.filename.ends_with(".json") {
-                to_read.insert(f.filename.clone());
-                if let Some(src) = lp.get("source").and_then(Value::as_str) {
-                    to_read.insert(format!("{prefix}{src}.json"));
-                }
-            }
-        }
-        for p in to_read {
-            if let std::collections::hash_map::Entry::Vacant(e) = head_cache.entry(p.clone()) {
-                let txt = client.file_at(&p, head_sha).await.ok().flatten();
-                e.insert(txt);
-            }
-        }
-    }
-    let gaps = locale_gaps_with_reader(
+    let gaps = find_locale_gaps(
+        client,
         &files,
         effective.pointer("/language/localeParity"),
-        10,
-        |p| head_cache.get(p).cloned().flatten(),
-    );
+        head_sha,
+        &mut head_cache,
+    )
+    .await?;
 
     let typos = if effective
         .pointer("/language/typos")
@@ -1736,8 +1773,7 @@ pub async fn triage_pull_request(
             .unwrap_or_default();
         let spanish = effective
             .pointer("/language/spanishRegister")
-            .and_then(Value::as_bool)
-            == Some(true);
+            .is_some_and(Value::is_object);
         let req = options.env.get("CENTINELA_REQUIRE_TYPOS").map(String::as_str) == Some("1");
         let bin = options.env.get("TYPOS_BIN").map(String::as_str);
         match find_typos(&files, &exclude, &ignore_words, spanish, bin)? {
@@ -1759,10 +1795,10 @@ pub async fn triage_pull_request(
         .and_then(Value::as_array)
         .filter(|a| !a.is_empty())
     {
-        for f in &files {
-            if f.status.as_deref() != Some("removed") && !head_cache.contains_key(&f.filename) {
-                let txt = client.file_at(&f.filename, head_sha).await.ok().flatten();
-                head_cache.insert(f.filename.clone(), txt);
+        for file in ast_grep_targets(&files, ast_rules) {
+            if let Entry::Vacant(slot) = head_cache.entry(file) {
+                let txt = client.file_at(slot.key(), head_sha).await.ok().flatten();
+                slot.insert(txt);
             }
         }
         let req = options
@@ -2128,15 +2164,6 @@ pub async fn triage_pull_request(
         return Ok(Some((findings, result)));
     }
 
-    // Re-check head SHA right before mutating GitHub state so stale results never bind to a newer push.
-    let current = client.pull(number).await.map_err(|e| e.to_string())?;
-    if current.pointer("/head/sha").and_then(Value::as_str) != Some(head_sha) {
-        log(format!(
-            "#{number} moved to a new head; leaving it to the next run"
-        ));
-        return Ok(None);
-    }
-
     let mut wanted: HashSet<String> = HashSet::new();
     wanted.insert(format!("size/{}", size.label));
     let waiting_name = config
@@ -2183,6 +2210,15 @@ pub async fn triage_pull_request(
                 }
             }
         }
+    }
+
+    // Re-check head SHA right before mutating GitHub state so stale results never bind to a newer push.
+    let current = client.pull(number).await.map_err(|e| e.to_string())?;
+    if current.pointer("/head/sha").and_then(Value::as_str) != Some(head_sha) {
+        log(format!(
+            "#{number} moved to a new head; leaving it to the next run"
+        ));
+        return Ok(None);
     }
 
     client
@@ -2582,14 +2618,7 @@ pub async fn run_ai_review(
         )
         .await
         .map_err(|e| e.to_string())?;
-        let exp_model = resolve_model_for_provider(
-            config
-                .pointer("/ai/fastModel")
-                .and_then(Value::as_str)
-                .or_else(|| config.pointer("/ai/model").and_then(Value::as_str)),
-            Some(model.provider()),
-            Some("fast"),
-        );
+        let exp_model = tier_model(config, model.provider(), "fast");
         for u in &explored.usages {
             record_usage(
                 options,
@@ -2635,18 +2664,7 @@ pub async fn run_ai_review(
 
     let mut review_result: Option<Value> = None;
     let mut review_error: Option<String> = None;
-    let mut used_model = resolve_model_for_provider(
-        if effective_tier == "fast" {
-            config
-                .pointer("/ai/fastModel")
-                .and_then(Value::as_str)
-                .or_else(|| config.pointer("/ai/model").and_then(Value::as_str))
-        } else {
-            config.pointer("/ai/model").and_then(Value::as_str)
-        },
-        Some(model.provider()),
-        Some(&effective_tier),
-    );
+    let mut used_model = tier_model(config, model.provider(), &effective_tier);
     if !prompt.too_large {
         let ask = ask_claude(model, &prompt, config, &effective_tier)
             .await
@@ -2690,15 +2708,7 @@ pub async fn run_ai_review(
                             verified.dropped
                         ));
                     }
-                    let v_model = resolve_model_for_provider(
-                        config
-                            .pointer("/ai/verifierModel")
-                            .and_then(Value::as_str)
-                            .or_else(|| config.pointer("/ai/fastModel").and_then(Value::as_str))
-                            .or_else(|| config.pointer("/ai/model").and_then(Value::as_str)),
-                        Some(model.provider()),
-                        Some("fast"),
-                    );
+                    let v_model = verifier_model(config, model.provider());
                     record_usage(
                         options,
                         &mut model_calls,
@@ -4036,7 +4046,7 @@ pub fn run_action(args: &[String]) -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    let env: HashMap<String, String> = std::env::vars().collect();
+    let env = unicode_env();
     let target = match parse_target(args, &env) {
         Ok(t) => t,
         Err(err) => {

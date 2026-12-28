@@ -237,6 +237,59 @@ fn resolve_ast_grep_binary(requested: Option<&str>) -> (Option<String>, bool) {
     (None, false)
 }
 
+fn match_rules<'a>(files: &'a [PrFile], rules: &'a [Value]) -> Vec<(&'a Value, Vec<&'a PrFile>)> {
+    let globs = |rule: &Value, key: &str| -> Vec<String> {
+        let list = rule
+            .get(key)
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten();
+        list.filter_map(Value::as_str).map(str::to_owned).collect()
+    };
+    rules
+        .iter()
+        .map(|rule| {
+            let has_paths = rule
+                .get("paths")
+                .and_then(Value::as_array)
+                .is_some_and(|a| !a.is_empty());
+            let in_paths = has_paths.then(|| GlobMatcher::new(&globs(rule, "paths")));
+            let excluded = GlobMatcher::new(&globs(rule, "exclude"));
+            let matched = files
+                .iter()
+                .filter(|f| !f.filename.is_empty() && f.status.as_deref() != Some("removed"))
+                .filter(|f| in_paths.as_ref().is_none_or(|m| m.is_match(&f.filename)))
+                .filter(|f| !excluded.is_match(&f.filename))
+                .collect();
+            (rule, matched)
+        })
+        .collect()
+}
+
+fn wanted_files<'a>(matched_by_rule: &[(&'a Value, Vec<&'a PrFile>)]) -> Vec<&'a PrFile> {
+    let mut seen = HashSet::new();
+    matched_by_rule
+        .iter()
+        .flat_map(|(_, matched)| matched.iter().copied())
+        .filter(|f| seen.insert(f.filename.as_str()))
+        .collect()
+}
+
+fn is_scannable(filename: &str) -> bool {
+    let lower = filename.to_ascii_lowercase();
+    is_safe_relative_file(filename) && lower != "sgconfig.yml" && lower != "sgconfig.yaml"
+}
+
+/// The files `find_ast_grep_findings` will read, for callers that must fetch them first.
+pub fn ast_grep_targets(files: &[PrFile], rules: &[Value]) -> Vec<String> {
+    wanted_files(&match_rules(files, rules))
+        .into_iter()
+        .filter(|f| is_scannable(&f.filename) && !added_lines(f.patch.as_deref()).is_empty())
+        .take(MAX_AST_GREP_FILES)
+        .map(|f| f.filename.clone())
+        .collect()
+}
+
 /// Runs external `ast-grep` structural rules inside an isolated temp directory with fail-visible unchecked reporting.
 pub fn find_ast_grep_findings<F>(
     files: &[PrFile],
@@ -250,60 +303,8 @@ where
     if rules.is_empty() || files.is_empty() {
         return Some(Vec::new());
     }
-    let candidates: Vec<&PrFile> = files
-        .iter()
-        .filter(|f| !f.filename.is_empty() && f.status.as_deref() != Some("removed"))
-        .collect();
-    if candidates.is_empty() {
-        return Some(Vec::new());
-    }
-
-    let matched_by_rule: Vec<(&Value, Vec<&PrFile>)> = rules
-        .iter()
-        .map(|rule| {
-            let paths = rule.get("paths").and_then(Value::as_array);
-            let in_paths = paths.filter(|a| !a.is_empty()).map(|a| {
-                let globs: Vec<String> = a
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .map(str::to_owned)
-                    .collect();
-                GlobMatcher::new(&globs)
-            });
-            let exclude_globs: Vec<String> = rule
-                .get("exclude")
-                .and_then(Value::as_array)
-                .map(|a| {
-                    a.iter()
-                        .filter_map(Value::as_str)
-                        .map(str::to_owned)
-                        .collect()
-                })
-                .unwrap_or_default();
-            let excluded = GlobMatcher::new(&exclude_globs);
-            let matched = candidates
-                .iter()
-                .copied()
-                .filter(|f| {
-                    in_paths
-                        .as_ref()
-                        .is_none_or(|m| m.is_match(&f.filename))
-                        && !excluded.is_match(&f.filename)
-                })
-                .collect();
-            (rule, matched)
-        })
-        .collect();
-
-    let mut wanted_order: Vec<&PrFile> = Vec::new();
-    let mut wanted_seen: HashSet<&str> = HashSet::new();
-    for (_, matched) in &matched_by_rule {
-        for f in matched {
-            if wanted_seen.insert(f.filename.as_str()) {
-                wanted_order.push(*f);
-            }
-        }
-    }
+    let matched_by_rule = match_rules(files, rules);
+    let wanted_order = wanted_files(&matched_by_rule);
     if wanted_order.is_empty() {
         return Some(Vec::new());
     }
@@ -345,11 +346,7 @@ where
 
     let mut checkable: Vec<(&PrFile, HashSet<usize>)> = Vec::new();
     for f in &wanted_order {
-        let lower = f.filename.to_ascii_lowercase();
-        if !is_safe_relative_file(&f.filename)
-            || lower == "sgconfig.yml"
-            || lower == "sgconfig.yaml"
-        {
+        if !is_scannable(&f.filename) {
             miss(&f.filename, &wanted_by(&f.filename));
             continue;
         }

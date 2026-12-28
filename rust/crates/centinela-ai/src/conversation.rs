@@ -3,7 +3,7 @@
 use crate::providers::{AiError, ModelClient, ModelRequest, TokenUsage, resolve_model_for_provider};
 use crate::review::{PrContext, RuleDoc, resolve_review_language};
 use centinela_core::checks::PrFile;
-use centinela_core::learnings::sanitize_prose;
+use centinela_core::learnings::escape_prose;
 use centinela_github::client::GitHubClient;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -418,7 +418,7 @@ pub async fn answer_thread(
 }
 
 pub fn render_thread_reply(result: &ThreadReplyResult, parent_fp: Option<&str>) -> String {
-    let clean = sanitize_prose(&result.reply, 1200).trim().to_owned();
+    let clean = escape_prose(&result.reply, 1200);
     let mut meta = vec![format!("outcome={}", result.outcome)];
     if let Some(fp) = parent_fp {
         meta.push(format!("fp={fp}"));
@@ -456,8 +456,9 @@ fn snippet_around(content: &str, line: Option<i64>, radius: usize) -> String {
             .collect();
     }
     let line_usize = l as usize;
-    let start = line_usize.saturating_sub(radius + 1);
-    let end = all.len().min(line_usize + radius);
+    // An outdated thread can point past the end of a file that has shrunk since.
+    let start = line_usize.saturating_sub(radius + 1).min(all.len());
+    let end = all.len().min(line_usize.saturating_add(radius));
     all[start..end]
         .iter()
         .enumerate()
@@ -672,7 +673,7 @@ pub async fn verify_open_threads(
                     {
                         let mut updated = t.clone();
                         let raw_reason = dec.get("reason").and_then(Value::as_str).unwrap_or("");
-                        updated.reason = sanitize_prose(raw_reason, 200).trim().to_owned();
+                        updated.reason = escape_prose(raw_reason, 200);
                         resolved.push(updated);
                     } else {
                         still_open.push(t.clone());

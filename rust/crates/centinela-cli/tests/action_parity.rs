@@ -3,6 +3,8 @@
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::process::{Command, Output};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use wiremock::matchers::{method, path, query_param};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
@@ -250,9 +252,8 @@ async fn the_ai_triage_label_runs_ai_and_is_removed_even_when_the_model_fails() 
     );
 }
 
-/// Triages one small PR and returns its status, comment and labels payloads.
-async fn triage_pr(ci: &str, thread_severity: &str) -> [String; 3] {
-    let srv = repo(json!({ "learnings": { "shared": "o/shared" } })).await;
+/// Pull request #7 with the given changed files and base tree, and nothing else on it.
+async fn mount_pr(srv: &MockServer, files: Value, tree: Value) {
     let pr = json!({
         "number": 7,
         "state": "open",
@@ -266,38 +267,49 @@ async fn triage_pr(ci: &str, thread_severity: &str) -> [String; 3] {
         "base": { "sha": "base1", "ref": "trunk", "repo": { "full_name": "o/r" } },
         "head": { "sha": "head1", "repo": { "full_name": "contrib/r" } }
     });
-    route(&srv, "GET", "/repos/o/r/pulls/7", 200, pr).await;
-    let permission = json!({ "permission": "read" });
-    route(
-        &srv,
-        "GET",
-        "/repos/o/r/collaborators/contrib/permission",
-        200,
-        permission,
-    )
-    .await;
     let commits =
         json!([{ "sha": "head1", "commit": { "message": "fix(core): guard null input" } }]);
-    route(&srv, "GET", "/repos/o/r/pulls/7/commits", 200, commits).await;
-    for list in ["issues/7/comments", "pulls/7/reviews", "pulls"] {
-        route(&srv, "GET", &format!("/repos/o/r/{list}"), 200, json!([])).await;
+    for (at, body) in [
+        ("pulls/7", pr),
+        (
+            "collaborators/contrib/permission",
+            json!({ "permission": "read" }),
+        ),
+        ("pulls/7/commits", commits),
+        ("pulls/7/files", files),
+        ("git/trees/base1", json!({ "tree": tree })),
+        ("issues/7/comments", json!([])),
+        ("pulls/7/reviews", json!([])),
+        ("pulls", json!([])),
+    ] {
+        route(srv, "GET", &format!("/repos/o/r/{at}"), 200, body).await;
     }
-    let files = json!([{
-        "filename": "src/util.js",
+}
+
+fn changed(filename: &str, line: &str) -> Value {
+    json!({
+        "filename": filename,
         "status": "modified",
         "additions": 1,
         "deletions": 0,
-        "patch": "@@ -1,1 +1,2 @@\n export const x = 1;\n+export const y = 2;"
-    }]);
-    route(&srv, "GET", "/repos/o/r/pulls/7/files", 200, files).await;
-    route(
-        &srv,
-        "GET",
-        "/repos/o/r/git/trees/base1",
-        200,
-        json!({ "tree": [] }),
-    )
-    .await;
+        "patch": format!("@@ -1,1 +1,2 @@\n first\n+{line}")
+    })
+}
+
+async fn comment_on(srv: &MockServer, out: &Output) -> String {
+    let sent = writes(srv).await;
+    let comment = sent
+        .iter()
+        .find(|r| r.url.path() == "/repos/o/r/issues/7/comments");
+    let request = comment.unwrap_or_else(|| panic!("no comment: {}", text(out)));
+    String::from_utf8_lossy(&request.body).into_owned()
+}
+
+/// Triages one small PR and returns its status, comment and labels payloads.
+async fn triage_pr(ci: &str, thread_severity: &str) -> [String; 3] {
+    let srv = repo(json!({ "learnings": { "shared": "o/shared" } })).await;
+    let files = json!([changed("src/util.js", "export const y = 2;")]);
+    mount_pr(&srv, files, json!([])).await;
     let shared = json!({
         "version": 1,
         "learnings": [],
@@ -411,4 +423,194 @@ async fn an_issue_conversation_reads_rules_from_the_default_branch() {
         .find(|r| r.url.path().ends_with("learnings.json"))
         .expect("learnings are read");
     assert_eq!(learnings.url.query(), Some("ref=trunk"));
+}
+
+#[tokio::test]
+async fn locale_parity_reads_the_unchanged_sibling_before_reporting_a_gap() {
+    let parity = json!({ "dir": "locales", "languages": ["en", "es"] });
+    for (sibling_status, sibling) in [
+        (200, json!({ "hello": "Hola", "bye": "Adiós" })),
+        (200, json!({ "hello": "Hola" })),
+        (502, json!({})),
+    ] {
+        let srv = repo(json!({ "language": { "localeParity": parity } })).await;
+        let files = json!([changed("locales/en/app.json", "\"bye\": \"Bye\"")]);
+        mount_pr(&srv, files, json!([])).await;
+        let contents = "/repos/o/r/contents/locales";
+        let english = json!({ "hello": "Hello", "bye": "Bye" });
+        route(
+            &srv,
+            "GET",
+            &format!("{contents}/en/app.json"),
+            200,
+            english,
+        )
+        .await;
+        let complete = sibling.get("bye").is_some();
+        let spanish = format!("{contents}/es/app.json");
+        route(&srv, "GET", &spanish, sibling_status, sibling).await;
+        let out = action(&srv, &["--pr", "7"], &[]);
+        if sibling_status != 200 {
+            assert!(!out.status.success(), "{}", text(&out));
+            assert!(writes(&srv).await.is_empty());
+            continue;
+        }
+        let comment = comment_on(&srv, &out).await;
+        assert_eq!(!comment.contains("es/app.json"), complete, "{comment}");
+    }
+}
+
+#[tokio::test]
+async fn an_unreadable_pr_template_fails_the_run_instead_of_requiring_nothing() {
+    let srv = repo(json!({ "pullRequest": { "sections": "template" } })).await;
+    let template = ".github/PULL_REQUEST_TEMPLATE.md";
+    let tree = json!([{ "type": "blob", "path": template }]);
+    mount_pr(&srv, json!([changed("src/util.js", "x();")]), tree).await;
+    let at = format!("/repos/o/r/contents/{template}");
+    route(&srv, "GET", &at, 502, json!({})).await;
+    let out = action(&srv, &["--pr", "7"], &[]);
+    assert!(!out.status.success(), "{}", text(&out));
+    assert!(writes(&srv).await.is_empty());
+}
+
+#[tokio::test]
+async fn an_empty_config_file_means_defaults() {
+    let srv = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/repos/o/r/contents/.github/centinela.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(""))
+        .mount(&srv)
+        .await;
+    route(
+        &srv,
+        "GET",
+        "/repos/o/r",
+        200,
+        json!({ "default_branch": "trunk" }),
+    )
+    .await;
+    route(&srv, "GET", "/repos/o/r/issues", 200, json!([])).await;
+    let out = action(&srv, &["--lifecycle", "--dry-run"], &[]);
+    assert!(out.status.success(), "{}", text(&out));
+}
+
+#[tokio::test]
+async fn a_push_while_labels_are_created_discards_the_stale_result() {
+    let srv = repo(json!({})).await;
+    let pushed = Arc::new(AtomicBool::new(false));
+    let on_label = pushed.clone();
+    Mock::given(method("POST"))
+        .and(path("/repos/o/r/labels"))
+        .respond_with(move |_: &Request| {
+            on_label.store(true, Ordering::SeqCst);
+            ResponseTemplate::new(201).set_body_json(json!({}))
+        })
+        .with_priority(1)
+        .mount(&srv)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/o/r/pulls/7"))
+        .respond_with(move |_: &Request| {
+            let head = if pushed.load(Ordering::SeqCst) {
+                "head2"
+            } else {
+                "head1"
+            };
+            ResponseTemplate::new(200).set_body_json(json!({
+                "number": 7, "state": "open", "title": "fix(core): guard null input", "body": "",
+                "author_association": "CONTRIBUTOR", "labels": [], "changed_files": 1, "commits": 1,
+                "user": { "login": "contrib", "type": "User" },
+                "base": { "sha": "base1", "ref": "trunk" },
+                "head": { "sha": head, "repo": { "full_name": "contrib/r" } }
+            }))
+        })
+        .with_priority(1)
+        .mount(&srv)
+        .await;
+    mount_pr(&srv, json!([changed("src/util.js", "x();")]), json!([])).await;
+    let out = action(&srv, &["--pr", "7"], &[]);
+    assert!(text(&out).contains("moved to a new head"), "{}", text(&out));
+    let sent = writes(&srv).await;
+    assert!(sent.iter().all(|r| r.url.path() == "/repos/o/r/labels"));
+}
+
+#[cfg(unix)]
+mod unix {
+    use super::*;
+    use std::os::unix::ffi::OsStringExt as _;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    fn script(name: &str, body: &str) -> PathBuf {
+        let at = std::env::temp_dir().join(format!("centinela-{name}-{}", std::process::id()));
+        std::fs::write(&at, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&at, std::fs::Permissions::from_mode(0o755)).unwrap();
+        at
+    }
+
+    #[tokio::test]
+    async fn spanish_repositories_ignore_common_spanish_words_as_typos() {
+        let typos = script(
+            "typos",
+            r#"echo '{"type":"typo","path":"./src/util.js","line_num":1,"typo":"numero","corrections":["number"]}'
+echo '{"type":"typo","path":"./src/util.js","line_num":1,"typo":"teh","corrections":["the"]}'; exit 2"#,
+        );
+        let register = json!({ "register": "usted", "paths": ["locales/**"] });
+        let srv = repo(json!({ "language": { "typos": true, "spanishRegister": register } })).await;
+        let files = json!([changed("src/util.js", "// teh numero")]);
+        mount_pr(&srv, files, json!([])).await;
+        let out = action(
+            &srv,
+            &["--pr", "7"],
+            &[("TYPOS_BIN", typos.to_str().unwrap())],
+        );
+        let _ = std::fs::remove_file(&typos);
+        let comment = comment_on(&srv, &out).await;
+        assert!(comment.contains("`teh`"), "{comment}");
+        assert!(!comment.contains("`numero`"), "{comment}");
+    }
+
+    #[tokio::test]
+    async fn an_ast_grep_rule_downloads_only_the_files_it_can_scan() {
+        let sg = script("sg", r#"[ "$1" = --version ] && echo ast-grep 1; exit 0"#);
+        let rule = json!({
+            "id": "no-foo", "language": "ts", "pattern": "foo()",
+            "message": "no foo", "severity": "suggestion", "paths": ["src/**"]
+        });
+        let srv = repo(json!({ "rules": { "astGrep": [rule] } })).await;
+        let mut files: Vec<Value> = (0..45)
+            .map(|i| changed(&format!("src/f{i}.ts"), "foo();"))
+            .collect();
+        files.extend((0..5).map(|i| changed(&format!("docs/d{i}.md"), "text")));
+        mount_pr(&srv, json!(files), json!([])).await;
+        let out = action(
+            &srv,
+            &["--pr", "7"],
+            &[("AST_GREP_BIN", sg.to_str().unwrap())],
+        );
+        let _ = std::fs::remove_file(&sg);
+        comment_on(&srv, &out).await;
+        let seen = srv.received_requests().await.unwrap();
+        let reads = |dir: &str| {
+            let prefix = format!("/repos/o/r/contents/{dir}/");
+            seen.iter()
+                .filter(|r| r.url.path().starts_with(&prefix))
+                .count()
+        };
+        assert_eq!((reads("src"), reads("docs")), (40, 0));
+    }
+
+    #[tokio::test]
+    async fn an_unrelated_non_unicode_variable_does_not_stop_the_run() {
+        let srv = repo(json!({})).await;
+        route(&srv, "GET", "/repos/o/r/issues", 200, json!([])).await;
+        let out = Command::new(env!("CARGO_BIN_EXE_centinela"))
+            .args(["action", "--lifecycle", "--dry-run"])
+            .env("GITHUB_TOKEN", "gh-tok")
+            .env("GITHUB_REPOSITORY", "o/r")
+            .env("GITHUB_API_URL", srv.uri())
+            .env("UNRELATED", std::ffi::OsString::from_vec(vec![0x66, 0xff]))
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", text(&out));
+    }
 }

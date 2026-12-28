@@ -520,3 +520,25 @@ async fn event_policy_covers_all_wiremock_contracts() {
     assert!(err_res.detail.contains("HTTP 403; reading them needs admin access"));
     assert!(err_res.detail.contains("Recent runs not checked (GitHub answered HTTP 500)"));
 }
+
+#[tokio::test]
+async fn enterprise_server_threads_use_the_graphql_endpoint_beside_rest() {
+    let srv = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/graphql"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": {
+                "repository": { "pullRequest": { "reviewThreads": { "nodes": [{
+                    "id": "T1", "isResolved": false,
+                    "root": { "nodes": [] }, "recent": { "nodes": [] }
+                }] } } },
+                "resolveReviewThread": { "thread": { "isResolved": true } }
+            }
+        })))
+        .mount(&srv)
+        .await;
+    let base = format!("{}/api/v3", srv.uri());
+    let client = GitHubClient::with_base_url("tok", "o/r", "centinela", base).unwrap();
+    assert_eq!(client.review_threads(7).await.unwrap().len(), 1);
+    assert!(client.resolve_review_thread("T1").await.unwrap());
+}

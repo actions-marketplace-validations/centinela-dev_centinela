@@ -3,7 +3,7 @@
 use crate::providers::{AiError, ModelClient, ModelRequest, TokenUsage, resolve_model_for_provider};
 use crate::review::{RuleDoc, resolve_review_language};
 use centinela_core::hash::sha256_hex;
-use centinela_core::learnings::sanitize_prose;
+use centinela_core::learnings::escape_prose;
 use centinela_github::client::GitHubClient;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -505,14 +505,12 @@ pub async fn triage_issue_with_ai(
         });
     }
     let raw = resp.first_text().unwrap_or("").trim();
-    let stripped = raw
+    let unopened = raw
         .strip_prefix("```json")
         .or_else(|| raw.strip_prefix("```"))
         .unwrap_or(raw)
-        .trim()
-        .strip_suffix("```")
-        .unwrap_or(raw)
         .trim();
+    let stripped = unopened.strip_suffix("```").unwrap_or(unopened).trim();
 
     let Ok(parsed) = serde_json::from_str::<Value>(stripped) else {
         return Ok(IssueTriageOutcome {
@@ -633,7 +631,7 @@ pub fn render_issue_ai_comment(
     let tu = es && formality == "tu";
     let mut out = vec![
         format!("{ISSUE_AI_MARKER} key={} -->", issue_ai_key(title, body)),
-        sanitize_prose(&result.summary, 900).trim().to_owned(),
+        escape_prose(&result.summary, 900),
         String::new(),
     ];
     if let Some(pr_num) = result.fixed_by_pr {
@@ -676,7 +674,7 @@ pub fn render_issue_ai_comment(
         });
         out.push(String::new());
         for q in result.questions.iter().take(3) {
-            out.push(format!("- {}", sanitize_prose(q, 240).trim()));
+            out.push(format!("- {}", escape_prose(q, 240)));
         }
         out.push(String::new());
     }
@@ -687,11 +685,7 @@ pub fn render_issue_ai_comment(
             "**Direction for a pull request**".to_owned()
         });
         out.push(String::new());
-        out.push(
-            sanitize_prose(&result.contribution_brief, 1200)
-                .trim()
-                .to_owned(),
-        );
+        out.push(escape_prose(&result.contribution_brief, 1200));
         if !result.relevant_files.is_empty() {
             let files = result
                 .relevant_files

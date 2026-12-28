@@ -148,6 +148,12 @@ impl GitHubClient {
         &self.repo
     }
 
+    /// GitHub Enterprise Server has REST at `/api/v3` and GraphQL at `/api/graphql`.
+    fn graphql_url(&self) -> String {
+        let root = self.api_base.strip_suffix("/v3").unwrap_or(&self.api_base);
+        format!("{root}/graphql")
+    }
+
     pub fn api_base(&self) -> &str {
         &self.api_base
     }
@@ -385,7 +391,7 @@ impl GitHubClient {
         let res = self
             .request(
                 Method::POST,
-                &format!("{}/graphql", self.api_base),
+                &self.graphql_url(),
                 RequestOptions {
                     body: Some(json!({
                         "query": query,
@@ -416,7 +422,7 @@ impl GitHubClient {
         let res = self
             .request(
                 Method::POST,
-                &format!("{}/graphql", self.api_base),
+                &self.graphql_url(),
                 RequestOptions {
                     body: Some(json!({
                         "query": mutation,

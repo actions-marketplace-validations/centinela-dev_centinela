@@ -8,10 +8,13 @@ use crate::budget::{
     MAX_HEADER_CHARS, MAX_RULES_CHARS, MAX_TOOL_OUTPUT_CHARS, VERIFIER_MAX_EVIDENCE_CHARS,
     VERIFIER_MAX_OUTPUT_TOKENS,
 };
-use crate::providers::{AiError, ModelClient, ModelRequest, TokenUsage, resolve_model_for_provider};
+use crate::providers::{
+    AiError, ModelClient, ModelRequest, ProviderKind, TokenUsage, resolve_model_for_provider,
+};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use centinela_core::checks::PrFile;
+use centinela_core::core::{slice_utf16, utf16_len};
 use centinela_core::glob::GlobMatcher;
 use centinela_core::hash::sha256_hex;
 use centinela_core::learnings::sanitize_prose;
@@ -1015,7 +1018,7 @@ pub fn build_prompt(input: &BuildPromptInput<'_>) -> BuiltPrompt {
         .unwrap_or(180_000) as usize;
     let effective_limit_tokens = cfg_max_in.min(input.max_input_tokens.unwrap_or(cfg_max_in));
     let limit = (effective_limit_tokens as f64 * CHARS_PER_TOKEN) as usize;
-    let mut size = SYSTEM_PROMPT.len() + head.join("\n\n").len() + tail.len();
+    let mut size = utf16_len(SYSTEM_PROMPT) + utf16_len(&head.join("\n\n")) + utf16_len(&tail);
     let cfg_max_file_tokens = input
         .config
         .pointer("/ai/maxFileTokens")
@@ -1027,24 +1030,26 @@ pub fn build_prompt(input: &BuildPromptInput<'_>) -> BuiltPrompt {
     let mut shown = Vec::new();
     for (file, text) in input.contents {
         let block = format!("<file path=\"{file}\">\n{}\n</file>", numbered_lines(text));
-        if size + block.len() > limit || block.len() > file_budget {
+        let len = utf16_len(&block);
+        if size + len > limit || len > file_budget {
             continue;
         }
-        size += block.len();
-        file_budget = file_budget.saturating_sub(block.len());
+        size += len;
+        file_budget = file_budget.saturating_sub(len);
         shown.push(block);
     }
     let mut context = Vec::new();
     for (file, text) in input.related {
         let block = format!("<file path=\"{file}\">\n{text}\n</file>");
-        if size + block.len() > limit {
+        let len = utf16_len(&block);
+        if size + len > limit {
             continue;
         }
-        size += block.len();
+        size += len;
         context.push(block);
     }
     let explored = if !input.explored_context.is_empty()
-        && size + input.explored_context.len() + 40 <= limit
+        && size + utf16_len(input.explored_context) + 40 <= limit
     {
         format!("<explored_context>\n{}\n</explored_context>", input.explored_context)
     } else {
@@ -1114,7 +1119,8 @@ pub fn build_prompt(input: &BuildPromptInput<'_>) -> BuiltPrompt {
     }
     user_parts.push(tail);
     let user = user_parts.join("\n\n");
-    let tokens = ((SYSTEM_PROMPT.len() + user.len()) as f64 / CHARS_PER_TOKEN).ceil() as usize;
+    let tokens =
+        ((utf16_len(SYSTEM_PROMPT) + utf16_len(&user)) as f64 / CHARS_PER_TOKEN).ceil() as usize;
 
     BuiltPrompt {
         system: SYSTEM_PROMPT.to_owned(),
@@ -1127,6 +1133,28 @@ pub fn build_prompt(input: &BuildPromptInput<'_>) -> BuiltPrompt {
         full_files: shown.len(),
         related_files: context.len(),
         learnings_count: input.learnings.len(),
+    }
+}
+
+fn ai_setting<'a>(config: &'a Value, key: &str) -> Option<&'a str> {
+    config
+        .pointer(&format!("/ai/{key}"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+}
+
+/// The model a review call of this tier uses, so its cost is recorded under the same name.
+pub fn tier_model(config: &Value, provider: ProviderKind, tier: &str) -> String {
+    let fast = ai_setting(config, "fastModel").filter(|_| tier == "fast");
+    let requested = fast.or_else(|| ai_setting(config, "model"));
+    resolve_model_for_provider(requested, Some(provider), Some(tier))
+}
+
+/// The model the finding verifier uses.
+pub fn verifier_model(config: &Value, provider: ProviderKind) -> String {
+    match ai_setting(config, "verifierModel") {
+        Some(own) => resolve_model_for_provider(Some(own), Some(provider), Some("fast")),
+        None => tier_model(config, provider, "fast"),
     }
 }
 
@@ -1145,8 +1173,8 @@ pub async fn load_project_rules(
         let Ok(Some(text)) = client.file_at(file, git_ref).await else {
             continue;
         };
-        let clipped: String = text.chars().take(left).collect();
-        left = left.saturating_sub(clipped.len());
+        let clipped = slice_utf16(&text, left).to_owned();
+        left = left.saturating_sub(utf16_len(&clipped));
         rules.push(RuleDoc {
             file: file.clone(),
             text: clipped,
@@ -1172,10 +1200,11 @@ pub async fn load_file_contents(
         let Ok(Some(text)) = client.file_at(&f.filename, head_ref).await else {
             continue;
         };
-        if text.len() > MAX_FILE_CHARS || text.len() > left {
+        let len = utf16_len(&text);
+        if len > MAX_FILE_CHARS || len > left {
             continue;
         }
-        left = left.saturating_sub(text.len());
+        left = left.saturating_sub(len);
         contents.insert(f.filename.clone(), text);
     }
     contents
@@ -1222,10 +1251,11 @@ pub async fn load_related_files(
         let Ok(Some(text)) = client.file_at(&file, head_ref).await else {
             continue;
         };
-        if text.len() > 30_000 || text.len() > left {
+        let len = utf16_len(&text);
+        if len > 30_000 || len > left {
             continue;
         }
-        left = left.saturating_sub(text.len());
+        left = left.saturating_sub(len);
         related.insert(file, text);
     }
     related
@@ -1496,12 +1526,7 @@ pub async fn explore_context(
         });
     }
 
-    let requested = config
-        .pointer("/ai/fastModel")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .or_else(|| config.pointer("/ai/model").and_then(Value::as_str));
-    let explore_model = resolve_model_for_provider(requested, Some(model.provider()), Some("fast"));
+    let explore_model = tier_model(config, model.provider(), "fast");
 
     let clipped_user: String = prompt.user.chars().take(EXPLORE_MAX_PROMPT_CHARS).collect();
     let explore_payload = format!(
@@ -1510,7 +1535,7 @@ pub async fn explore_context(
     let can_cache = max_steps > 1
         && config.pointer("/ai/promptCaching").and_then(Value::as_bool) != Some(false)
         && model.capabilities().supports_caching
-        && explore_payload.len() >= MIN_CACHE_CHARS_FAST;
+        && utf16_len(&explore_payload) >= MIN_CACHE_CHARS_FAST;
     let first_content = if can_cache {
         json!([{
             "type": "text",
@@ -1702,14 +1727,14 @@ fn build_verifier_evidence(
         }
         parts.push("</file_evidence>".to_owned());
         let block = parts.join("\n");
-        if used + block.len() > max_chars && !blocks.is_empty() {
+        if used + utf16_len(&block) > max_chars && !blocks.is_empty() {
             break;
         }
         let clipped: String = block
             .chars()
             .take(max_chars.saturating_sub(used).max(500))
             .collect();
-        used += clipped.len();
+        used += utf16_len(&clipped);
         blocks.push(clipped);
     }
 
@@ -1729,7 +1754,7 @@ fn build_verifier_evidence(
             .take(3000.min(max_chars.saturating_sub(used)))
             .collect();
         if !compact.is_empty() {
-            used += compact.len();
+            used += utf16_len(&compact);
             blocks.push(format!("<project_rules>\n{compact}\n</project_rules>"));
         }
     }
@@ -1739,7 +1764,7 @@ fn build_verifier_evidence(
             .take(2500.min(max_chars.saturating_sub(used)))
             .collect();
         if !compact.is_empty() {
-            used += compact.len();
+            used += utf16_len(&compact);
             blocks.push(format!("<explored_context>\n{compact}\n</explored_context>"));
         }
     }
@@ -1796,18 +1821,7 @@ pub async fn verify_findings(
             usage: TokenUsage::default(),
         });
     }
-    let requested = config
-        .pointer("/ai/verifierModel")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            config
-                .pointer("/ai/fastModel")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-        })
-        .or_else(|| config.pointer("/ai/model").and_then(Value::as_str));
-    let verifier_model = resolve_model_for_provider(requested, Some(model.provider()), Some("fast"));
+    let verifier_model = verifier_model(config, model.provider());
 
     let indexed: Vec<Value> = findings
         .iter()
@@ -1831,7 +1845,7 @@ pub async fn verify_findings(
         .unwrap_or(180_000) as usize;
     let provider_max = cfg_max_in.min(model.capabilities().max_input_tokens);
     let max_evidence = ((provider_max as f64 * CHARS_PER_TOKEN) as usize)
-        .saturating_sub(VERIFIER_SYSTEM.len() + candidates_json.len() + 1_200)
+        .saturating_sub(utf16_len(VERIFIER_SYSTEM) + utf16_len(&candidates_json) + 1_200)
         .clamp(1_500, VERIFIER_MAX_EVIDENCE_CHARS);
 
     let slim = if !files.is_empty() || !contents.is_empty() {
@@ -1919,16 +1933,7 @@ pub async fn count_prompt_tokens(
     config: &Value,
     tier: &str,
 ) -> Result<Option<u64>, AiError> {
-    let requested = if tier == "fast" {
-        config
-            .pointer("/ai/fastModel")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .or_else(|| config.pointer("/ai/model").and_then(Value::as_str))
-    } else {
-        config.pointer("/ai/model").and_then(Value::as_str)
-    };
-    let chosen = resolve_model_for_provider(requested, Some(model.provider()), Some(tier));
+    let chosen = tier_model(config, model.provider(), tier);
     model
         .count_tokens(
             &chosen,
@@ -1945,16 +1950,7 @@ pub async fn ask_claude(
     config: &Value,
     tier: &str,
 ) -> Result<AskOutcome, AiError> {
-    let requested = if tier == "fast" {
-        config
-            .pointer("/ai/fastModel")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .or_else(|| config.pointer("/ai/model").and_then(Value::as_str))
-    } else {
-        config.pointer("/ai/model").and_then(Value::as_str)
-    };
-    let chosen_model = resolve_model_for_provider(requested, Some(model.provider()), Some(tier));
+    let chosen_model = tier_model(config, model.provider(), tier);
     let chosen_effort = if tier == "fast" {
         config
             .pointer("/ai/fastEffort")
@@ -1975,7 +1971,7 @@ pub async fn ask_claude(
     let cache_static = config.pointer("/ai/promptCaching").and_then(Value::as_bool) != Some(false)
         && model.capabilities().supports_caching
         && !prompt.static_context.is_empty()
-        && prompt.system.len() + prompt.static_context.len() >= min_static;
+        && utf16_len(&prompt.system) + utf16_len(&prompt.static_context) >= min_static;
 
     let user_content = if cache_static {
         json!([

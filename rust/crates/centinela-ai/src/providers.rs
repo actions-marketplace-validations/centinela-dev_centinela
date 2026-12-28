@@ -173,7 +173,10 @@ impl ProviderEnv {
     }
 
     pub fn from_process_env() -> Self {
-        let map: HashMap<String, String> = std::env::vars().collect();
+        // `vars()` panics when any variable is not valid Unicode, even an unused one.
+        let map: HashMap<String, String> = std::env::vars_os()
+            .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+            .collect();
         Self::from_map(&map)
     }
 
@@ -666,22 +669,24 @@ async fn parse_anthropic_sse_response(resp: reqwest::Response) -> Result<ModelRe
     }
 
     let mut acc = SseAccumulator::new();
-    let mut buffer = String::new();
+    // Raw bytes, because a chunk can end inside a character. JSON never holds a bare CR,
+    // so dropping them all also handles a CRLF split between two chunks.
+    let mut buffer: Vec<u8> = Vec::new();
     let mut stream = resp.bytes_stream();
     while let Some(chunk) = stream.next().await {
         let bytes = chunk.map_err(|e| AiError::Transport(e.to_string()))?;
-        let text = String::from_utf8_lossy(&bytes).replace("\r\n", "\n");
-        buffer.push_str(&text);
-        while let Some(pos) = buffer.find("\n\n") {
-            let part = buffer[..pos].to_owned();
-            buffer.drain(..pos + 2);
+        buffer.extend(bytes.iter().filter(|b| **b != b'\r'));
+        while let Some(pos) = buffer.windows(2).position(|w| w == b"\n\n") {
+            let event: Vec<u8> = buffer.drain(..pos + 2).collect();
+            let part = String::from_utf8_lossy(&event);
             if !part.trim().is_empty() {
-                acc.handle_event(&part)?;
+                acc.handle_event(part.trim_end_matches('\n'))?;
             }
         }
     }
-    if !buffer.trim().is_empty() {
-        acc.handle_event(&buffer)?;
+    let rest = String::from_utf8_lossy(&buffer);
+    if !rest.trim().is_empty() {
+        acc.handle_event(&rest)?;
     }
     Ok(acc.finish())
 }
