@@ -1,0 +1,37 @@
+{
+  "name": "@centinela/contracts",
+  "version": "1.16.3",
+  "description": "Metadata-only run-event contracts, JSON schemas, and cost-summary helpers shared by Centinela clients and servers.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/centinela-dev/centinela.git",
+    "directory": "packages/contracts"
+  },
+  "homepage": "https://github.com/centinela-dev/centinela#readme",
+  "exports": {
+    ".": {
+      "types": "./src/index.d.ts",
+      "default": "./src/index.mjs"
+    },
+    "./run-event": {
+      "types": "./src/index.d.ts",
+      "default": "./src/run-event.mjs"
+    },
+    "./pricing": "./src/pricing.mjs",
+    "./schema/centinela.schema.json": "./schema/centinela.schema.json",
+    "./schema/run-event.schema.json": "./schema/run-event.schema.json",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "schema/",
+    "src/"
+  ],
+  "engines": {
+    "node": ">=26.13.1"
+  },
+  "scripts": {
+    "test": "node --test test/"
+  }
+}
