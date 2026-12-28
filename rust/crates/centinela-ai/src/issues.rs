@@ -3,7 +3,7 @@
 use crate::providers::{AiError, ModelClient, ModelRequest, TokenUsage, resolve_model_for_provider};
 use crate::review::{RuleDoc, resolve_review_language};
 use centinela_core::hash::sha256_hex;
-use centinela_core::learnings::escape_prose;
+use centinela_core::learnings::{escape_prose, inline_code};
 use centinela_github::client::GitHubClient;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -694,7 +694,8 @@ pub fn render_issue_ai_comment(
                 .relevant_files
                 .iter()
                 .take(6)
-                .map(|f| format!("`{}`", f.replace('`', "'")))
+                .map(|f| inline_code(f, 200))
+                .filter(|f| !f.is_empty())
                 .collect::<Vec<_>>()
                 .join(", ");
             out.push(String::new());

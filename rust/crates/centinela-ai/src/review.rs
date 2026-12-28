@@ -17,7 +17,7 @@ use centinela_core::checks::PrFile;
 use centinela_core::core::{slice_utf16, utf16_len};
 use centinela_core::glob::GlobMatcher;
 use centinela_core::hash::sha256_hex;
-use centinela_core::learnings::sanitize_prose;
+use centinela_core::learnings::{inline_code, sanitize_prose};
 use centinela_core::walkthrough::{
     AgentPromptFinding, BudgetSection, MAX_COMMENT_CHARS, build_agent_prompt,
     enforce_comment_budget,
@@ -2061,11 +2061,10 @@ fn clean_text(text: &str, max: usize) -> String {
 }
 
 fn code_ref(f: &AiFinding) -> String {
-    let escaped = f.file.replace('`', "'");
     if f.line > 0 {
-        format!("`{escaped}:{}`", f.line)
+        inline_code(&format!("{}:{}", f.file, f.line), usize::MAX)
     } else {
-        format!("`{escaped}`")
+        inline_code(&f.file, usize::MAX)
     }
 }
 

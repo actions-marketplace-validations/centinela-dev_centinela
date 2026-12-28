@@ -1,5 +1,5 @@
 import path from 'node:path';
-import { matcher, sanitizeProse, sha256 } from './core.mjs';
+import { inlineCode, matcher, sanitizeProse, sha256 } from './core.mjs';
 import {
   createFetchProvider,
   estimateCostUsd,
@@ -1402,7 +1402,7 @@ export async function askClaude({ model, prompt, config, tier = 'deep' }) {
 // Code spans stay literal, since GitHub never renders HTML inside them.
 const clean = (text, max = 700) => sanitizeProse(text, max);
 
-const codeRef = f => `\`${f.file.replace(/`/g, "'")}${f.line > 0 ? `:${f.line}` : ''}\``;
+const codeRef = f => inlineCode(`${f.file}${f.line > 0 ? `:${f.line}` : ''}`, Infinity);
 
 /** Findings kept only when they point at a file this pull request changes. */
 export function validFindings(result, files) {

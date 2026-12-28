@@ -4665,6 +4665,8 @@ test('model text never shows a live image in any comment, and real code spans ke
     'www.e.test/` ![x](u) `',
     '[l](/`) ![x](u) `',
     '[l](/u "`") ![x](u) `',
+    '[l](/u "a\\" `") ![x](u) `',
+    '](www.e.test/)` ![x](u) `',
     `${long}![x](u)${long}`,
   ]) {
     const issue = renderIssueAiComment({
@@ -4680,4 +4682,51 @@ test('model text never shows a live image in any comment, and real code spans ke
   assert.ok(learning(code).includes(code));
   assert.ok(review(code).includes(code));
   assert.ok(review(code).includes('**a \\` b**'), 'an unpaired backtick cannot pair with the next field');
+
+  for (const [text, expected] of [
+    ['a `x\r\r![x](u) y` b', 'a `x ![x](u) y` b'],
+    ['www.e.test/\f` ![x](u) `', 'www.e.test/ ` ![x](u) `'],
+    ['www.e.test/\v` ![x](u) `', 'www.e.test/ ` ![x](u) `'],
+    ['&#64;x &#x40;x &commat;x @&#111;x', '&amp;#64;x &amp;#x40;x &amp;commat;x @&amp;#111;x'],
+    ...[
+      'See [docs](https://e.test/a) (or run `npm i @scope/pkg`) and `a <b> c`.',
+      "See [docs](https://e.test/a_(b)) 'or `<b>`' and \"`@x`\".",
+      'See [docs](https://e.test/a "the title") `<b>` and https://e.test/b (`@x`).',
+      'R&D, a && b, `&lt;` and /?a=1&b=2.',
+    ].map(text => [text, text]),
+  ]) {
+    assert.ok(learning(text).endsWith(`: ${expected}`), learning(text));
+    assert.ok(review(text).includes(` ${expected}\n`), review(text));
+  }
+});
+
+test('an untrusted file name never leaves its code span in a comment', () => {
+  const file = 'a.js\n\n![x](u) `@org/team`\n\nb';
+  const issue = renderIssueAiComment({
+    issue: { title: 't', body: 'b' },
+    result: { summary: 's', contributionBrief: 'c', relevantFiles: [file, ' ', `${'`'.repeat(90)}x`] },
+  });
+  const listed = `Key files: \`\`a.js  ![x](u) \`@org/team\`  b\`\`, \`${"'".repeat(90)}x\`\n`;
+  assert.ok(issue.includes(listed), issue);
+  const finding = { file, line: 3, category: 'memory', severity: 'suggestion', title: 't', detail: 'd' };
+  const review = renderAiComment({
+    head: 'abc1234',
+    language: 'en',
+    model: 'm',
+    files: [file],
+    outcome: { result: { findings: [finding] } },
+  });
+  assert.ok(review.includes('- ``a.js  ![x](u) `@org/team`  b:3`` '), review);
+  const status = renderComment({
+    kind: 'pr',
+    repo: 'o/r',
+    config: defaults,
+    author: 'dev',
+    findings: [],
+    language: 'en',
+    key: 'k1',
+    rulesVersion: '12345678',
+    threadProgress: { ownOpen: [{ path: file, line: 3, url: 'https://github.com/o/r/pull/1#r1' }] },
+  });
+  assert.ok(status.includes('[``a.js  ![x](u) `@org/team`  b:3``](https://github.com/o/r/pull/1#r1)'), status);
 });

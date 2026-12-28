@@ -907,6 +907,10 @@ export function buildParityCases() {
       '[l](/u "`") ![a](u) `',
       `${'`'.repeat(81)}![a](u)${'`'.repeat(81)}`,
       'lone ` tick <b> @x\n  next line',
+      'a `x\r\r![a](u)` b \v`c`\f www.e.test/\f` ![b](u) `\0\u0085',
+      '&#64;x &#X40;x &commat;x @&#111;x &bad &#; R&D `&amp;`',
+      'See [d](https://e.test/a) (or `npm i @s/p`), [e](u "t") `<b>` and [f](g(h) \'`\') `<i>`',
+      '\uFEFF\u0085 text \u2028`![a](u)`\u0085',
     ].map(text => ({
       name: `sanitize_prose: ${JSON.stringify(text.slice(0, 40))}`,
       op: 'sanitize_prose',
@@ -1118,7 +1122,10 @@ export function buildParityCases() {
         threadProgress: {
           sha: 'abc1234',
           resolvedNow: [{}],
-          ownOpen: [{ path: 'src/a.ts', line: 12, url: 'https://github.com/acme/app/pull/1#r1', isOutdated: false }],
+          ownOpen: [
+            { path: 'src/a.ts', line: 12, url: 'https://github.com/acme/app/pull/1#r1', isOutdated: false },
+            { path: 'b.ts\n\n![x](u) `@org`', line: 1, url: null, isOutdated: false },
+          ],
           otherOpen: [{ path: 'src/b.ts', line: 3, isOutdated: true }],
         },
         walkthrough: { markdown: '<details><summary>Walkthrough</summary></details>' },

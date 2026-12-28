@@ -1,5 +1,5 @@
 import { linkFor } from './config.mjs';
-import { detectLanguage, markerFor } from './core.mjs';
+import { detectLanguage, inlineCode, markerFor } from './core.mjs';
 import { packName } from './packs.mjs';
 import { enforceCommentBudget, MAX_COMMENT_CHARS } from './walkthrough.mjs';
 
@@ -640,8 +640,8 @@ export function renderComment({
       const refs = threadProgress.ownOpen
         .slice(0, 5)
         .map(t => {
-          const label = t.line ? `${t.path}:${t.line}` : t.path;
-          return t.url ? `[\`${label}\`](${t.url})` : `\`${label}\``;
+          const label = inlineCode(t.line ? `${t.path}:${t.line}` : t.path, Infinity);
+          return t.url ? `[${label}](${t.url})` : label;
         })
         .join(', ');
       const extra =

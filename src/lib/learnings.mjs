@@ -1,4 +1,12 @@
-import { escapeGlob, highestSeverity, matcher, regexRisk, sanitizeProse, sha256 } from './core.mjs';
+import {
+  escapeGlob,
+  highestSeverity,
+  inlineCode,
+  matcher,
+  regexRisk,
+  sanitizeProse,
+  sha256,
+} from './core.mjs';
 import { parseRemoteRef } from './config.mjs';
 
 export const EMPTY_LEARNINGS = {
@@ -394,17 +402,6 @@ function sanitizeXmlText(value = '', max = 8_000) {
     .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, '')
     .replace(PROMPT_XML_TAGS, '[redacted-tag]')
     .slice(0, max);
-}
-
-/** Wraps text in an inline code span whose fence is longer than any backtick run inside it. */
-function inlineCode(text = '', max = 200) {
-  const clean = String(text ?? '')
-    .replace(/[\x00-\x1f\x7f]/g, ' ')
-    .slice(0, max)
-    .trim();
-  const fence = '`'.repeat(Math.max(0, ...[...clean.matchAll(/`+/g)].map(m => m[0].length)) + 1);
-  const pad = clean.startsWith('`') || clean.endsWith('`') ? ' ' : '';
-  return `${fence}${pad}${clean}${pad}${fence}`;
 }
 
 function safeJsonFence(value) {

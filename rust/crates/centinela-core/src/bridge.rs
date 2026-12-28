@@ -19,7 +19,7 @@ use crate::hygiene::{
 };
 use crate::language::detect_language;
 use crate::learnings::{
-    apply_suppressions, classify_scope, detect_regression_pulls, escape_prose,
+    apply_suppressions, classify_scope, detect_regression_pulls, escape_prose, inline_code,
     merge_learning_layers, parse_learnings_doc, parse_regression_pull, plan_learning_updates,
     render_learn_command_reply, render_learning_pr_body, sanitize_prose, sanitize_shared_candidate,
     select_learnings_for_files, validate_regression_candidates,
@@ -290,6 +290,7 @@ fn eval_fixture_case(entry: &Value) -> Result<Value, String> {
         let text = entry.get("text").and_then(Value::as_str).unwrap_or("");
         add_found(format!("line:{}", sanitize_prose(text, 700)));
         add_found(format!("comment:{}", escape_prose(text, 700)));
+        add_found(format!("code:{}", inline_code(text, 200)));
     } else {
         let files: Vec<PrFile> = entry
             .get("files")

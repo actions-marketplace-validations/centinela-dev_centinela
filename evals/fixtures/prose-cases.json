@@ -22,5 +22,46 @@
         "comment:Use `![x](https://e.test/a.png)` or ``<td> ` @x``."
       ]
     }
+  },
+  {
+    "id": "prose-control-characters-become-spaces",
+    "kind": "prose",
+    "text": "a `x\r\r![x](u) y` b\f`c`",
+    "expect": {
+      "mustFind": [
+        "line:a `x ![x](u) y` b `c`"
+      ]
+    }
+  },
+  {
+    "id": "prose-character-references-escaped",
+    "kind": "prose",
+    "text": "&#64;org &#x40;org &commat;org @&#111;rg `&lt;`",
+    "expect": {
+      "mustFind": [
+        "line:&amp;#64;org &amp;#x40;org &amp;commat;org @&amp;#111;rg `&lt;`",
+        "comment:&amp;#64;org &amp;#x40;org &amp;commat;org @&amp;#111;rg `&amp;lt;`"
+      ]
+    }
+  },
+  {
+    "id": "prose-after-a-closed-link-unchanged",
+    "kind": "prose",
+    "text": "See [docs](https://e.test/a) (or run `npm i @scope/pkg`) and `a <b> c`; R&D, a && b.",
+    "expect": {
+      "mustFind": [
+        "line:See [docs](https://e.test/a) (or run `npm i @scope/pkg`) and `a <b> c`; R&D, a && b."
+      ]
+    }
+  },
+  {
+    "id": "prose-file-name-stays-in-one-code-span",
+    "kind": "prose",
+    "text": "a.js\n\n![x](u) `@org`\n\n",
+    "expect": {
+      "mustFind": [
+        "code:`` a.js  ![x](u) `@org` ``"
+      ]
+    }
   }
 ]

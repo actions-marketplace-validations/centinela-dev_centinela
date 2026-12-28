@@ -1,4 +1,4 @@
-import { escapeProse, sha256 } from './core.mjs';
+import { escapeProse, inlineCode, sha256 } from './core.mjs';
 import { resolveReviewLanguage } from './ai.mjs';
 
 export const ISSUE_AI_MARKER = '<!-- centinela-issue-ai';
@@ -326,7 +326,8 @@ export function renderIssueAiComment({
     if (result.relevantFiles?.length) {
       const files = result.relevantFiles
         .slice(0, 6)
-        .map(f => `\`${f.replace(/`/g, "'")}\``)
+        .map(f => inlineCode(f))
+        .filter(Boolean)
         .join(', ');
       out.push('', es ? `Archivos clave: ${files}` : `Key files: ${files}`);
     }

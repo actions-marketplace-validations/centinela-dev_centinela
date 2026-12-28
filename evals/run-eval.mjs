@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { askClaude, buildPrompt, createModel, validFindings } from '../src/lib/ai.mjs';
 import { checkIssue, checkPullRequest } from '../src/lib/checks.mjs';
 import { parseConfig, resolveConfig } from '../src/lib/config.mjs';
-import { escapeProse, sanitizeProse } from '../src/lib/core.mjs';
+import { escapeProse, inlineCode, sanitizeProse } from '../src/lib/core.mjs';
 import { checkBranchState, checkCiFailures, checkMigrationCollisions, checkPrOverlap } from '../src/lib/hygiene.mjs';
 import { applySuppressions, detectRegressionPulls, planLearningUpdates } from '../src/lib/learnings.mjs';
 import { applyStack } from '../src/lib/packs.mjs';
@@ -92,6 +92,7 @@ export function evaluateCase(entry) {
     actual = [
       { id: `line:${sanitizeProse(entry.text, 700)}` },
       { id: `comment:${escapeProse(entry.text, 700)}` },
+      { id: `code:${inlineCode(entry.text)}` },
     ];
   } else {
     const raw = [

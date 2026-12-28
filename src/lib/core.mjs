@@ -551,51 +551,91 @@ export function detectLanguage(...texts) {
   return es > en ? 'es' : 'en';
 }
 
-// The whole run of `!`: removing only one would turn `!![` into a live image.
 const neutralize = text =>
   text
+    // GitHub decodes character references before it links mentions.
+    .replace(/&(?=(?:#\d+|#x[\da-f]+|[a-z][a-z\d]*);)/gi, '&amp;')
     .replace(/@(?=\w)/g, '@\u200b')
+    // The whole run of `!`: removing only one would turn `!![` into a live image.
     .replace(/!+\[/g, '[')
     .replace(/</g, '&lt;');
 
 /** Escapes model prose for a comment, code spans included, and keeps its line breaks. */
 export const escapeProse = (text, max) => neutralize(String(text ?? '').slice(0, max)).trim();
 
-// GitHub reads a backtick after a backslash, in a bare URL or in a link target as text, not code.
-const BACKTICKS_OR_TEXT =
-  /`+|\\[\\`]|(?:(?:https?:\/\/|ftp:\/\/|www\.)[^ \t-\r]*)?\]\([ \t-\r]*[^ \t-\r]*(?:[ \t-\r]+["'(][\s\S]*)?|(?:https?:\/\/|ftp:\/\/|www\.)[^ \t-\r]*/gi;
 const MAX_BACKTICK_RUN = 80; // GitHub never opens a code span with a longer run.
+
+/** Wraps untrusted text in a one-line code span that nothing inside it can close. */
+export function inlineCode(text, max = 200) {
+  const clean = String(text ?? '')
+    .replace(/[\x00-\x1f\x7f]/g, ' ')
+    .slice(0, max)
+    .trim();
+  if (!clean) return '';
+  const longest = Math.max(0, ...(clean.match(/`+/g) ?? []).map(run => run.length));
+  if (longest >= MAX_BACKTICK_RUN) return `\`${clean.replace(/`/g, "'")}\``;
+  const fence = '`'.repeat(longest + 1);
+  const pad = clean.startsWith('`') || clean.endsWith('`') ? ' ' : '';
+  return `${fence}${pad}${clean}${pad}${fence}`;
+}
+
+const blankAt = (text, from) => {
+  const at = text.slice(from).search(/[ \t]/);
+  return at < 0 ? text.length : from + at;
+};
+
+/** Where a link target that starts after `](` ends, title included. */
+function linkTargetEnd(text, start) {
+  const skipBlanks = from => {
+    while (text[from] === ' ' || text[from] === '\t') from++;
+    return from;
+  };
+  let i = skipBlanks(start);
+  const blank = blankAt(text, i);
+  for (let depth = 0; i < blank; i++) {
+    if (text[i] === '\\' && i + 1 < blank) i++;
+    else if (text[i] === '(') depth++;
+    else if (text[i] === ')' && depth-- === 0) return i + 1;
+  }
+  i = skipBlanks(blank);
+  const quote = { '"': '"', "'": "'", '(': ')' }[text[i]];
+  let end = i;
+  for (let at = i; quote && (at = text.indexOf(quote, at + 1)) > 0; ) {
+    end = at + 1;
+    if (text[at - 1] !== '\\') break;
+  }
+  return end;
+}
 
 /** Flattens model prose to one line and neutralizes mentions, images and HTML outside code spans. */
 export function sanitizeProse(text, max) {
   const flat = String(text ?? '')
     .slice(0, max)
-    .replace(/\s*\n\s*/g, ' ');
+    .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, ' ')
+    .replace(/[ \t]*[\r\n][ \t\r\n]*/g, ' ');
+  const tokens = /`+|\\[\\`]|\]\(|(?:https?|ftp):\/\/|www\./gi;
   let out = '';
   let from = 0;
-  while (from < flat.length) {
-    BACKTICKS_OR_TEXT.lastIndex = from;
-    const match = BACKTICKS_OR_TEXT.exec(flat);
-    if (!match) break;
+  // GitHub reads a backtick in a bare URL or a link target as text, not code.
+  let targetEnd = 0;
+  for (let match; (match = tokens.exec(flat)); ) {
     const token = match[0];
-    const end = match.index + token.length;
+    const end = tokens.lastIndex;
+    if (token === '](') targetEnd = Math.max(targetEnd, linkTargetEnd(flat, end));
+    else if (/^\w/.test(token)) targetEnd = Math.max(targetEnd, blankAt(flat, end));
+    if (!token.startsWith('`')) continue;
     out += neutralize(flat.slice(from, match.index));
     from = end;
-    if (token.startsWith('\\')) {
-      out += token;
-      continue;
+    if (match.index >= targetEnd && token.length <= MAX_BACKTICK_RUN) {
+      for (const run of flat.slice(end).matchAll(/`+/g)) {
+        if (run[0].length !== token.length) continue;
+        from = end + run.index + token.length;
+        break;
+      }
     }
-    const close =
-      token.startsWith('`') && token.length <= MAX_BACKTICK_RUN
-        ? [...flat.slice(end).matchAll(/`+/g)].find(run => run[0].length === token.length)
-        : null;
-    if (close) {
-      from = end + close.index + token.length;
-      out += flat.slice(match.index, from);
-    } else {
-      // Escaped, so it cannot pair with a backtick in the text rendered next to it.
-      out += neutralize(token).replace(/\\*`/g, '\\`');
-    }
+    // Without a pair it is escaped, so it cannot pair with a backtick in the text next to it.
+    out += from > end ? flat.slice(match.index, from) : token.replace(/`/g, '\\`');
+    tokens.lastIndex = from;
   }
   return (out + neutralize(flat.slice(from))).trim();
 }

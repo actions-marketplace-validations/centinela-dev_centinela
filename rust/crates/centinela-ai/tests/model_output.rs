@@ -6,7 +6,8 @@ use centinela_ai::conversation::{
 use centinela_ai::issues::{IssueTriageResult, render_issue_ai_comment, triage_issue_with_ai};
 use centinela_ai::providers::{ModelAuth, ModelClient, ModelRequest, ProviderEnv, ProviderKind};
 use centinela_ai::review::{
-    BuildPromptInput, PrContext, build_prompt, load_file_contents, tier_model, verifier_model,
+    BuildPromptInput, PrContext, RenderAiCommentInput, build_prompt, load_file_contents,
+    render_ai_comment, tier_model, verifier_model,
 };
 use centinela_core::checks::PrFile;
 use centinela_core::config::resolve_config;
@@ -110,11 +111,14 @@ fn replies_and_issue_comments_escape_everything_and_keep_their_lines() {
         close_if_fixed: false,
         needs_clarification: true,
         questions: vec![payload.to_owned()],
-        relevant_files: Vec::new(),
+        relevant_files: vec!["a.js\n\n<img src=x> `b".to_owned()],
         contribution_brief: text.clone(),
         summary: text,
     };
     let comment = render_issue_ai_comment("t", "b", &issue, false, "en", "usted");
+    let listed = "Key files: ``a.js  <img src=x> `b``";
+    assert!(comment.contains(listed), "{comment}");
+    let comment = comment.replace(listed, "");
     for (out, copies) in [(render_thread_reply(&reply, None), 1), (comment, 3)] {
         assert!(!out.contains("!["), "{out}");
         assert!(!out.contains("<img"), "{out}");
@@ -275,4 +279,37 @@ fn provider_settings_ignore_variables_that_are_not_unicode() {
         .status()
         .unwrap();
     assert!(status.success());
+}
+
+#[test]
+fn a_changed_file_name_stays_in_its_code_span() {
+    let file = "a.js\n\n![x](u) `@org`";
+    let rendered = render_ai_comment(&RenderAiCommentInput {
+        head: "abcdef1",
+        language: "en",
+        model: "m",
+        too_large: false,
+        error: None,
+        result: Some(&json!({ "findings": [{
+            "file": file, "line": 3, "category": "memory", "severity": "suggestion",
+            "title": "t", "detail": "d"
+        }] })),
+        files: &[file.to_owned()],
+        blobs: None,
+        run_timestamps: &[],
+        tokens: 0,
+        inline: &[],
+        findings_marker: None,
+        formality: "usted",
+        profile: "assertive",
+        linked_issues: &[],
+        show_agent_prompt: false,
+        cost: None,
+        cost_usd: None,
+        show_cost: false,
+    });
+    assert!(
+        rendered.contains("- ``a.js  ![x](u) `@org`:3`` "),
+        "{rendered}"
+    );
 }
