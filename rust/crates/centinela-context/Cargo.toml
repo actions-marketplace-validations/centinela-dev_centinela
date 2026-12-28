@@ -1,0 +1,16 @@
+[package]
+name = "centinela-context"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Embedded tree-sitter symbol and caller/callee context graph for Centinela"
+
+[dependencies]
+serde.workspace = true
+tree-sitter.workspace = true
+tree-sitter-go.workspace = true
+tree-sitter-javascript.workspace = true
+tree-sitter-python.workspace = true
+tree-sitter-rust.workspace = true
+tree-sitter-typescript.workspace = true
