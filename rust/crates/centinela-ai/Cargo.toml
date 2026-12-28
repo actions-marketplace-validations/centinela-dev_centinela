@@ -8,7 +8,5 @@ description = "Multi-provider LLM pricing, budgets, and adapters for Centinela"
 
 [dependencies]
 centinela-core = { path = "../centinela-core" }
-regex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-thiserror.workspace = true

@@ -3,8 +3,24 @@
 //! No ambient filesystem, network, process, or environment I/O is permitted in this crate.
 
 pub mod bridge;
+pub mod checks;
+pub mod config;
+pub mod core;
+pub mod glob;
 pub mod hash;
+pub mod hygiene;
 pub mod language;
+pub mod learnings;
+pub mod packs;
+pub mod pricing;
+pub mod regex_risk;
+pub mod render;
+pub mod run_event;
+pub mod secrets;
+pub mod template;
+pub mod time_util;
+pub mod walkthrough;
+pub mod workflows;
 
 use thiserror::Error;
 
