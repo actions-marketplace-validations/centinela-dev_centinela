@@ -240,6 +240,8 @@ test('release.yml enforces version regex consistency, Cargo.toml sync, no --clob
   const expectedRegex = '^v[0-9]+\\.[0-9]+\\.[0-9]+(-[0-9A-Za-z.-]+)?$';
   assert.ok(releaseYml.includes(expectedRegex), 'release.yml must use unified SemVer regex');
   assert.ok(actionV2Yml.includes(expectedRegex), 'action.v2.yml must use unified SemVer regex');
+  // The floating `v1` tag moves on every release and must not start a build.
+  assert.match(releaseYml, /tags:\n\s+- 'v\[0-9\]\+\.\[0-9\]\+\.\[0-9\]\+\*'\n/);
   assert.ok(!releaseYml.includes('--clobber'), 'release.yml must not overwrite published assets with --clobber');
   assert.ok(releaseYml.includes('rust/Cargo.toml'), 'release.yml must verify tag against rust/Cargo.toml version');
   assert.match(

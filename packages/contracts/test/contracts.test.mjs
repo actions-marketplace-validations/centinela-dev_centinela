@@ -146,39 +146,21 @@ test('validateRunEvent enforces nested additionalProperties, types, lengths, and
   assert.deepEqual(validateRunEvent(withoutDefaultBranch), { valid: true, errors: [] });
 });
 
-test('estimateCostUsd matches centinela-core pricing for gpt-6.2-sol, gpt-6-luna, and gemini-3.5-flash-lite', () => {
-  // Standard-context tier (<=272k input).
-  assert.equal(
-    Number(
-      estimateCostUsd({ model: 'gpt-6.2-sol', provider: 'openai', usage: { input: 200_000, output: 100_000 } })
-        .usd.toFixed(6),
-    ),
-    1.4,
-  );
-  assert.equal(
-    Number(
-      estimateCostUsd({ model: 'gpt-6-luna', provider: 'openai', usage: { input: 200_000, output: 100_000 } })
-        .usd.toFixed(6),
-    ),
-    0.07,
-  );
-  // Long-context tier (>272k input) for gpt-6.2-sol uses $4/1M input and $15/1M output.
-  assert.equal(
-    Number(
-      estimateCostUsd({ model: 'gpt-6.2-sol', provider: 'openai', usage: { input: 300_000, output: 100_000 } })
-        .usd.toFixed(6),
-    ),
-    2.7,
-  );
-  // gemini-3.5-flash-lite must match its dedicated $0.30/$2.50 rate, not generic flash-lite ($0.10/$0.40).
-  assert.equal(
-    estimateCostUsd({
-      model: 'gemini-3.5-flash-lite',
-      provider: 'gemini',
-      usage: { input: 1_000_000, output: 1_000_000 },
-    }).usd,
-    2.8,
-  );
+test('the packaged price table is the core one, row for row', () => {
+  const priceRows = path => {
+    const source = readFileSync(new URL(path, import.meta.url), 'utf8');
+    const table = source.match(/^const MODEL_PRICING = \[\n([\s\S]*?)^\];/m)?.[1];
+    assert.ok(table, `${path} has no MODEL_PRICING table`);
+    return table.split('\n').filter(line => !line.trim().startsWith('//'));
+  };
+  assert.deepEqual(priceRows('../src/pricing.mjs'), priceRows('../../../src/lib/providers.mjs'));
+});
+
+test('estimateCostUsd charges the long-context rate only above the threshold', () => {
+  const cost = input =>
+    estimateCostUsd({ model: 'gpt-6.2-sol', provider: 'openai', usage: { input, output: 100_000 } }).usd.toFixed(6);
+  assert.equal(cost(200_000), '1.400000');
+  assert.equal(cost(300_000), '2.700000');
 });
 
 test('package.json exports map has dedicated declaration files for subpaths', () => {
