@@ -1,11 +1,14 @@
-//! Native local pre-PR deterministic review CLI matching `src/cli-review.mjs`.
-//!
-//! When `--ai` is passed, delegates cleanly to Node before any side effects.
+//! Native local pre-PR deterministic and AI-assisted review CLI matching `src/cli-review.mjs`.
 
 use crate::args::parse_args;
-use crate::engine::delegate_to_node;
 use crate::external_tools::{find_ast_grep_findings, find_typos};
 use crate::process::capture;
+use centinela_ai::budget::{CHARS_PER_TOKEN, MAX_RULES_CHARS};
+use centinela_ai::providers::{ModelClient, ProviderEnv, ai_configured};
+use centinela_ai::review::{
+    BuildPromptInput, PrContext, RuleDoc, ask_claude, build_prompt, import_specifiers,
+    is_code_file, resolve_import, reviewable_files, valid_findings, verify_findings,
+};
 use centinela_core::checks::{
     DependencyInfo, PrFile, PrTotals, check_dependencies, check_language, check_patterns_with_warn,
     check_sensitive, check_size,
@@ -355,6 +358,18 @@ pub fn review_local_repo(
     config_file: Option<&str>,
     warn: &mut dyn FnMut(String),
 ) -> Result<LocalReviewResult, String> {
+    review_local_repo_with_ai(dir, staged, base, config_file, false, warn)
+}
+
+/// Runs local repository review with optional native `--ai` review and verification.
+pub fn review_local_repo_with_ai(
+    dir: &Path,
+    staged: bool,
+    base: Option<&str>,
+    config_file: Option<&str>,
+    ai: bool,
+    warn: &mut dyn FnMut(String),
+) -> Result<LocalReviewResult, String> {
     let source = GitLocalSource::open(dir, staged, base)?;
     let config = load_local_config(&source.root, config_file, warn)?;
     let diff_files = source.pull_files()?;
@@ -536,9 +551,189 @@ pub fn review_local_repo(
     raw.extend(check_dependencies(&dependencies, &effective));
     raw.extend(ast_findings);
 
-    let findings: Vec<NormalizedFinding> = raw.iter().map(normalize_finding).collect();
-    let effort = estimate_effort(&pr_files, &effective);
+    let mut findings: Vec<NormalizedFinding> = raw.iter().map(normalize_finding).collect();
+    let mut ai_findings: Vec<Value> = Vec::new();
     let lang = resolve_ui_language("", "", &effective);
+
+    if ai {
+        let env = ProviderEnv::from_process_env();
+        let cfg_provider = effective.pointer("/ai/provider").and_then(Value::as_str);
+        if !ai_configured(&env, cfg_provider) {
+            return Err("centinela review --ai: no AI provider credentials configured (set ANTHROPIC_API_KEY, GEMINI_API_KEY, OPENAI_API_KEY, or GITHUB_MODELS_TOKEN)".to_owned());
+        }
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| format!("centinela review --ai: failed to start runtime: {e}"))?;
+        let ai_items = rt.block_on(async {
+            let model = ModelClient::from_env(&env, cfg_provider)
+                .await
+                .map_err(|e| format!("centinela review --ai: {e}"))?;
+
+            let mut project_rules: Vec<RuleDoc> = Vec::new();
+            let mut rules_left = MAX_RULES_CHARS;
+            if let Some(rule_paths) = effective.pointer("/ai/rules").and_then(Value::as_array) {
+                for p in rule_paths.iter().filter_map(Value::as_str) {
+                    if rules_left == 0 {
+                        break;
+                    }
+                    if let Some(text) = source.file_at(p, "base") {
+                        let clipped: String = text.chars().take(rules_left).collect();
+                        rules_left = rules_left.saturating_sub(clipped.len());
+                        project_rules.push(RuleDoc {
+                            file: p.to_owned(),
+                            text: clipped,
+                        });
+                    }
+                }
+            }
+
+            let cfg_max_in = effective
+                .pointer("/ai/maxInputTokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(180_000) as usize;
+            let effective_max_tokens = cfg_max_in.min(model.capabilities().max_input_tokens);
+            let cfg_max_file = effective
+                .pointer("/ai/maxFileTokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(60_000) as usize;
+            let mut content_budget =
+                (cfg_max_file.min(effective_max_tokens / 2) as f64 * CHARS_PER_TOKEN) as usize;
+            let mut contents = BTreeMap::new();
+            for f in reviewable_files(&pr_files, &effective)
+                .into_iter()
+                .filter(|f| f.status.as_deref() != Some("removed"))
+                .take(40)
+            {
+                if let Some(text) = source.file_at(&f.filename, "head")
+                    && text.len() <= 120_000
+                    && text.len() <= content_budget
+                {
+                    content_budget = content_budget.saturating_sub(text.len());
+                    contents.insert(f.filename.clone(), text);
+                }
+            }
+
+            let changed_set: HashSet<String> =
+                pr_files.iter().map(|f| f.filename.clone()).collect();
+            let mut known: HashSet<String> = tracked.iter().cloned().collect();
+            known.extend(changed_set.iter().cloned());
+            let mut wanted = Vec::new();
+            let mut wanted_seen = HashSet::new();
+            for (file, text) in &contents {
+                if !is_code_file(file) {
+                    continue;
+                }
+                for spec in import_specifiers(text) {
+                    if let Some(target) = resolve_import(file, &spec, &known)
+                        && !changed_set.contains(&target)
+                        && wanted_seen.insert(target.clone())
+                    {
+                        wanted.push(target);
+                    }
+                }
+            }
+            let max_rel_tokens = effective
+                .pointer("/ai/maxRelatedTokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(20_000) as usize;
+            let mut rel_left = (max_rel_tokens as f64 * CHARS_PER_TOKEN) as usize;
+            let mut related = BTreeMap::new();
+            for file in wanted.into_iter().take(30) {
+                if rel_left == 0 || related.len() >= 15 {
+                    break;
+                }
+                if let Some(text) = source.file_at(&file, "head")
+                    && text.len() <= 30_000
+                    && text.len() <= rel_left
+                {
+                    rel_left = rel_left.saturating_sub(text.len());
+                    related.insert(file, text);
+                }
+            }
+
+            let pr_ctx = PrContext {
+                number: 0,
+                title: format!("Local {} review", source.mode),
+                body: String::new(),
+                base_sha: "base".to_owned(),
+                base_ref: "base".to_owned(),
+                head_sha: "head".to_owned(),
+            };
+            let prompt = build_prompt(&BuildPromptInput {
+                pr: &pr_ctx,
+                files: &pr_files,
+                unchanged_files: &[],
+                rules: &project_rules,
+                path_instructions: &[],
+                learnings: &[],
+                glossary: &[],
+                existing_reviews: &[],
+                ci_failures: &[],
+                linked_issues: &[],
+                explored_context: "",
+                contents: &contents,
+                related: &related,
+                stack: &packs,
+                language: lang,
+                max_input_tokens: Some(effective_max_tokens),
+                config: &effective,
+            });
+            if prompt.too_large {
+                return Err(format!(
+                    "centinela review --ai: diff (~{} tokens) exceeds ai.maxInputTokens ({effective_max_tokens})",
+                    prompt.tokens
+                ));
+            }
+            let outcome = ask_claude(&model, &prompt, &effective, "fast")
+                .await
+                .map_err(|e| format!("centinela review --ai: {e}"))?;
+            if let Some(err) = outcome.error {
+                return Err(format!("centinela review --ai: model returned \"{err}\""));
+            }
+            let Some(res) = outcome.result else {
+                return Ok(Vec::new());
+            };
+            let mut verified = valid_findings(&res, &prompt.files);
+            if !verified.is_empty() {
+                let audit = verify_findings(
+                    &model,
+                    &prompt,
+                    &verified,
+                    &pr_files,
+                    &contents,
+                    &[],
+                    &project_rules,
+                    "",
+                    &effective,
+                )
+                .await
+                .map_err(|e| format!("centinela review --ai: {e}"))?;
+                verified = audit.findings;
+            }
+            Ok(verified)
+        })?;
+
+        for item in ai_items {
+            let mut val = serde_json::to_value(&item).unwrap_or_else(|_| json!({}));
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert("source".to_owned(), Value::String("ai".to_owned()));
+            }
+            ai_findings.push(val);
+            findings.push(NormalizedFinding {
+                id: item.category.clone(),
+                category: item.category,
+                severity: item.severity,
+                file: Some(item.file),
+                line: (item.line > 0).then_some(item.line as usize),
+                title: item.title,
+                detail: item.detail,
+                source: "ai".to_owned(),
+            });
+        }
+    }
+
+    let effort = estimate_effort(&pr_files, &effective);
     let walkthrough = build_walkthrough(&pr_files, &effective, lang);
 
     Ok(LocalReviewResult {
@@ -547,7 +742,7 @@ pub fn review_local_repo(
         effort,
         walkthrough,
         findings,
-        ai_findings: Vec::new(),
+        ai_findings,
     })
 }
 
@@ -648,20 +843,13 @@ pub fn run_review(args: &[String]) -> ExitCode {
         return ExitCode::from(1);
     }
 
-    // Delegate `--ai` to Node until HTTP LLM providers are native in Rust.
-    if parsed.flag("ai") {
-        let mut full = Vec::with_capacity(args.len() + 1);
-        full.push("review".to_owned());
-        full.extend(args.iter().cloned());
-        return delegate_to_node(&full);
-    }
-
     // Warnings go to stderr so `--format json` stdout always stays valid JSON.
-    let result = match review_local_repo(
+    let result = match review_local_repo_with_ai(
         Path::new(parsed.non_empty("dir").unwrap_or(".")),
         staged,
         base,
         parsed.value("config"),
+        parsed.flag("ai"),
         &mut |w| eprintln!("{w}"),
     ) {
         Ok(r) => r,

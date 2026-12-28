@@ -1,3 +1,4 @@
+mod action;
 mod args;
 mod check_config;
 mod doctor;
@@ -7,6 +8,8 @@ mod init;
 mod mcp;
 mod process;
 mod review;
+
+use action::run_action;
 
 use centinela_ai::dispatch_ai;
 use centinela_core::bridge::{BridgeRequest, BridgeResponse, dispatch_core};
@@ -47,7 +50,7 @@ enum Commands {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
-    /// Review local git changes (native deterministic; `--ai` delegates to Node)
+    /// Review local git changes (native deterministic and `--ai`)
     #[command(disable_help_flag = true)]
     Review {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
@@ -62,6 +65,12 @@ enum Commands {
     /// Validate a Centinela config file locally (native in Rust, or Node with CENTINELA_ENGINE=node)
     #[command(name = "check-config", disable_help_flag = true)]
     CheckConfig {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Run GitHub Actions triage, AI review, issue triage, conversation, and lifecycle orchestration
+    #[command(disable_help_flag = true)]
+    Action {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
@@ -144,6 +153,7 @@ fn main() -> ExitCode {
         Some(Commands::Review { args }) => run_review(&args),
         Some(Commands::Doctor { args }) => run_doctor(&args),
         Some(Commands::CheckConfig { args }) => run_check_config(&args),
+        Some(Commands::Action { args }) => run_action(&args),
         Some(Commands::Mcp) => run_mcp(),
     }
 }
