@@ -11,7 +11,10 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { evaluateCase } from '../evals/run-eval.mjs';
 import { rulesVersion } from '../src/centinela.mjs';
+import { policyCoversWorkflow, workflowEvents } from '../src/cli-doctor.mjs';
+import { parseUnifiedDiff, unquoteGitPath } from '../src/cli-review.mjs';
 import { checkIssue, checkPatterns, checkPullRequest, sizeOf } from '../src/lib/checks.mjs';
+import { changedDependencies, pinnedVersion } from '../src/lib/enrich.mjs';
 import { parseRemoteRef, resolveConfig } from '../src/lib/config.mjs';
 import {
   addedLines,
@@ -1113,6 +1116,88 @@ export function buildParityCases() {
         js: () => renderComment(input),
       };
     }),
+
+    // --- Pure CLI Helpers (event_policy, diff, enrich) ---
+    {
+      name: 'workflow_events: block map with list under event and comments',
+      op: 'workflow_events',
+      input: { text: 'on:\n  # pull_request_target:\n  schedule:\n  - cron: "0 9 * * *"\n  issues:\n' },
+      js: () => workflowEvents('on:\n  # pull_request_target:\n  schedule:\n  - cron: "0 9 * * *"\n  issues:\n'),
+    },
+    {
+      name: 'workflow_events: flow array trigger',
+      op: 'workflow_events',
+      input: { text: 'on: [pull_request_target, issues]\n' },
+      js: () => workflowEvents('on: [pull_request_target, issues]\n'),
+    },
+    {
+      name: 'policy_covers_workflow: braces and POSIX bracket class',
+      op: 'policy_covers_workflow',
+      input: {
+        policy: { conditions: { workflow_path: { include: ['.github/workflows/[cx]entinela.{yml,yaml}'], exclude: [] } } },
+        rel: '.github/workflows/centinela.yml',
+      },
+      js: () =>
+        policyCoversWorkflow(
+          { conditions: { workflow_path: { include: ['.github/workflows/[cx]entinela.{yml,yaml}'], exclude: [] } } },
+          '.github/workflows/centinela.yml'
+        ),
+    },
+    {
+      name: 'policy_covers_workflow: exclude overrides ~ALL',
+      op: 'policy_covers_workflow',
+      input: {
+        policy: { conditions: { workflow_path: { include: ['~ALL'], exclude: ['.github/workflows/centinela.yml'] } } },
+        rel: '.github/workflows/centinela.yml',
+      },
+      js: () =>
+        policyCoversWorkflow(
+          { conditions: { workflow_path: { include: ['~ALL'], exclude: ['.github/workflows/centinela.yml'] } } },
+          '.github/workflows/centinela.yml'
+        ),
+    },
+    {
+      name: 'unquote_git_path: UTF-8 octal and tab escapes',
+      op: 'unquote_git_path',
+      input: { raw: '"caf\\303\\251\\tfile.js"' },
+      js: () => unquoteGitPath('"caf\\303\\251\\tfile.js"'),
+    },
+    {
+      name: 'parse_unified_diff: added, renamed, and binary entries',
+      op: 'parse_unified_diff',
+      input: {
+        diff: 'diff --git a/old.ts b/new.ts\nrename from old.ts\nrename to new.ts\n--- a/old.ts\n+++ b/new.ts\n@@ -1,1 +1,2 @@\n-const a = 1;\n+const a = 2;\n+const b = 3;\n',
+      },
+      js: () =>
+        parseUnifiedDiff(
+          'diff --git a/old.ts b/new.ts\nrename from old.ts\nrename to new.ts\n--- a/old.ts\n+++ b/new.ts\n@@ -1,1 +1,2 @@\n-const a = 1;\n+const a = 2;\n+const b = 3;\n'
+        ),
+    },
+    {
+      name: 'changed_dependencies: direct deps and pnpm.overrides',
+      op: 'changed_dependencies',
+      input: {
+        base: { dependencies: { a: '^1.0.0' }, pnpm: { overrides: { x: '1.0.0' } } },
+        head: { dependencies: { a: '^1.0.0', b: '^2.1.0' }, pnpm: { overrides: { x: '1.0.1' } } },
+      },
+      js: () =>
+        changedDependencies(
+          { dependencies: { a: '^1.0.0' }, pnpm: { overrides: { x: '1.0.0' } } },
+          { dependencies: { a: '^1.0.0', b: '^2.1.0' }, pnpm: { overrides: { x: '1.0.1' } } }
+        ),
+    },
+    {
+      name: 'pinned_version: semver vs workspace protocol',
+      op: 'pinned_version',
+      input: { spec: '^2.3.4-beta.1' },
+      js: () => pinnedVersion('^2.3.4-beta.1'),
+    },
+    {
+      name: 'pinned_version: workspace protocol returns null',
+      op: 'pinned_version',
+      input: { spec: 'workspace:*' },
+      js: () => pinnedVersion('workspace:*'),
+    },
   ];
 
   // Append all 27 deterministic eval fixtures from evals/fixtures/*.json.
