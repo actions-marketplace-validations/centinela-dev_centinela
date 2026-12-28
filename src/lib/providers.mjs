@@ -79,12 +79,42 @@ const MODEL_PRICING = [
   [/haiku/i, { in: 1, out: 5, cacheRead: 0.1 }],
   [/gpt-4\.1-mini|gpt-4o-mini/i, { in: 0.4, out: 1.6, cacheRead: 0.5 }],
   [/gpt-5|gpt-4\.1|gpt-4o/i, { in: 2.5, out: 10, cacheRead: 0.5 }],
+  [
+    /gemini-3[-.]8-flash/i,
+    {
+      in: 0.75,
+      out: 3.75,
+      cacheRead: 0.1,
+      schedule: [{ effectiveFrom: Date.UTC(2027, 0, 1), in: 1.5, out: 7.5, cacheRead: 0.1 }],
+    },
+  ],
+  // Gemini 4 cache-write billing starts 2027-01-12; revisit once final write rates publish.
+  [/gemini-4[-.]helium/i, { in: 1.5, out: 7.5, cacheRead: 0.1 }],
   [/gemini.*flash-lite/i, { in: 0.1, out: 0.4, cacheRead: 0.25 }],
   [/gemini.*flash/i, { in: 0.3, out: 2.5, cacheRead: 0.25 }],
   [/gemini.*pro/i, { in: 1.25, out: 10, cacheRead: 0.25 }],
 ];
 
-export function estimateCostUsd({ model = '', usage = null, provider = null } = {}) {
+function resolvePricingTimestamp(now) {
+  if (typeof now === 'number' && Number.isFinite(now)) return now;
+  if (now instanceof Date && Number.isFinite(now.getTime())) return now.getTime();
+  if (typeof now === 'string') {
+    const parsed = Date.parse(now);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return Date.now();
+}
+
+function resolveScheduledRates(listed, at) {
+  if (!Array.isArray(listed.schedule) || listed.schedule.length === 0) return listed;
+  let active = listed;
+  for (const entry of listed.schedule) {
+    if (at >= entry.effectiveFrom) active = { ...active, ...entry };
+  }
+  return active;
+}
+
+export function estimateCostUsd({ model = '', usage = null, provider = null, now = Date.now() } = {}) {
   if (!usage) return null;
   const input = Number(usage.input ?? usage.input_tokens ?? 0) || 0;
   const output = Number(usage.output ?? usage.output_tokens ?? 0) || 0;
@@ -95,8 +125,9 @@ export function estimateCostUsd({ model = '', usage = null, provider = null } = 
   }
   const listed = MODEL_PRICING.find(([re]) => re.test(String(model)))?.[1] ?? null;
   if (!listed) return { usd: null, input, output, cacheRead, cacheWrite };
-  const isLong = listed.long && input + cacheRead + cacheWrite > listed.long.over;
-  const rates = isLong ? { ...listed, ...listed.long } : listed;
+  const scheduled = resolveScheduledRates(listed, resolvePricingTimestamp(now));
+  const isLong = scheduled.long && input + cacheRead + cacheWrite > scheduled.long.over;
+  const rates = isLong ? { ...scheduled, ...scheduled.long } : scheduled;
   const cacheReadMult =
     rates.cacheRead ?? (provider ? providerCapabilities(provider).cacheReadMultiplier : 0.1);
   const usd =

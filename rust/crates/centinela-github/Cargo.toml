@@ -1,0 +1,22 @@
+[package]
+name = "centinela-github"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "GitHub REST/GraphQL client, Actions OIDC, Cloud reporter, and base-ref safety boundary for Centinela"
+
+[dependencies]
+base64.workspace = true
+centinela-core = { path = "../centinela-core" }
+httpdate.workspace = true
+regex.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+wiremock.workspace = true

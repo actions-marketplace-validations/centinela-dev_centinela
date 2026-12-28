@@ -562,7 +562,7 @@ async function checkMonthlyAiBudget({ client, config, tier, provider, botLogin, 
     return { reason: 'monthly-budget-unknown', spentUsd: null, limitUsd };
   };
   // A model without a known price would never move the recorded spend.
-  if (estimateMaxReviewCostUsd({ promptTokens: 0, config, provider, tier }) === null) {
+  if (estimateMaxReviewCostUsd({ promptTokens: 0, config, provider, tier, now }) === null) {
     return unknown('model price not listed');
   }
   const date = new Date(now);
@@ -1643,6 +1643,7 @@ export async function runAiReview({
       model,
       usage,
       provider: activeModel?.provider,
+      now: clock(),
     })}`;
     log(line);
     if (!dryRun && env.GITHUB_STEP_SUMMARY) {
@@ -1688,6 +1689,7 @@ export async function runAiReview({
     tier: effectiveTier,
     agentic: effectiveAgentic,
     maxInputTokens: effectiveMaxTokens,
+    now: clock(),
   });
   if (capResult.downgraded) {
     effectiveTier = capResult.tier;
@@ -1854,7 +1856,7 @@ export async function runAiReview({
   const runTimestamps = automatic && (outcome.result || outcome.error)
     ? [...readAiRunTimestamps(existing?.body), finishedAt]
     : readAiRunTimestamps(existing?.body);
-  const runCostUsd = summarizeUsage(modelCalls)?.usd ?? null;
+  const runCostUsd = summarizeUsage(modelCalls, { now: finishedAt })?.usd ?? null;
   if (modelCalls.length > 0 && runCostUsd === null) {
     log(`#${number} AI review cost unknown (model price not listed); this month's recorded spend is now partial`);
   }

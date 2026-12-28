@@ -1,0 +1,85 @@
+//! Multi-provider LLM HTTP adapters, WIF, SSE streaming, pricing, budgets, explorer, and verifier.
+
+pub mod budget;
+pub mod conversation;
+pub mod issues;
+pub mod providers;
+pub mod review;
+
+pub use centinela_core::pricing::{
+    CostEstimate, GEMINI_3_8_FLASH_DOUBLING_MS, RawUsage, estimate_cost_usd,
+};
+
+use centinela_core::bridge::{BridgeRequest, BridgeResponse};
+use serde::Deserialize;
+use serde_json::json;
+
+#[derive(Debug, Deserialize)]
+struct EstimateCostInput {
+    #[serde(default)]
+    model: String,
+    usage: Option<RawUsage>,
+    provider: Option<String>,
+    now: i64,
+}
+
+/// Dispatches `centinela-ai` JSON parity bridge operations.
+pub fn dispatch_ai(req: &BridgeRequest) -> Option<BridgeResponse> {
+    if req.op != "estimate_cost_usd" {
+        return None;
+    }
+    let input: EstimateCostInput = match serde_json::from_value(req.input.clone()) {
+        Ok(v) => v,
+        Err(e) => return Some(BridgeResponse::err(e.to_string())),
+    };
+    let result = estimate_cost_usd(
+        &input.model,
+        input.usage.as_ref(),
+        input.provider.as_deref(),
+        input.now,
+    );
+    Some(BridgeResponse::ok(json!(result)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gemini_3_8_flash_doubles_at_2027_utc_boundary() {
+        let usage = RawUsage {
+            input: Some(1_000_000.0),
+            output: Some(1_000_000.0),
+            cache_read: Some(1_000_000.0),
+            ..Default::default()
+        };
+        let pre = estimate_cost_usd(
+            "gemini-3.8-flash",
+            Some(&usage),
+            Some("gemini"),
+            GEMINI_3_8_FLASH_DOUBLING_MS - 1,
+        )
+        .unwrap();
+        let post = estimate_cost_usd(
+            "gemini-3.8-flash",
+            Some(&usage),
+            Some("gemini"),
+            GEMINI_3_8_FLASH_DOUBLING_MS,
+        )
+        .unwrap();
+        assert!((pre.usd.unwrap() - 4.575).abs() < 1e-12);
+        assert!((post.usd.unwrap() - 9.15).abs() < 1e-12);
+    }
+
+    #[test]
+    fn gemini_4_helium_prices_at_1_50_and_7_50() {
+        let usage = RawUsage {
+            input: Some(1_000_000.0),
+            output: Some(1_000_000.0),
+            cache_read: Some(1_000_000.0),
+            ..Default::default()
+        };
+        let res = estimate_cost_usd("gemini-4-helium", Some(&usage), Some("gemini"), 0).unwrap();
+        assert!((res.usd.unwrap() - 9.15).abs() < 1e-12);
+    }
+}

@@ -1,6 +1,6 @@
 {
   "name": "centinela-dev",
-  "version": "1.16.2",
+  "version": "1.16.3",
   "description": "Zero-checkout GitHub Action and BYOK AI code reviewer for pull requests and issues.",
   "license": "Apache-2.0",
   "type": "module",
@@ -52,7 +52,8 @@
     "CHANGELOG.md",
     "README.md",
     "README.es.md",
-    "LICENSE"
+    "LICENSE",
+    "NOTICE"
   ],
   "engines": {
     "node": ">=26.13.1"
@@ -60,6 +61,7 @@
   "scripts": {
     "test": "node --test test/",
     "eval": "node evals/run-eval.mjs",
+    "parity": "node scripts/parity-bridge.mjs",
     "init": "node src/cli-init.mjs",
     "review": "node src/cli.mjs review",
     "doctor": "node src/cli.mjs doctor",
