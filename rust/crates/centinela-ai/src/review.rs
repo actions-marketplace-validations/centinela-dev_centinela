@@ -273,6 +273,8 @@ pub struct ExploreResult {
     pub context: String,
     pub steps: usize,
     pub usages: Vec<TokenUsage>,
+    /// Why exploration ended early; the usages above were still paid for.
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -280,6 +282,8 @@ pub struct VerifyResult {
     pub findings: Vec<AiFinding>,
     pub dropped: usize,
     pub usage: TokenUsage,
+    /// Why the audit was unusable, which keeps every finding.
+    pub error: Option<&'static str>,
 }
 
 /// Resolves the LLM output language instruction, honoring `language.reviewLanguage` and formality.
@@ -1499,15 +1503,16 @@ pub async fn explore_context(
     tracked: &[String],
     config: &Value,
     tier: &str,
-) -> Result<ExploreResult, AiError> {
+) -> ExploreResult {
     if config.pointer("/ai/agentic").and_then(Value::as_bool) == Some(false)
         || !model.capabilities().supports_tools
     {
-        return Ok(ExploreResult {
+        return ExploreResult {
             context: String::new(),
             steps: 0,
             usages: Vec::new(),
-        });
+            error: None,
+        };
     }
     let cfg_steps = config
         .pointer("/ai/maxToolSteps")
@@ -1519,11 +1524,12 @@ pub async fn explore_context(
         cfg_steps
     };
     if max_steps == 0 {
-        return Ok(ExploreResult {
+        return ExploreResult {
             context: String::new(),
             steps: 0,
             usages: Vec::new(),
-        });
+            error: None,
+        };
     }
 
     let explore_model = tier_model(config, model.provider(), "fast");
@@ -1550,19 +1556,33 @@ pub async fn explore_context(
     let mut steps = 0usize;
     let mut usages = Vec::new();
     let mut summary = String::new();
+    let mut error = None;
 
     for _ in 0..max_steps {
-        let resp = model
+        let answer = model
             .create(&ModelRequest {
                 model: explore_model.clone(),
                 max_tokens: EXPLORE_STEP_MAX_OUTPUT_TOKENS,
                 system: Some(Value::String(EXPLORER_SYSTEM.to_owned())),
                 messages: messages.clone(),
                 tools: tools.clone(),
+                effort: (model.provider() == ProviderKind::OpenAi).then(|| "low".to_owned()),
                 ..Default::default()
             })
-            .await?;
+            .await;
+        let resp = match answer {
+            Ok(resp) => resp,
+            Err(err) => {
+                summary.clear();
+                usages.extend(err.usage().cloned());
+                error = Some(err.to_string());
+                break;
+            }
+        };
         usages.push(resp.usage.clone());
+        if matches!(resp.stop_reason.as_str(), "max_tokens" | "refusal") {
+            error = Some(format!("a step ended with {}", resp.stop_reason));
+        }
         if let Some(txt) = resp.first_text() {
             summary = txt.to_owned();
         }
@@ -1577,11 +1597,16 @@ pub async fn explore_context(
         }
         messages.push(json!({ "role": "assistant", "content": resp.content }));
         let mut results = Vec::new();
-        for use_block in tool_uses.into_iter().take(EXPLORE_MAX_TOOL_CALLS_PER_STEP) {
-            steps += 1;
-            let name = use_block.get("name").and_then(Value::as_str).unwrap_or("");
-            let input = use_block.get("input").cloned().unwrap_or_else(|| json!({}));
-            let out = execute_read_only_tool(name, &input, client, pr, tracked).await;
+        for (i, use_block) in tool_uses.iter().enumerate() {
+            // Providers reject a turn that leaves any call without a result.
+            let out = if i < EXPLORE_MAX_TOOL_CALLS_PER_STEP {
+                steps += 1;
+                let name = use_block.get("name").and_then(Value::as_str).unwrap_or("");
+                let input = use_block.get("input").cloned().unwrap_or_else(|| json!({}));
+                execute_read_only_tool(name, &input, client, pr, tracked).await
+            } else {
+                "Skipped: call limit for this step.".to_owned()
+            };
             results.push(json!({
                 "type": "tool_result",
                 "tool_use_id": use_block.get("id").cloned().unwrap_or(Value::Null),
@@ -1591,11 +1616,12 @@ pub async fn explore_context(
         messages.push(json!({ "role": "user", "content": results }));
     }
 
-    Ok(ExploreResult {
+    ExploreResult {
         context: summary.chars().take(EXPLORE_MAX_SUMMARY_CHARS).collect(),
         steps,
         usages,
-    })
+        error,
+    }
 }
 
 /// Line-based hunk splitter (zero lookahead) returning only patch hunks near candidate findings.
@@ -1819,6 +1845,7 @@ pub async fn verify_findings(
             findings: findings.to_vec(),
             dropped: 0,
             usage: TokenUsage::default(),
+            error: None,
         });
     }
     let verifier_model = verifier_model(config, model.provider());
@@ -1885,12 +1912,21 @@ pub async fn verify_findings(
         .await?;
 
     let text = resp.first_text().unwrap_or("");
-    let Ok(parsed) = serde_json::from_str::<Value>(text) else {
-        return Ok(VerifyResult {
-            findings: findings.to_vec(),
-            dropped: 0,
-            usage: resp.usage,
-        });
+    let answer = match resp.stop_reason.as_str() {
+        "refusal" => Err("refusal"),
+        "max_tokens" => Err("truncated"),
+        _ => serde_json::from_str::<Value>(text).map_err(|_| "unreadable"),
+    };
+    let parsed = match answer {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            return Ok(VerifyResult {
+                findings: findings.to_vec(),
+                dropped: 0,
+                usage: resp.usage,
+                error: Some(error),
+            });
+        }
     };
     let mut by_idx: HashMap<usize, &Value> = HashMap::new();
     if let Some(decs) = parsed.get("decisions").and_then(Value::as_array) {
@@ -1923,6 +1959,7 @@ pub async fn verify_findings(
         findings: kept,
         dropped,
         usage: resp.usage,
+        error: None,
     })
 }
 
@@ -2452,37 +2489,48 @@ pub struct RenderAiCommentInput<'a> {
     pub show_cost: bool,
 }
 
-pub fn render_ai_comment(input: &RenderAiCommentInput<'_>) -> String {
-    let is_es = input.language == "es";
-    let is_tu = is_es && input.formality == "tu";
-    let short_sha: String = input.head.chars().take(7).collect();
-
-    let mut header_lines = vec![ai_marker(input.head)];
-    let recent_runs: Vec<String> = input
-        .run_timestamps
+fn ledger_lines(run_timestamps: &[i64], cost: Option<&AiCost>) -> Vec<String> {
+    let mut lines = Vec::new();
+    let runs: Vec<i64> = run_timestamps.iter().copied().filter(|&ts| ts > 0).collect();
+    let recent: Vec<String> = runs[runs.len().saturating_sub(MAX_RUN_TIMESTAMPS)..]
         .iter()
-        .copied()
-        .filter(|&ts| ts > 0)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .take(MAX_RUN_TIMESTAMPS)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .map(|n| n.to_string())
+        .map(ToString::to_string)
         .collect();
-    if !recent_runs.is_empty() {
-        header_lines.push(format!("{AI_RUNS_MARKER}{} -->", recent_runs.join(",")));
+    if !recent.is_empty() {
+        lines.push(format!("{AI_RUNS_MARKER}{} -->", recent.join(",")));
     }
-    if let Some(cost) = input.cost {
-        header_lines.push(format!(
+    if let Some(cost) = cost {
+        lines.push(format!(
             "{AI_COSTS_MARKER}{}:{:.6}{} -->",
             cost.month,
             cost.usd,
             if cost.partial { "+" } else { "" }
         ));
     }
+    lines
+}
+
+/// Replaces the run and cost lines of an AI comment and keeps the review it holds.
+pub fn with_ai_ledger(body: &str, run_timestamps: &[i64], cost: Option<&AiCost>) -> String {
+    let (marker, mut rest) = body.split_once('\n').unwrap_or((body, ""));
+    while let Some((line, tail)) = rest.split_once('\n')
+        && (line.starts_with(AI_RUNS_MARKER) || line.starts_with(AI_COSTS_MARKER))
+    {
+        rest = tail;
+    }
+    let mut lines = vec![marker.trim_end().to_owned()];
+    lines.extend(ledger_lines(run_timestamps, cost));
+    lines.push(rest.to_owned());
+    lines.join("\n")
+}
+
+pub fn render_ai_comment(input: &RenderAiCommentInput<'_>) -> String {
+    let is_es = input.language == "es";
+    let is_tu = is_es && input.formality == "tu";
+    let short_sha: String = input.head.chars().take(7).collect();
+
+    let mut header_lines = vec![ai_marker(input.head)];
+    header_lines.extend(ledger_lines(input.run_timestamps, input.cost));
     if let Some(blobs) = input.blobs {
         header_lines.push(format!("{AI_BLOBS_MARKER}{blobs} -->"));
     }
@@ -2531,6 +2579,12 @@ pub fn render_ai_comment(input: &RenderAiCommentInput<'_>) -> String {
             (true, false, "truncated") => {
                 "La revisión se quedó sin espacio antes de terminar. Inténtelo de nuevo después de dividir la pull request."
             }
+            (true, true, "failed") => {
+                "La llamada al proveedor de IA falló antes de terminar la revisión. Pídela de nuevo con `/centinela review --again`."
+            }
+            (true, false, "failed") => {
+                "La llamada al proveedor de IA falló antes de terminar la revisión. Pídala de nuevo con `/centinela review --again`."
+            }
             (true, true, _) => {
                 "La revisión volvió con un formato inesperado. Pídela de nuevo con `/centinela review --again`."
             }
@@ -2542,6 +2596,9 @@ pub fn render_ai_comment(input: &RenderAiCommentInput<'_>) -> String {
             }
             (false, _, "truncated") => {
                 "The review ran out of room before finishing. Try again after splitting the pull request."
+            }
+            (false, _, "failed") => {
+                "The call to the AI provider failed before the review finished. Ask again with `/centinela review --again`."
             }
             (false, _, _) => {
                 "The review came back in an unexpected shape. Ask again with `/centinela review --again`."

@@ -106,7 +106,7 @@ fn init_matches_node_engine_byte_for_byte() {
             "--dir",
             rust_write_dir.path().to_str().unwrap(),
             "--provider",
-            "github-models",
+            "gemini",
             "--schedule",
             "--write",
         ])
@@ -120,7 +120,7 @@ fn init_matches_node_engine_byte_for_byte() {
             "--dir",
             node_write_dir.path().to_str().unwrap(),
             "--provider",
-            "github-models",
+            "gemini",
             "--schedule",
             "--write",
         ])
@@ -783,5 +783,54 @@ mod external_tools {
         );
         assert_eq!(replies.len(), 2, "the next request was swallowed: {replies:?}");
         assert_eq!(replies[0]["result"]["isError"], true);
+    }
+}
+
+#[test]
+fn retired_github_models_provider_is_rejected() {
+    let dir = TempDir::new("retired-provider");
+    git_in(dir.path(), &["init", "-b", "main"]);
+    git_in(dir.path(), &["commit", "--allow-empty", "-m", "init"]);
+    fs::write(dir.path().join("app.js"), "export const a = 1;\n").unwrap();
+    git_in(dir.path(), &["add", "app.js"]);
+    let at = dir.path().to_str().unwrap();
+    let config = dir.path().join(".github/centinela.json");
+    fs::create_dir_all(dir.path().join(".github")).unwrap();
+    // No Node, so nothing can fall back to the engine that still accepts it.
+    let run = |args: &[&str], envs: &[(&str, &str)]| {
+        let out = Command::new(bin_path())
+            .args(args)
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("CENTINELA_NODE_BIN", "centinela-no-such-node")
+            .envs(envs.iter().copied())
+            .output()
+            .expect("run centinela");
+        let text = [out.stdout, out.stderr].concat();
+        (out.status.success(), String::from_utf8_lossy(&text).into_owned())
+    };
+    let review = ["review", "--ai", "--staged", "--dir", at];
+    let doctor = ["doctor", "--dir", at, "--offline"];
+    let init = ["init", "--dir", at, "--provider", "github-models"];
+    let supported = "supported providers: auto, anthropic, openai, gemini";
+
+    let token = ("GITHUB_MODELS_TOKEN", "t");
+    let selected = [("CENTINELA_AI_PROVIDER", "github-models"), ("OPENAI_API_KEY", "k")];
+    for (args, envs) in [
+        (&init[..], &[][..]),
+        (&review, &[token]),
+        (&review, &selected),
+        (&doctor, &[token]),
+        (&doctor, &selected),
+    ] {
+        let (ok, text) = run(args, envs);
+        assert!(!ok && text.contains(supported), "{args:?} {envs:?}: {text}");
+    }
+
+    fs::write(&config, r#"{"ai":{"provider":"github-models"}}"#).unwrap();
+    let check_config = ["check-config", config.to_str().unwrap()];
+    for args in [&check_config[..], &review, &doctor] {
+        let (ok, text) = run(args, &[token, ("OPENAI_API_KEY", "k")]);
+        assert!(!ok && text.contains(supported), "{args:?}: {text}");
     }
 }

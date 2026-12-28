@@ -3,6 +3,7 @@
 use crate::args::parse_args;
 use crate::process::{Captured, capture, unicode_env};
 use centinela_core::checks::unsupported_pattern_warnings;
+use centinela_ai::providers::{ProviderEnv, retired_provider_setting};
 use centinela_core::config::{AI_PROVIDERS, parse_config_with_warn, resolve_config};
 use centinela_core::event_policy::{policy_covers_workflow, strip_yaml_comments, workflow_events};
 use regex::Regex;
@@ -140,7 +141,6 @@ fn resolve_provider(env: &HashMap<String, String>, config: &Value) -> Option<&'s
             }
             "openai" => has("OPENAI_API_KEY").then_some("openai"),
             "gemini" => has("GEMINI_API_KEY").then_some("gemini"),
-            "github-models" => has("GITHUB_MODELS_TOKEN").then_some("github-models"),
             _ => None,
         };
     }
@@ -156,9 +156,6 @@ fn resolve_provider(env: &HashMap<String, String>, config: &Value) -> Option<&'s
     if has("OPENAI_API_KEY") {
         return Some("openai");
     }
-    if has("GITHUB_MODELS_TOKEN") {
-        return Some("github-models");
-    }
     None
 }
 
@@ -172,7 +169,6 @@ fn check_workflow_file(root: &Path, config: &Value) -> (DoctorCheck, Option<Work
     static ID_TOKEN_RE: OnceLock<Regex> = OnceLock::new();
     static WRITE_ALL_RE: OnceLock<Regex> = OnceLock::new();
     static PRT_RE: OnceLock<Regex> = OnceLock::new();
-    static MODELS_READ_RE: OnceLock<Regex> = OnceLock::new();
     static AST_QUOTED_RE: OnceLock<Regex> = OnceLock::new();
     static AST_UNQUOTED_RE: OnceLock<Regex> = OnceLock::new();
 
@@ -183,8 +179,6 @@ fn check_workflow_file(root: &Path, config: &Value) -> (DoctorCheck, Option<Work
     let write_all_re = WRITE_ALL_RE
         .get_or_init(|| Regex::new(r"(?m)(?:^|\s)permissions\s*:\s*write-all(?:\s|$)").unwrap());
     let prt_re = PRT_RE.get_or_init(|| Regex::new(r"\bpull_request_target\b").unwrap());
-    let models_read_re =
-        MODELS_READ_RE.get_or_init(|| Regex::new(r"(?:^|\s)models\s*:\s*read(?:\s|$)").unwrap());
     let ast_quoted_re = AST_QUOTED_RE
         .get_or_init(|| Regex::new(r#"(?i)(?:^|\s)ast-grep\s*:\s*['"]true['"](?:\s|$)"#).unwrap());
     let ast_unquoted_re = AST_UNQUOTED_RE
@@ -248,13 +242,6 @@ fn check_workflow_file(root: &Path, config: &Value) -> (DoctorCheck, Option<Work
     if config.get("mode").and_then(Value::as_str) == Some("team") && prt_re.is_match(&text) {
         warnings.push(
             "uses `pull_request_target` with `mode: \"team\"`; prefer standard `pull_request` for internal repos",
-        );
-    }
-    if config.pointer("/ai/provider").and_then(Value::as_str) == Some("github-models")
-        && !models_read_re.is_match(&text)
-    {
-        warnings.push(
-            "`ai.provider` is `github-models` but workflow is missing `models: read` permission",
         );
     }
     let ast_count = config
@@ -735,14 +722,18 @@ pub fn diagnose_repo(
         .pointer("/ai/provider")
         .and_then(Value::as_str)
         .unwrap_or("auto");
-    if let Some(bad) = bad_env
+    if let Some(message) =
+        retired_provider_setting(&ProviderEnv::from_map(env), Some(cfg_provider))
+    {
+        checks.push(check("ai-provider", "fail", message));
+    } else if let Some(bad) = bad_env
         && cfg_provider == "auto"
     {
         checks.push(check(
             "ai-provider",
             "fail",
             format!(
-                r#"invalid CENTINELA_AI_PROVIDER "{bad}" (expected auto, anthropic, openai, gemini, or github-models)"#
+                r#"invalid CENTINELA_AI_PROVIDER "{bad}" (expected auto, anthropic, openai, or gemini)"#
             ),
         ));
     } else if let Some(prov) = resolved_provider {
@@ -757,7 +748,7 @@ pub fn diagnose_repo(
         checks.push(check(
             "ai-provider",
             "warn",
-            "no local BYOK credentials in env (set ANTHROPIC_API_KEY, GEMINI_API_KEY, OPENAI_API_KEY, or GITHUB_MODELS_TOKEN for `centinela review --ai`; CI uses GitHub secrets).",
+            "no local BYOK credentials in env (set ANTHROPIC_API_KEY, GEMINI_API_KEY, or OPENAI_API_KEY for `centinela review --ai`; CI uses GitHub secrets).",
         ));
     }
 
