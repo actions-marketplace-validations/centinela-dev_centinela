@@ -1,6 +1,9 @@
 //! AI spending caps, monthly cost ledger, worst-case review estimates, and auto-review quotas.
 
-use crate::providers::{ProviderKind, provider_capabilities, resolve_model_for_provider};
+use crate::providers::{
+    ProviderKind, is_gpt_5_6_or_later, output_token_limit, provider_capabilities,
+    resolve_model_for_provider,
+};
 use centinela_core::pricing::{RawUsage, estimate_cost_usd};
 use centinela_core::time_util::{epoch_ms_to_iso8601, parse_iso8601_ms};
 use regex::Regex;
@@ -137,6 +140,8 @@ pub struct EstimateReviewCostInput<'a> {
     pub prompt_tokens: usize,
     pub config: &'a Value,
     pub provider: Option<ProviderKind>,
+    /// Whether calls go to the OpenAI Responses API, which raises the output limits.
+    pub responses_api: bool,
     pub tier: &'a str,
     pub agentic: bool,
     pub max_input_tokens: usize,
@@ -176,15 +181,29 @@ pub fn estimate_max_review_cost_usd(input: &EstimateReviewCostInput<'_>) -> Opti
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty());
     let prov_str = input.provider.map(|p| p.as_str());
+    let output_limit = |model: &str, requested: usize| {
+        input.provider.map_or(requested, |p| {
+            output_token_limit(p, model, input.responses_api, requested)
+        })
+    };
+    let cost_usd = |model: &str, mut usage: RawUsage| {
+        if is_gpt_5_6_or_later(model) {
+            // Any input can be billed as a cache write, even without cache breakpoints.
+            let fresh = usage.input.take().unwrap_or(0.0);
+            usage.cache_write = Some(usage.cache_write.unwrap_or(0.0) + fresh);
+        }
+        estimate_cost_usd(model, Some(&usage), prov_str, input.now_ms)?.usd
+    };
 
     if run_explorer {
         let explore_model =
             resolve_model_for_provider(cfg_fast.or(cfg_model), input.provider, Some("fast"));
+        let step_output = output_limit(&explore_model, EXPLORE_STEP_MAX_OUTPUT_TOKENS);
         let base_input = input_tokens.min((EXPLORE_MAX_PROMPT_CHARS as f64 / CHARS_PER_TOKEN).ceil() as usize);
         let step_growth = ((EXPLORE_MAX_TOOL_CALLS_PER_STEP * MAX_TOOL_OUTPUT_CHARS) as f64
             / CHARS_PER_TOKEN)
             .ceil() as usize
-            + EXPLORE_STEP_MAX_OUTPUT_TOKENS;
+            + step_output;
         let can_cache_explorer = max_steps > 1 && caching_enabled;
         let mut delta_accumulated = 0usize;
 
@@ -193,7 +212,7 @@ pub fn estimate_max_review_cost_usd(input: &EstimateReviewCostInput<'_>) -> Opti
                 if i == 0 {
                     RawUsage {
                         cache_write: Some(base_input as f64),
-                        output: Some(EXPLORE_STEP_MAX_OUTPUT_TOKENS as f64),
+                        output: Some(step_output as f64),
                         ..Default::default()
                     }
                 } else {
@@ -204,19 +223,18 @@ pub fn estimate_max_review_cost_usd(input: &EstimateReviewCostInput<'_>) -> Opti
                                 .min(base_input + delta_accumulated)
                                 .saturating_sub(base_input) as f64,
                         ),
-                        output: Some(EXPLORE_STEP_MAX_OUTPUT_TOKENS as f64),
+                        output: Some(step_output as f64),
                         ..Default::default()
                     }
                 }
             } else {
                 RawUsage {
                     input: Some(effective_max_input.min(base_input + delta_accumulated) as f64),
-                    output: Some(EXPLORE_STEP_MAX_OUTPUT_TOKENS as f64),
+                    output: Some(step_output as f64),
                     ..Default::default()
                 }
             };
-            let cost = estimate_cost_usd(&explore_model, Some(&step_usage), prov_str, input.now_ms)?;
-            total += cost.usd?;
+            total += cost_usd(&explore_model, step_usage)?;
             delta_accumulated += step_growth;
         }
     }
@@ -240,9 +258,7 @@ pub fn estimate_max_review_cost_usd(input: &EstimateReviewCostInput<'_>) -> Opti
     } else {
         DEEP_MAX_OUTPUT_TOKENS
     };
-    let main_output = caps
-        .and_then(|c| c.max_output_tokens)
-        .map_or(tier_out, |cap| tier_out.min(cap));
+    let main_output = output_limit(&main_model, tier_out);
     let cache_write = if caching_enabled {
         main_input.min((MAX_RULES_CHARS as f64 / CHARS_PER_TOKEN).ceil() as usize)
     } else {
@@ -254,8 +270,7 @@ pub fn estimate_max_review_cost_usd(input: &EstimateReviewCostInput<'_>) -> Opti
         output: Some(main_output as f64),
         ..Default::default()
     };
-    let main_cost = estimate_cost_usd(&main_model, Some(&main_usage), prov_str, input.now_ms)?;
-    total += main_cost.usd?;
+    total += cost_usd(&main_model, main_usage)?;
 
     if ai_cfg.get("verify").and_then(Value::as_bool) != Some(false) {
         let verifier_model = resolve_model_for_provider(
@@ -269,11 +284,10 @@ pub fn estimate_max_review_cost_usd(input: &EstimateReviewCostInput<'_>) -> Opti
         );
         let v_usage = RawUsage {
             input: Some(verifier_input as f64),
-            output: Some(VERIFIER_MAX_OUTPUT_TOKENS as f64),
+            output: Some(output_limit(&verifier_model, VERIFIER_MAX_OUTPUT_TOKENS) as f64),
             ..Default::default()
         };
-        let v_cost = estimate_cost_usd(&verifier_model, Some(&v_usage), prov_str, input.now_ms)?;
-        total += v_cost.usd?;
+        total += cost_usd(&verifier_model, v_usage)?;
     }
 
     Some(round6(total))
