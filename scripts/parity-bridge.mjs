@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * Cross-runtime JSON parity harness comparing Node (`src/lib/*`) against Rust (`centinela bridge`).
- * Verifies all 27 deterministic eval fixtures (100% precision/recall) and pure core contracts.
+ * Verifies all 29 deterministic eval fixtures (100% precision/recall) and pure core contracts.
  * Fails closed when the Rust binary is missing, when zero cases run, or on any output divergence.
  */
 import assert from 'node:assert/strict';
@@ -26,6 +26,7 @@ import {
   parseMarker,
   regexRisk,
   reviewKey,
+  sanitizeProse,
   sections,
   sha256,
 } from '../src/lib/core.mjs';
@@ -74,6 +75,7 @@ const EVAL_FIXTURE_FILES = [
   'evals/fixtures/regression-learning-cases.json',
   'evals/fixtures/glob-cases.json',
   'evals/fixtures/regex-safety-cases.json',
+  'evals/fixtures/prose-cases.json',
 ];
 
 function resolveRustBin() {
@@ -897,6 +899,30 @@ export function buildParityCases() {
           }
         ),
     },
+    ...[
+      '!![a](u) !!![b](u) ![c](u)',
+      '`` ` ``![a](u)` and `kept ![b](u) <td> @x`',
+      '\\`![a](u)` and \\\\`kept ![b](u)`',
+      'www.e.test/` ![a](u) ` and [l](/`) ![b](u) `',
+      '[l](/u "`") ![a](u) `',
+      `${'`'.repeat(81)}![a](u)${'`'.repeat(81)}`,
+      'lone ` tick <b> @x\n  next line',
+      'a `x\r\r![a](u)` b \v`c`\f www.e.test/\f` ![b](u) `\0\u0085',
+      '&#64;x &#X40;x &commat;x @&#111;x &bad &#; R&D `&amp;`',
+      'See [d](https://e.test/a) (or `npm i @s/p`), [e](u "t") `<b>` and [f](g(h) \'`\') `<i>`',
+      '&lt;b> &#39;q&#39; &fjlig; &#0000064;x &#99999999999;x &#x1F6E1; [q](/?a=1&amp;b=2)',
+      'a\u00a0\nb \x01\n\u00a0c \u2003\r\nd',
+      '[l](/u "',
+      '[l](/u "a\\" b") and [m]( /u (t) ) and [n](a b',
+      '> - [`]: /u "`"',
+      'tail \\\\\\',
+      '\uFEFF\u0085 text \u2028`![a](u)`\u0085',
+    ].map(text => ({
+      name: `sanitize_prose: ${JSON.stringify(text.slice(0, 40))}`,
+      op: 'sanitize_prose',
+      input: { text, max: 400 },
+      js: () => sanitizeProse(text, 400),
+    })),
     {
       name: 'sanitize_shared_candidate: replaces private repo name and workspace prefix',
       op: 'sanitize_shared_candidate',
@@ -1102,7 +1128,10 @@ export function buildParityCases() {
         threadProgress: {
           sha: 'abc1234',
           resolvedNow: [{}],
-          ownOpen: [{ path: 'src/a.ts', line: 12, url: 'https://github.com/acme/app/pull/1#r1', isOutdated: false }],
+          ownOpen: [
+            { path: 'src/a.ts', line: 12, url: 'https://github.com/acme/app/pull/1#r1', isOutdated: false },
+            { path: 'b.ts\n\n![x](u) `@org`', line: 1, url: null, isOutdated: false },
+          ],
           otherOpen: [{ path: 'src/b.ts', line: 3, isOutdated: true }],
         },
         walkthrough: { markdown: '<details><summary>Walkthrough</summary></details>' },

@@ -4,7 +4,9 @@ use crate::args::parse_args;
 use crate::external_tools::{find_ast_grep_findings, find_typos};
 use crate::process::capture;
 use centinela_ai::budget::{CHARS_PER_TOKEN, MAX_RULES_CHARS};
-use centinela_ai::providers::{ModelClient, ProviderEnv, ai_configured};
+use centinela_ai::providers::{
+    ModelClient, ProviderEnv, ai_configured, retired_provider_setting,
+};
 use centinela_ai::review::{
     BuildPromptInput, PrContext, RuleDoc, ask_claude, build_prompt, import_specifiers,
     is_code_file, resolve_import, reviewable_files, valid_findings, verify_findings,
@@ -558,8 +560,11 @@ pub fn review_local_repo_with_ai(
     if ai {
         let env = ProviderEnv::from_process_env();
         let cfg_provider = effective.pointer("/ai/provider").and_then(Value::as_str);
+        if let Some(message) = retired_provider_setting(&env, cfg_provider) {
+            return Err(format!("centinela review --ai: {message}"));
+        }
         if !ai_configured(&env, cfg_provider) {
-            return Err("centinela review --ai: no AI provider credentials configured (set ANTHROPIC_API_KEY, GEMINI_API_KEY, OPENAI_API_KEY, or GITHUB_MODELS_TOKEN)".to_owned());
+            return Err("centinela review --ai: no AI provider credentials configured (set ANTHROPIC_API_KEY, GEMINI_API_KEY, or OPENAI_API_KEY)".to_owned());
         }
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -705,9 +710,21 @@ pub fn review_local_repo_with_ai(
                     "",
                     &effective,
                 )
-                .await
-                .map_err(|e| format!("centinela review --ai: {e}"))?;
-                verified = audit.findings;
+                .await;
+                match audit {
+                    // The review is already paid for: keep it.
+                    Err(err) => eprintln!(
+                        "centinela review --ai: verifier failed, keeping every finding: {err}"
+                    ),
+                    Ok(audit) => {
+                        if let Some(err) = audit.error {
+                            eprintln!(
+                                "centinela review --ai: verifier answer was unusable ({err}), keeping every finding"
+                            );
+                        }
+                        verified = audit.findings;
+                    }
+                }
             }
             Ok(verified)
         })?;
