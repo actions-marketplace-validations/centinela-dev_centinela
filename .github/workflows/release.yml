@@ -7,12 +7,12 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Release tag to build (e.g. v2.0.0). Defaults to current ref name.
+        description: Version to build (e.g. v2.0.0). Defaults to the current ref name.
         required: false
         type: string
         default: ''
       publish:
-        description: Upload assets to the GitHub Release (only when triggered manually).
+        description: Publish the GitHub Release. Run the workflow from the tag itself, not from a branch.
         required: false
         type: boolean
         default: false
@@ -29,33 +29,31 @@ jobs:
     name: Build (${{ matrix.target }})
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
+    env:
+      # Another compiler version would give other digests than the ones pinned before the tag.
+      RUSTUP_TOOLCHAIN: 1.101.0
     strategy:
       fail-fast: true
       matrix:
         include:
           - target: x86_64-unknown-linux-musl
             runner: ubuntu-latest
-            ext: tar.gz
             bin: centinela
             musl: true
           - target: aarch64-unknown-linux-musl
             runner: ubuntu-24.04-arm
-            ext: tar.gz
             bin: centinela
             musl: true
           - target: aarch64-apple-darwin
             runner: macos-15
-            ext: tar.gz
             bin: centinela
             musl: false
           - target: x86_64-apple-darwin
             runner: macos-15
-            ext: tar.gz
             bin: centinela
             musl: false
           - target: x86_64-pc-windows-msvc
             runner: windows-latest
-            ext: zip
             bin: centinela.exe
             musl: false
     steps:
@@ -77,6 +75,11 @@ jobs:
             echo "::error::Release tag must match vX.Y.Z (got: $version)"
             exit 1
           fi
+          # Building a branch under a tag's name would attest and publish code the tag does not have.
+          if [ "$INPUT_PUBLISH" = "true" ] && [ "$GITHUB_REF" != "refs/tags/$version" ]; then
+            echo "::error::To publish $version, run this workflow from that tag (got: $GITHUB_REF)"
+            exit 1
+          fi
           cargo_version="$(awk -F'"' '/^\[workspace\.package\]/{in_pkg=1;next} /^\[/{in_pkg=0} in_pkg && /^version[[:space:]]*=/{print $2; exit}' rust/Cargo.toml)"
           if [ "${version#v}" != "$cargo_version" ]; then
             if [ "$EVENT_NAME" = "push" ] || [ "$INPUT_PUBLISH" = "true" ]; then
@@ -95,11 +98,11 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends musl-tools
 
-      - name: Add Rust target
+      - name: Install the pinned Rust toolchain
         shell: bash
         env:
           TARGET: ${{ matrix.target }}
-        run: rustup target add "$TARGET"
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target "$TARGET"
 
       - name: Build centinela release binary
         shell: bash
@@ -109,6 +112,8 @@ jobs:
           CC_aarch64_unknown_linux_musl: musl-gcc
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+          # Without it the linker writes the build time into the executable.
+          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C link-arg=-Brepro
         run: |
           cargo build \
             --manifest-path rust/Cargo.toml \
@@ -118,32 +123,11 @@ jobs:
             -p centinela-cli \
             --bin centinela
 
-      - name: Package release archive
-        shell: bash
-        env:
-          VERSION: ${{ steps.meta.outputs.version }}
-          TARGET: ${{ matrix.target }}
-          EXT: ${{ matrix.ext }}
-          BIN: ${{ matrix.bin }}
-        run: |
-          stage="dist/stage"
-          mkdir -p "$stage" dist/out
-          cp "rust/target/${TARGET}/release/${BIN}" "${stage}/${BIN}"
-          cp LICENSE NOTICE "$stage/"
-          archive="centinela-${VERSION}-${TARGET}.${EXT}"
-          if [ "$EXT" = "tar.gz" ]; then
-            chmod +x "${stage}/${BIN}"
-            tar -C "$stage" -czf "dist/out/${archive}" "$BIN" LICENSE NOTICE
-          else
-            (cd "$stage" && 7z a -tzip "../out/${archive}" "$BIN" LICENSE NOTICE >/dev/null)
-          fi
-          ls -lh "dist/out/${archive}"
-
-      - name: Upload release archive
+      - name: Upload binary
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: release-${{ matrix.target }}
-          path: dist/out/*
+          name: binary-${{ matrix.target }}
+          path: rust/target/${{ matrix.target }}/release/${{ matrix.bin }}
           if-no-files-found: error
 
   release:
@@ -179,12 +163,27 @@ jobs:
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
-      - name: Download all release archives
+      - name: Download all binaries
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: release-*
-          merge-multiple: true
-          path: dist/release
+          pattern: binary-*
+          path: dist/bin
+
+      - name: Package release archives
+        shell: bash
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          mkdir -p dist/release
+          for dir in dist/bin/binary-*; do
+            target="${dir#dist/bin/binary-}"
+            case "$target" in
+              *windows*) bin=centinela.exe ext=zip ;;
+              *) bin=centinela ext=tar.gz ;;
+            esac
+            scripts/package-release.sh "$dir/$bin" "dist/release/centinela-${VERSION}-${target}.${ext}"
+          done
+          ls -lh dist/release
 
       - name: Generate SHA256SUMS.txt and Homebrew formula
         shell: bash
@@ -201,6 +200,19 @@ jobs:
             --version "$VERSION" \
             --homebrew-template packaging/homebrew/centinela.rb.tmpl \
             --homebrew-out dist/release/centinela.rb
+
+      # v1 runs on Node and has no digests to pin.
+      - name: Check the digests pinned in the Action
+        if: ${{ (github.event_name == 'push' || inputs.publish == true) && !startsWith(steps.meta.outputs.version, 'v1.') }}
+        shell: bash
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          node scripts/pin-action-checksums.mjs \
+            --checksums dist/release/SHA256SUMS.txt \
+            --version "$VERSION" \
+            --action action.yml \
+            --check
 
       - name: Attest build provenance
         if: ${{ github.event_name == 'push' || inputs.publish == true }}
@@ -227,6 +239,9 @@ jobs:
         run: |
           if gh release view "$VERSION" >/dev/null 2>&1; then
             gh release upload "$VERSION" dist/release/*
-          else
-            gh release create "$VERSION" dist/release/* --title "$VERSION" --generate-notes
+            exit 0
           fi
+          flags=(--verify-tag --title "$VERSION" --generate-notes)
+          # Otherwise GitHub marks a release candidate as the latest release.
+          if [[ "$VERSION" == *-* ]]; then flags+=(--prerelease); fi
+          gh release create "$VERSION" dist/release/* "${flags[@]}"

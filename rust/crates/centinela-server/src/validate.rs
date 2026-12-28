@@ -5,6 +5,7 @@ use centinela_core::run_event::{
     RUN_EVENT_STATUSES,
 };
 use regex::Regex;
+use serde::Serialize;
 use serde_json::{Map, Value};
 use std::collections::BTreeSet;
 use std::sync::OnceLock;
@@ -37,7 +38,7 @@ const TOP_KEYS: &[&str] = &[
     "usage",
 ];
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct ValidatedFinding {
     pub id: String,
     pub severity: String,
@@ -45,7 +46,7 @@ pub struct ValidatedFinding {
     pub is_new: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct ValidatedRunEvent {
     pub phase: String,
     pub kind: String,

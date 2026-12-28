@@ -1,11 +1,12 @@
 //! Self-hostable metadata-only Centinela HTTP server (Axum + bundled SQLite).
 
 pub mod auth;
+pub mod startup;
 pub mod storage;
 pub mod validate;
 
 use crate::auth::{verify_bearer_token, verify_github_signature};
-use crate::storage::{Store, SummaryFilter, WebhookDelivery};
+use crate::storage::{InsertOutcome, Store, SummaryFilter, WebhookDelivery};
 use crate::validate::validate_run_event;
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Query, State};
@@ -17,10 +18,14 @@ use centinela_core::config::parse_config_with_warn;
 use centinela_core::hash::sha256_hex;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use tokio::sync::Semaphore;
 use std::sync::{Arc, Mutex};
 
 const MAX_API_BODY_BYTES: usize = 256 * 1024;
 const MAX_WEBHOOK_BODY_BYTES: usize = 2 * 1024 * 1024;
+// Checking a pattern for backtracking can take milliseconds of CPU.
+const MAX_CHECKED_CUSTOM_RULES: usize = 100;
+const MAX_CONCURRENT_CONFIG_CHECKS: usize = 2;
 
 #[derive(Debug, Clone, Default)]
 pub struct ServerConfig {
@@ -31,6 +36,7 @@ pub struct ServerConfig {
 pub struct AppState {
     pub store: Mutex<Store>,
     pub config: ServerConfig,
+    config_checks: Arc<Semaphore>,
 }
 
 impl AppState {
@@ -38,6 +44,7 @@ impl AppState {
         Self {
             store: Mutex::new(store),
             config,
+            config_checks: Arc::new(Semaphore::new(MAX_CONCURRENT_CONFIG_CHECKS)),
         }
     }
 }
@@ -206,7 +213,13 @@ async fn ingest_event(
     })
     .await
     {
-        Ok((event_key, inserted)) => {
+        Ok((_, InsertOutcome::Conflict)) => error_response(
+            StatusCode::CONFLICT,
+            "idempotency-conflict",
+            "X-Idempotency-Key was already used for a different event",
+        ),
+        Ok((event_key, outcome)) => {
+            let inserted = outcome == InsertOutcome::Inserted;
             let status = if inserted {
                 StatusCode::CREATED
             } else {
@@ -276,9 +289,40 @@ async fn check_config(
         }
     };
 
-    let mut warnings = Vec::new();
-    match parse_config_with_warn(raw, &mut |w| warnings.push(w)) {
-        Ok(resolved) => (
+    let custom_rules = serde_json::from_str::<Value>(raw)
+        .ok()
+        .and_then(|config| config.pointer("/rules/custom")?.as_array().map(Vec::len))
+        .unwrap_or(0);
+    if custom_rules > MAX_CHECKED_CUSTOM_RULES {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "too-many-rules",
+            &format!("rules.custom has {custom_rules} rules; this endpoint checks at most {MAX_CHECKED_CUSTOM_RULES}"),
+        );
+    }
+
+    let raw = raw.to_owned();
+    let permit = state.config_checks.clone().acquire_owned().await;
+    let checked = tokio::task::spawn_blocking(move || {
+        // Held by the check itself: it keeps running when the client disconnects.
+        let _permit = permit;
+        let mut warnings = Vec::new();
+        parse_config_with_warn(&raw, &mut |w| warnings.push(w)).map(|config| (config, warnings))
+    })
+    .await;
+    let checked = match checked {
+        Ok(result) => result,
+        Err(err) => {
+            eprintln!("centinela-server: config check failed: {err}");
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "config-check-failed",
+                "internal error while checking the configuration",
+            );
+        }
+    };
+    match checked {
+        Ok((resolved, warnings)) => (
             StatusCode::OK,
             Json(json!({
                 "ok": true,
@@ -289,6 +333,13 @@ async fn check_config(
             .into_response(),
         Err(err) => error_response(StatusCode::BAD_REQUEST, "invalid-config", &err),
     }
+}
+
+/// Keeps a GitHub event or action name and drops anything else, so no caller text is stored.
+fn slug(value: &str) -> Option<String> {
+    let valid = (1..=64).contains(&value.len())
+        && value.bytes().all(|b| b.is_ascii_lowercase() || b == b'_');
+    valid.then(|| value.to_owned())
 }
 
 async fn github_webhook(
@@ -318,10 +369,8 @@ async fn github_webhook(
     let event = headers
         .get("x-github-event")
         .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && s.len() <= 64)
-        .unwrap_or("unknown")
-        .to_owned();
+        .and_then(|s| slug(s.trim()))
+        .unwrap_or_else(|| "unknown".to_owned());
 
     let payload: Value = match serde_json::from_slice(&body) {
         Ok(v) => v,
@@ -346,8 +395,9 @@ async fn github_webhook(
     let action = payload
         .get("action")
         .and_then(Value::as_str)
-        .filter(|s| s.len() <= 64)
-        .map(ToOwned::to_owned);
+        // For repository_dispatch the action is a name the caller chose.
+        .filter(|_| event != "repository_dispatch")
+        .and_then(slug);
     let repository_id = payload
         .pointer("/repository/id")
         .and_then(Value::as_i64)

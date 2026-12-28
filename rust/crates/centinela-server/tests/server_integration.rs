@@ -457,3 +457,126 @@ async fn summary_survives_extreme_integers_without_overflow() {
     assert!(summary["totalDurationMs"].as_i64().unwrap() > 0);
     assert!(summary["totalUsd"].as_f64().is_some());
 }
+
+fn open_app(webhook_secret: Option<&str>) -> axum::Router {
+    build_router(Arc::new(AppState::new(
+        Store::open_in_memory().unwrap(),
+        ServerConfig {
+            api_token: None,
+            webhook_secret: webhook_secret.map(str::to_owned),
+        },
+    )))
+}
+
+async fn send(app: &axum::Router, request: Request<Body>) -> (StatusCode, Value) {
+    response_json(app.clone().oneshot(request).await.unwrap()).await
+}
+
+fn post_event(event: &Value, key: Option<&str>) -> Request<Body> {
+    let mut request = Request::post("/v1/events");
+    if let Some(key) = key {
+        request = request.header("x-idempotency-key", key);
+    }
+    request.body(Body::from(event.to_string())).unwrap()
+}
+
+#[tokio::test]
+async fn an_idempotency_key_belongs_to_one_repository_and_one_payload() {
+    let app = open_app(None);
+    let first = sample_run_event(10, "abcdef1234567", "triage");
+    let mut other_repo = first.clone();
+    other_repo["repository"]["id"] = json!(2002);
+
+    assert_eq!(send(&app, post_event(&first, Some("k"))).await.0, StatusCode::CREATED);
+    assert_eq!(send(&app, post_event(&other_repo, Some("k"))).await.0, StatusCode::CREATED);
+
+    let (status, body) = send(&app, post_event(&first, Some("k"))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["deduplicated"], true);
+
+    let changed = sample_run_event(11, "abcdef1234567", "triage");
+    let (status, body) = send(&app, post_event(&changed, Some("k"))).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["error"], "idempotency-conflict");
+
+    let summary = Request::get("/v1/events/summary?repository_id=2002");
+    let (_, summary) = send(&app, summary.body(Body::empty()).unwrap()).await;
+    assert_eq!(summary["totalRuns"], 1);
+}
+
+#[tokio::test]
+async fn the_total_cost_is_unknown_when_a_run_has_no_known_price() {
+    let app = open_app(None);
+    let get_summary = || Request::get("/v1/events/summary").body(Body::empty()).unwrap();
+
+    let mut without_ai = sample_run_event(1, "abcdef1234567", "triage");
+    without_ai["usage"] = Value::Null;
+    send(&app, post_event(&without_ai, None)).await;
+    send(&app, post_event(&sample_run_event(2, "abcdef1234567", "ai-review"), None)).await;
+    let (_, summary) = send(&app, get_summary()).await;
+    assert!(summary["totalUsd"].as_f64().unwrap() > 0.0);
+    assert_eq!(summary["unpricedRuns"], 0);
+
+    let mut unpriced = sample_run_event(3, "abcdef1234567", "ai-review");
+    unpriced["usage"]["usd"] = Value::Null;
+    send(&app, post_event(&unpriced, None)).await;
+    let (_, summary) = send(&app, get_summary()).await;
+    assert_eq!(summary["totalUsd"], Value::Null);
+    assert_eq!(summary["unpricedRuns"], 1);
+}
+
+#[tokio::test]
+async fn check_config_limits_how_many_patterns_it_analyzes() {
+    let app = open_app(None);
+    let config = |count: usize| {
+        let rule = json!({ "id": "r", "severity": "suggestion", "message": "m", "pattern": "a?" });
+        let body = json!({ "rules": { "custom": vec![rule; count] } }).to_string();
+        Request::post("/v1/check-config").body(Body::from(body)).unwrap()
+    };
+
+    assert_eq!(send(&app, config(100)).await.0, StatusCode::OK);
+    let (status, body) = send(&app, config(101)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"], "too-many-rules");
+}
+
+#[tokio::test]
+async fn a_webhook_keeps_no_text_the_caller_chose() {
+    let app = open_app(Some("whsec"));
+    for (event, action, kept) in [
+        ("pull_request", "review_requested", json!("review_requested")),
+        ("pull_request", "alice said hello", Value::Null),
+        ("repository_dispatch", "deploy_for_alice", Value::Null),
+    ] {
+        let payload = json!({ "action": action }).to_string();
+        let request = Request::post("/webhooks/github")
+            .header("x-github-event", event)
+            .header("x-github-delivery", action)
+            .header("x-hub-signature-256", sign_github_payload("whsec", payload.as_bytes()))
+            .body(Body::from(payload))
+            .unwrap();
+        let (status, body) = send(&app, request).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        assert_eq!(body["event"], event);
+        assert_eq!(body["action"], kept, "{event} {action}");
+    }
+}
+
+#[tokio::test]
+async fn a_slow_config_check_does_not_hold_up_other_requests() {
+    let app = open_app(None);
+    let pattern = "a?".repeat(400);
+    let rule = json!({ "id": "r", "severity": "suggestion", "message": "m", "pattern": pattern });
+    let config = json!({ "rules": { "custom": vec![rule; 10] } }).to_string();
+
+    // One runtime thread: a check on it would finish before /healthz could answer.
+    tokio::select! {
+        biased;
+        _ = send(&app, Request::post("/v1/check-config").body(Body::from(config)).unwrap()) => {
+            panic!("the config check ran on the async thread");
+        }
+        (status, _) = send(&app, Request::get("/healthz").body(Body::empty()).unwrap()) => {
+            assert_eq!(status, StatusCode::OK);
+        }
+    }
+}

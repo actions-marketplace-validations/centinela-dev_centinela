@@ -1,13 +1,16 @@
 name: Centinela AI Code Review
-description: Zero-checkout PR & issue reviewer with deterministic checks and $0/seat BYOK AI (Anthropic, OpenAI, Gemini, GitHub Models).
+description: Zero-checkout PR & issue reviewer with deterministic checks and $0/seat BYOK AI (Anthropic, OpenAI, Gemini).
 author: centinela-dev
 branding:
   icon: shield
   color: orange
 
 # Native Rust v2 composite action template (fail-closed SHA-256 binary verification).
-# Before promoting this file to action.yml on a v2.x release tag, run:
-#   node scripts/pin-action-checksums.mjs --checksums SHA256SUMS.txt --action action.v2.yml
+# To release it:
+#   1. Bump the versions, copy this file to action.yml and run release.yml by hand without publishing.
+#   2. Take SHA256SUMS.txt from that run's bundle, then pin and commit:
+#      node scripts/pin-action-checksums.mjs --checksums SHA256SUMS.txt --action action.yml
+#   3. Tag that commit. The release is published only if the tag builds the same digests.
 inputs:
   app-client-id:
     description: Client ID of the GitHub App that posts as Centinela. Leave empty to post as github-actions.
@@ -62,7 +65,7 @@ inputs:
     required: false
     default: ''
   ai-provider:
-    description: AI provider override (auto, anthropic, openai, gemini, github-models).
+    description: AI provider override (auto, anthropic, openai, gemini). github-models is retired in v2 and stops the run.
     required: false
     default: ''
   anthropic-api-key:
@@ -82,7 +85,7 @@ inputs:
     required: false
     default: ''
   github-models-token:
-    description: Optional GitHub token with models:read permission for GitHub Models inference.
+    description: Retired in v2, which has no GitHub Models support. As the only AI credential it stops the run; remove it.
     required: false
     default: ''
 
@@ -170,6 +173,24 @@ runs:
         fi
         rm -f "$archive"
         echo "bin=$dest/$bin" >> "$GITHUB_OUTPUT"
+
+    # Learning runs still use the Node engine; every other run uses the binary.
+    - name: Read Node.js version
+      id: node
+      shell: bash
+      run: echo "version=$(cat "$GITHUB_ACTION_PATH/.nvmrc")" >> "$GITHUB_OUTPUT"
+
+    - name: Setup Node.js
+      uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      with:
+        node-version: ${{ steps.node.outputs.version }}
+        check-latest: true
+
+    - name: Install the Claude SDK
+      if: ${{ inputs.anthropic-federation-rule-id != '' }}
+      shell: bash
+      working-directory: ${{ github.action_path }}
+      run: npm ci --ignore-scripts --omit=dev --no-audit --no-fund
 
     - name: Install typos
       id: typos
@@ -304,6 +325,7 @@ runs:
         ANTHROPIC_WORKSPACE_ID: ${{ inputs.anthropic-workspace-id }}
       run: |
         set -euo pipefail
+        export CENTINELA_NODE_CLI="$GITHUB_ACTION_PATH/src/cli.mjs"
         if [ -n "$CENTINELA_AST_GREP_INSTALLED_BIN" ]; then export AST_GREP_BIN="$CENTINELA_AST_GREP_INSTALLED_BIN"; fi
         if [ -n "$CENTINELA_RUN_EVENTS_FILE_INPUT" ]; then export CENTINELA_RUN_EVENTS_FILE="$CENTINELA_RUN_EVENTS_FILE_INPUT"; fi
         if [ -n "$CENTINELA_CLOUD_URL_INPUT" ]; then export CENTINELA_CLOUD_URL="$CENTINELA_CLOUD_URL_INPUT"; fi

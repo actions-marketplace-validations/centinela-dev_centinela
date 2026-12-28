@@ -1,5 +1,6 @@
 //! Standalone binary entrypoint for self-hosted `centinela-server`.
 
+use centinela_server::startup::{resolve_api_token, resolve_db_path};
 use centinela_server::storage::Store;
 use centinela_server::{AppState, ServerConfig, build_router};
 use std::env;
@@ -22,19 +23,36 @@ async fn main() {
         std::process::exit(2);
     });
 
-    let store = match non_empty_env("CENTINELA_DB_PATH") {
-        Some(path) if path != ":memory:" => Store::open_file(&path).unwrap_or_else(|err| {
-            eprintln!("centinela-server: failed to open sqlite db at {path}: {err}");
-            std::process::exit(1);
-        }),
-        _ => Store::open_in_memory().unwrap_or_else(|err| {
-            eprintln!("centinela-server: failed to initialize in-memory sqlite db: {err}");
-            std::process::exit(1);
-        }),
+    // Lossy, so a token that is not UTF-8 counts as set and never as missing.
+    let raw_token = env::var_os("CENTINELA_API_TOKEN").map(|v| v.to_string_lossy().into_owned());
+    let api_token = resolve_api_token(raw_token.as_deref(), addr).unwrap_or_else(|err| {
+        eprintln!("centinela-server: {err}");
+        std::process::exit(2);
+    });
+    if api_token.is_none() {
+        eprintln!("centinela-server: warning: CENTINELA_API_TOKEN is not set; any local process can use the API");
+    }
+
+    let store = match resolve_db_path(env::var("CENTINELA_DB_PATH").ok().as_deref()) {
+        Some(path) => {
+            let store = Store::open_file(&path).unwrap_or_else(|err| {
+                eprintln!("centinela-server: failed to open sqlite db at {path}: {err}");
+                std::process::exit(1);
+            });
+            eprintln!("centinela-server: storing events in {path}");
+            store
+        }
+        None => {
+            eprintln!("centinela-server: warning: in-memory storage, events are lost on restart");
+            Store::open_in_memory().unwrap_or_else(|err| {
+                eprintln!("centinela-server: failed to initialize in-memory sqlite db: {err}");
+                std::process::exit(1);
+            })
+        }
     };
 
     let config = ServerConfig {
-        api_token: non_empty_env("CENTINELA_API_TOKEN"),
+        api_token,
         webhook_secret: non_empty_env("CENTINELA_WEBHOOK_SECRET"),
     };
 

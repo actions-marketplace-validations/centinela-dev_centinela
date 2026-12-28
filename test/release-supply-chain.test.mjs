@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { setTimeout } from 'node:timers/promises';
 import {
   REQUIRED_TARGETS,
   parseSha256Sums,
@@ -20,6 +21,22 @@ function buildSampleChecksums(version = 'v2.0.0') {
     const hex = `${idx + 1}`.repeat(64);
     return `${hex}  centinela-${version}-${spec.target}.${spec.ext}`;
   }).join('\n');
+}
+
+/** The script of a named workflow step, so a test can run it as the runner does. */
+function stepScript(yaml, name) {
+  const step = yaml.split(/^ +- (?=name: |uses: )/m).find(part => part.startsWith(`name: ${name}\n`));
+  const [, indent, script] = step?.match(/^( +)run: \|\n([\s\S]*)$/m) ?? [];
+  assert.ok(script, `no script in step "${name}"`);
+  return script.replace(new RegExp(`^${indent}  `, 'gm'), '');
+}
+
+function runStep(script, env) {
+  return spawnSync('bash', ['-eo', 'pipefail', '-c', script], {
+    cwd: new URL('.', ROOT).pathname,
+    env: { PATH: process.env.PATH, GITHUB_OUTPUT: '/dev/null', ...env },
+    encoding: 'utf8',
+  });
 }
 
 function extractInputNames(actionYaml) {
@@ -138,8 +155,14 @@ test('action.v2.yml maintains full input parity with action.yml and runs fail-cl
   const v2 = readFileSync(new URL('action.v2.yml', ROOT), 'utf8');
 
   assert.deepEqual(extractInputNames(v2), extractInputNames(v1));
-  assert.ok(!v2.includes('setup-node'));
-  assert.ok(!v2.includes('src/centinela.mjs'));
+  // Learning runs are delegated to the Node engine that ships with the Action.
+  assert.ok(v2.includes('CENTINELA_NODE_CLI="$GITHUB_ACTION_PATH/src/cli.mjs"'));
+  assert.ok(existsSync(new URL('src/cli.mjs', ROOT)) && existsSync(new URL('src/centinela.mjs', ROOT)));
+  const nodeSteps = yaml => yaml.match(/^    - name: Read Node\.js version[\s\S]*?npm ci[^\n]*\n/m)?.[0];
+  assert.equal(nodeSteps(v2), nodeSteps(v1));
+  // The Rust engine rejects GitHub Models, so v2 must not offer it.
+  assert.match(v2, /github-models-token:\n\s+description: Retired in v2/);
+  assert.ok(!/^description:.*GitHub Models/m.test(v2));
   assert.ok(v2.includes('CENTINELA_ENGINE: rust'));
   assert.ok(v2.includes('"$CENTINELA_BIN" action'));
   assert.ok(v2.includes('sha256sum --check --strict'));
@@ -249,4 +272,78 @@ test('release.yml enforces version regex consistency, Cargo.toml sync, no --clob
     /name:\s*Attest build provenance\s*\n\s*if:\s*\$\{\{\s*github\.event_name == 'push' \|\| inputs\.publish == true\s*\}\}/,
     'dry-run workflow_dispatch must not publish attestations',
   );
+});
+
+test('the same files always give the same release archive', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'centinela-pack-'));
+  try {
+    const pack = (binary, archive) =>
+      spawnSync('bash', [new URL('scripts/package-release.sh', ROOT).pathname, binary, archive]);
+    const packBoth = (run, mode) =>
+      [['centinela', 'tar.gz'], ['centinela.exe', 'zip']].map(([bin, ext]) => {
+        mkdirSync(join(dir, run), { recursive: true });
+        writeFileSync(join(dir, run, bin), 'binary', { mode });
+        const archive = join(dir, run, `centinela.${ext}`);
+        assert.equal(pack(join(dir, run, bin), archive).status, 0);
+        return readFileSync(archive).toString('hex');
+      });
+    const first = packBoth('first', 0o755);
+    // Zip timestamps have a resolution of two seconds.
+    await setTimeout(2_100);
+    assert.deepEqual(packBoth('second', 0o600), first);
+
+    writeFileSync(join(dir, 'empty'), '');
+    assert.notEqual(pack(join(dir, 'empty'), join(dir, 'empty.tar.gz')).status, 0);
+    assert.ok(!existsSync(join(dir, 'empty.tar.gz')));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('a manual run publishes a tag only from that tag', () => {
+  const releaseYml = readFileSync(new URL('.github/workflows/release.yml', ROOT), 'utf8');
+  const cargo = readFileSync(new URL('rust/Cargo.toml', ROOT), 'utf8');
+  const tag = `v${cargo.match(/^version = "([^"]+)"/m)[1]}`;
+  const resolve = (ref, publish) =>
+    runStep(stepScript(releaseYml, 'Resolve release version'), {
+      INPUT_TAG: tag,
+      INPUT_PUBLISH: publish,
+      REF_NAME: ref.split('/').pop(),
+      GITHUB_REF: ref,
+      EVENT_NAME: 'workflow_dispatch',
+    });
+
+  assert.equal(resolve('refs/heads/main', 'false').status, 0);
+  assert.equal(resolve(`refs/tags/${tag}`, 'true').status, 0);
+  for (const ref of ['refs/heads/main', `refs/heads/${tag}`, 'refs/tags/v0.0.1']) {
+    const { status, stdout } = resolve(ref, 'true');
+    assert.notEqual(status, 0, ref);
+    assert.match(stdout, /run this workflow from that tag/);
+  }
+});
+
+test('publishing never creates a tag and marks release candidates as prereleases', () => {
+  const releaseYml = readFileSync(new URL('.github/workflows/release.yml', ROOT), 'utf8');
+  const publish = version => {
+    const stub = 'gh() { if [ "$2" = view ]; then return 1; fi; printf "%s\\n" "$@"; }\n';
+    const { status, stdout } = runStep(stub + stepScript(releaseYml, 'Publish GitHub Release assets'), {
+      VERSION: version,
+    });
+    assert.equal(status, 0);
+    return stdout.split('\n');
+  };
+
+  assert.ok(publish('v2.0.0').includes('--verify-tag'));
+  assert.ok(!publish('v2.0.0').includes('--prerelease'));
+  assert.ok(publish('v2.0.0-rc.1').includes('--prerelease'));
+});
+
+test('a v2 release is published only after its digests match the ones pinned in action.yml', () => {
+  const releaseYml = readFileSync(new URL('.github/workflows/release.yml', ROOT), 'utf8');
+  const check = releaseYml.indexOf('- name: Check the digests pinned in the Action');
+  assert.ok(check > 0 && check < releaseYml.indexOf('- name: Attest build provenance'));
+  const script = stepScript(releaseYml, 'Check the digests pinned in the Action');
+  assert.match(script, /--action action\.yml/);
+  assert.match(script, /--check/);
+  assert.ok(releaseYml.includes("!startsWith(steps.meta.outputs.version, 'v1.')"));
 });

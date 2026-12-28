@@ -13,6 +13,16 @@ use std::time::Duration;
 pub enum StorageError {
     #[error("sqlite error: {0}")]
     Sqlite(#[from] rusqlite::Error),
+    #[error("serialization error: {0}")]
+    Json(#[from] serde_json::Error),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InsertOutcome {
+    Inserted,
+    Duplicate,
+    /// The key already belongs to an event with other content.
+    Conflict,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -46,7 +56,9 @@ pub struct EventsSummary {
     pub total_runs: i64,
     pub approved_runs: i64,
     pub total_duration_ms: i64,
-    pub total_usd: f64,
+    /// `None` when a run used a model without a known price, as in a run's own usage.
+    pub total_usd: Option<f64>,
+    pub unpriced_runs: i64,
     pub total_input_tokens: i64,
     pub total_output_tokens: i64,
     pub by_phase: BTreeMap<String, i64>,
@@ -74,6 +86,7 @@ PRAGMA foreign_keys = ON;
 
 CREATE TABLE IF NOT EXISTS run_events (
     event_key TEXT PRIMARY KEY,
+    content_sha256 TEXT NOT NULL,
     phase TEXT NOT NULL,
     kind TEXT NOT NULL,
     at TEXT NOT NULL,
@@ -161,28 +174,21 @@ impl Store {
         Ok(())
     }
 
-    /// Inserts a validated run event idempotently. Returns `(event_key, inserted_new)`.
+    /// Inserts a validated run event idempotently. An explicit key only identifies events of its own
+    /// repository; without one, the event's content is the key.
     pub fn insert_run_event(
         &mut self,
         event: &ValidatedRunEvent,
         explicit_idempotency_key: Option<&str>,
-    ) -> Result<(String, bool), StorageError> {
-        let event_key = match explicit_idempotency_key
-            .map(str::trim)
-            .filter(|k| !k.is_empty() && k.len() <= 128)
-        {
-            Some(k) => sha256_hex(&format!("idem:{k}")),
-            None => sha256_hex(&format!(
-                "{}:{}:{}:{}:{}:{}:{}:{}",
-                event.repository_id.unwrap_or(0),
+    ) -> Result<(String, InsertOutcome), StorageError> {
+        let content_sha256 = sha256_hex(&serde_json::to_string(event)?);
+        let event_key = match explicit_idempotency_key {
+            Some(k) => sha256_hex(&format!(
+                "idem:{}:{}:{k}",
                 event.owner_id.unwrap_or(0),
-                event.phase,
-                event.kind,
-                event.number,
-                event.head_sha.as_deref().unwrap_or(""),
-                event.at,
-                event.outcome
+                event.repository_id.unwrap_or(0)
             )),
+            None => content_sha256.clone(),
         };
 
         let tx = self
@@ -192,7 +198,7 @@ impl Store {
         let inserted_rows = tx.execute(
             r#"
             INSERT OR IGNORE INTO run_events (
-                event_key, phase, kind, at, duration_ms, repository_id, owner_id, number,
+                event_key, content_sha256, phase, kind, at, duration_ms, repository_id, owner_id, number,
                 head_sha, default_branch, engine_version, engine_rules,
                 author_first_time, author_bot, author_maintainer,
                 language, mode, profile, state, outcome, approved, status_csv,
@@ -206,11 +212,12 @@ impl Store {
                 ?16, ?17, ?18, ?19, ?20, ?21, ?22,
                 ?23, ?24, ?25, ?26, ?27,
                 ?28, ?29,
-                ?30, ?31, ?32, ?33, ?34, ?35
+                ?30, ?31, ?32, ?33, ?34, ?35, ?36
             )
             "#,
             params![
                 &event_key,
+                &content_sha256,
                 &event.phase,
                 &event.kind,
                 &event.at,
@@ -248,7 +255,17 @@ impl Store {
             ],
         )?;
         if inserted_rows == 0 {
-            return Ok((event_key, false));
+            let stored: String = tx.query_row(
+                "SELECT content_sha256 FROM run_events WHERE event_key = ?1",
+                [&event_key],
+                |row| row.get(0),
+            )?;
+            let outcome = if stored == content_sha256 {
+                InsertOutcome::Duplicate
+            } else {
+                InsertOutcome::Conflict
+            };
+            return Ok((event_key, outcome));
         }
 
         {
@@ -267,7 +284,7 @@ impl Store {
         }
 
         tx.commit()?;
-        Ok((event_key, true))
+        Ok((event_key, InsertOutcome::Inserted))
     }
 
     pub fn summarize_events(&self, filter: &SummaryFilter) -> Result<EventsSummary, StorageError> {
@@ -290,7 +307,8 @@ impl Store {
                 TOTAL(maintainer_count),
                 TOTAL(suggestion_count),
                 TOTAL(new_count),
-                TOTAL(resolved_count)
+                TOTAL(resolved_count),
+                TOTAL(usage_input IS NOT NULL AND usage_usd IS NULL)
             FROM run_events
             {where_clause}
             "#
@@ -307,7 +325,8 @@ impl Store {
             suggestion,
             new,
             resolved,
-        ): (i64, i64, i64, f64, i64, i64, i64, i64, i64, i64, i64) = {
+            unpriced_runs,
+        ): (i64, i64, i64, f64, i64, i64, i64, i64, i64, i64, i64, i64) = {
             let mut stmt = tx.prepare(&totals_sql)?;
             stmt.query_row(params_from_iter(filter_params.iter()), |row| {
                 Ok((
@@ -322,6 +341,7 @@ impl Store {
                     saturating_total_i64(row.get::<_, f64>(8)?),
                     saturating_total_i64(row.get::<_, f64>(9)?),
                     saturating_total_i64(row.get::<_, f64>(10)?),
+                    saturating_total_i64(row.get::<_, f64>(11)?),
                 ))
             })?
         };
@@ -381,13 +401,14 @@ impl Store {
 
         tx.commit()?;
 
-        let total_usd = sanitize_total_usd(raw_usd);
+        let total_usd = (unpriced_runs == 0).then(|| sanitize_total_usd(raw_usd));
 
         Ok(EventsSummary {
             total_runs,
             approved_runs,
             total_duration_ms,
             total_usd,
+            unpriced_runs,
             total_input_tokens,
             total_output_tokens,
             by_phase,
