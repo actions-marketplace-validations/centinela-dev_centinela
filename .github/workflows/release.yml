@@ -1,0 +1,220 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to build (e.g. v2.0.0). Defaults to current ref name.
+        required: false
+        type: string
+        default: ''
+      publish:
+        description: Upload assets to the GitHub Release (only when triggered manually).
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build (${{ matrix.target }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            runner: ubuntu-latest
+            ext: tar.gz
+            bin: centinela
+            musl: true
+          - target: aarch64-unknown-linux-musl
+            runner: ubuntu-24.04-arm
+            ext: tar.gz
+            bin: centinela
+            musl: true
+          - target: aarch64-apple-darwin
+            runner: macos-15
+            ext: tar.gz
+            bin: centinela
+            musl: false
+          - target: x86_64-apple-darwin
+            runner: macos-15
+            ext: tar.gz
+            bin: centinela
+            musl: false
+          - target: x86_64-pc-windows-msvc
+            runner: windows-latest
+            ext: zip
+            bin: centinela.exe
+            musl: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Resolve release version
+        id: meta
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          version="${INPUT_TAG:-$REF_NAME}"
+          if [[ ! "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$ ]]; then
+            echo "::error::Release tag must match vX.Y.Z (got: $version)"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Install musl toolchain
+        if: ${{ matrix.musl }}
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools
+
+      - name: Add Rust target
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: rustup target add "$TARGET"
+
+      - name: Build centinela release binary
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          CC_aarch64_unknown_linux_musl: musl-gcc
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+        run: |
+          cargo build \
+            --manifest-path rust/Cargo.toml \
+            --release \
+            --locked \
+            --target "$TARGET" \
+            -p centinela-cli \
+            --bin centinela
+
+      - name: Package release archive
+        shell: bash
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          TARGET: ${{ matrix.target }}
+          EXT: ${{ matrix.ext }}
+          BIN: ${{ matrix.bin }}
+        run: |
+          stage="dist/stage"
+          mkdir -p "$stage" dist/out
+          cp "rust/target/${TARGET}/release/${BIN}" "${stage}/${BIN}"
+          cp LICENSE NOTICE "$stage/"
+          archive="centinela-${VERSION}-${TARGET}.${EXT}"
+          if [ "$EXT" = "tar.gz" ]; then
+            chmod +x "${stage}/${BIN}"
+            tar -C "$stage" -czf "dist/out/${archive}" "$BIN" LICENSE NOTICE
+          else
+            (cd "$stage" && 7z a -tzip "../out/${archive}" "$BIN" LICENSE NOTICE >/dev/null)
+          fi
+          ls -lh "dist/out/${archive}"
+
+      - name: Upload release archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-${{ matrix.target }}
+          path: dist/out/*
+          if-no-files-found: error
+
+  release:
+    name: Checksums, Attestations & Publish
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .nvmrc
+          check-latest: true
+
+      - name: Resolve release version
+        id: meta
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          version="${INPUT_TAG:-$REF_NAME}"
+          if [[ ! "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$ ]]; then
+            echo "::error::Release tag must match vX.Y.Z (got: $version)"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Download all release archives
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: dist/release
+
+      - name: Generate SHA256SUMS.txt and Homebrew formula
+        shell: bash
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          (
+            cd dist/release
+            LC_ALL=C sha256sum centinela-* | LC_ALL=C sort -k2 > SHA256SUMS.txt
+          )
+          cat dist/release/SHA256SUMS.txt
+          node scripts/pin-action-checksums.mjs \
+            --checksums dist/release/SHA256SUMS.txt \
+            --version "$VERSION" \
+            --homebrew-template packaging/homebrew/centinela.rb.tmpl \
+            --homebrew-out dist/release/centinela.rb
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            dist/release/centinela-*.tar.gz
+            dist/release/centinela-*.zip
+            dist/release/SHA256SUMS.txt
+
+      - name: Upload assembled release bundle
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-bundle-${{ steps.meta.outputs.version }}
+          path: dist/release/*
+          if-no-files-found: error
+
+      - name: Publish GitHub Release assets
+        if: ${{ github.event_name == 'push' || inputs.publish == true }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          if gh release view "$VERSION" >/dev/null 2>&1; then
+            gh release upload "$VERSION" dist/release/* --clobber
+          else
+            gh release create "$VERSION" dist/release/* --title "$VERSION" --generate-notes
+          fi
