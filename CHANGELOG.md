@@ -4,9 +4,13 @@ All notable changes to Centinela are documented in this file.
 
 ## [Unreleased]
 
+## [1.16.3] - 2026-12-28
+
 ### Fixed
 - **Pull request checkouts started by a comment (`src/lib/workflows.mjs`, `src/lib/render.mjs`):** `workflow-pr-target-checkout` now covers `issue_comment` workflows, which run with the base repository's token and secrets. Fetching `refs/pull/N`, `pull/N/head` or `gh pr checkout` blocks, and a `ref` computed in an earlier step needs a maintainer. Before, only `pull_request_target` and `workflow_run` were checked.
 - **Actions in the workflow checks (`src/lib/workflows.mjs`, `src/centinela.mjs`, `src/cli-review.mjs`):** changed `action.yml` files get the script injection, pull request checkout and pinning checks. Before, moving a step from a workflow to a composite action hid it from them.
+- **Canonical Apache-2.0 license detection (`LICENSE`, `NOTICE`, `package.json`):** restored the verbatim Apache-2.0 license text (including the `APPENDIX`) and moved the copyright notice to `NOTICE`, so GitHub and SPDX scanners recognize the repository as `Apache-2.0`.
+- **Dated Gemini pricing (`src/lib/providers.mjs`, `src/lib/ai.mjs`, `src/lib/run-event.mjs`, `src/centinela.mjs`):** added explicit pricing for `gemini-3.8-flash` (`$0.75/$3.75` through `2026-12-31`, doubling to `$1.50/$7.50` with `0.1x` cache reads starting `2027-01-01T00:00:00Z`) and `gemini-4-helium` (`$1.50/$7.50`), threading injected timestamps into cost estimation so `ai.maxCostUsdPerMonth` and cost telemetry do not undercount Gemini spend.
 
 ## [1.16.2] - 2026-12-25
 
