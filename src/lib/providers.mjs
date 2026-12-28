@@ -9,10 +9,13 @@ const OPENAI_API = 'https://api.openai.com/v1';
 const GITHUB_MODELS_API = 'https://models.github.ai/inference';
 const GEMINI_API = 'https://generativelanguage.googleapis.com/v1beta';
 const REQUEST_TIMEOUT_MS = 8 * 60_000;
-/** What OpenAI recommends reserving for a reasoning model, whose reasoning counts as output. */
-const REASONING_MIN_OUTPUT_TOKENS = 25_000;
-/** About what a model writes within REQUEST_TIMEOUT_MS, since answers are not streamed. */
-const REASONING_MAX_OUTPUT_TOKENS = 32_000;
+/** What OpenAI recommends reserving for reasoning, and what fits in REQUEST_TIMEOUT_MS unstreamed. */
+const REASONING_OUTPUT_TOKENS = 25_000;
+/** Models whose pages list `none` and `low`, and that reason at `medium` unless told otherwise. */
+const ACCEPTS_NO_EFFORT =
+  /^(?:[\w.-]+\/)?gpt-(?:5\.5|5\.6-(?:sol|terra|luna)|6-(?:sol|luna))(?:-\d{4}-\d{2}-\d{2})?$/i;
+const ACCEPTS_LOW_EFFORT =
+  /^(?:[\w.-]+\/)?gpt-(?:5\.5|5\.6-(?:sol|terra|luna)|6-(?:sol|luna)|6\.1-(?:sol|terra))(?:-\d{4}-\d{2}-\d{2})?$/i;
 /** Synthetic id prefix for Gemini tool calls that arrive without one. */
 const GEMINI_CALL_PREFIX = 'gemini-call-';
 
@@ -84,12 +87,24 @@ const MODEL_PRICING = [
   ],
   [/haiku/i, { in: 1, out: 5, cacheRead: 0.1 }],
   [
-    /gpt-6[-.]2-sol/i,
+    /gpt-6[-.][12]-sol/i,
     { in: 2, out: 10, cacheRead: 0.05, long: { over: 272_000, in: 4, out: 15 } },
+  ],
+  [
+    /gpt-6-sol/i,
+    { in: 2, out: 10, cacheRead: 0.1, long: { over: 272_000, in: 4, out: 15 } },
+  ],
+  [
+    /gpt-6[-.]1-terra/i,
+    { in: 1, out: 5, cacheRead: 0.05, long: { over: 272_000, in: 2, out: 7.5 } },
   ],
   [
     /gpt-6-luna/i,
     { in: 0.1, out: 0.5, cacheRead: 0.1, long: { over: 272_000, in: 0.2, out: 0.75 } },
+  ],
+  [
+    /gpt-5[-.]5-pro/i,
+    { in: 30, out: 180, cacheRead: 1, long: { over: 272_000, in: 60, out: 270 } },
   ],
   [
     /gpt-5[-.](?:5|6-sol)/i,
@@ -97,7 +112,7 @@ const MODEL_PRICING = [
   ],
   [/gpt-4\.1-mini/i, { in: 0.4, out: 1.6, cacheRead: 0.25 }],
   [/gpt-4\.1/i, { in: 2, out: 8, cacheRead: 0.25 }],
-  [/gpt-4o-mini/i, { in: 0.4, out: 1.6, cacheRead: 0.5 }],
+  [/gpt-4o-mini/i, { in: 0.15, out: 0.6, cacheRead: 0.5 }],
   [/gpt-5|gpt-4o/i, { in: 2.5, out: 10, cacheRead: 0.5 }],
   [
     /gemini-3[-.]8-flash/i,
@@ -233,11 +248,14 @@ export function isGpt56OrLater(model = '') {
 }
 
 /** The output limit sent for a call without tools that asks for `requested` tokens. */
-export function outputTokenLimit({ provider, model, requested, reserveReasoning = false }) {
-  if (reserveReasoning && isGpt56OrLater(model)) {
-    return Math.min(Math.max(requested, REASONING_MIN_OUTPUT_TOKENS), REASONING_MAX_OUTPUT_TOKENS);
-  }
+export function outputTokenLimit({ provider, model, requested, openAiHost = false }) {
+  if (openAiHost && isGpt56OrLater(model)) return REASONING_OUTPUT_TOKENS;
   return Math.min(requested, providerCapabilities(provider).maxOutputTokens ?? Infinity);
+}
+
+/** Whether OpenAI serves this model's tool calls only through the Responses API. */
+export function lacksChatTools({ model, openAiHost = false }) {
+  return openAiHost && isGpt56OrLater(model) && !ACCEPTS_NO_EFFORT.test(model);
 }
 
 /** OpenAI itself, regional hosts included; compatible servers may have lower output limits. */
@@ -473,7 +491,7 @@ export function createOpenAiFetchModel({
   const endpoint = `${baseUrl.replace(/\/+$/, '')}/chat/completions`;
   const caps = {
     ...providerCapabilities(provider),
-    reserveReasoning: provider === 'openai' && isOpenAiUrl(baseUrl),
+    openAiHost: provider === 'openai' && isOpenAiUrl(baseUrl),
   };
 
   function toOpenAiMessages(system, messages = []) {
@@ -528,16 +546,22 @@ export function createOpenAiFetchModel({
         provider,
         model,
         requested: params.max_tokens ?? 4096,
-        reserveReasoning: caps.reserveReasoning && !hasTools,
+        openAiHost: caps.openAiHost && !hasTools,
       }),
     };
     if (hasTools) {
-      // Over chat completions this model rejects tools at any other effort.
-      if (/^gpt-6-luna/i.test(model)) body.reasoning_effort = 'none';
       body.tools = params.tools.map(t => ({
         type: 'function',
         function: { name: t.name, description: t.description, parameters: t.input_schema },
       }));
+    }
+    if (provider === 'openai') {
+      if (hasTools) {
+        // Over chat completions these models reject tools at any other effort.
+        if (ACCEPTS_NO_EFFORT.test(model)) body.reasoning_effort = 'none';
+      } else if (params.output_config?.effort === 'low' && ACCEPTS_LOW_EFFORT.test(model)) {
+        body.reasoning_effort = 'low';
+      }
     }
     const schema = params.output_config?.format?.schema;
     if (schema) {

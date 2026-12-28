@@ -813,7 +813,7 @@ test('AI distiller generalizes maintainer comments, issues read cited code on ma
     model: {
       messages: {
         create: async () => ({
-          usage: { input_tokens: 200, output_tokens: 80 },
+          usage: { input_tokens: 200, output_tokens: 80, cache_creation_input_tokens: 70 },
           content: [
             {
               type: 'text',
@@ -847,6 +847,7 @@ test('AI distiller generalizes maintainer comments, issues read cited code on ma
   });
   assert.equal(distilled.candidates.length, 1);
   assert.equal(distilled.candidates[0].id, 'sqlite-blob-attachments');
+  assert.deepEqual(distilled.usage, { input: 200, output: 80, cacheWrite: 70 });
 
   const locs = extractCitedLocations(
     'See `packages/server/src/trpc/routers/products/queries.ts:566-577` and `../bad.ts:1`.'
@@ -3445,6 +3446,30 @@ test('Phase 3 adversarial regressions: file-level comment split, non-ast-grep sg
         }),
       /model returned "refusal"/
     );
+
+    // An unusable verifier answer keeps the findings and says so.
+    const warnings = [];
+    const finding = { file: 'base.ts', line: 1, category: 'memory', severity: 'suggestion', title: 't', detail: 'd' };
+    const reviewed = await reviewLocalRepo({
+      dir: repoDir,
+      ai: true,
+      warn: line => warnings.push(line),
+      model: {
+        messages: { create: async () => ({ stop_reason: 'max_tokens', content: [] }) },
+        beta: {
+          messages: {
+            stream: () => ({
+              finalMessage: async () => ({
+                stop_reason: 'end_turn',
+                content: [{ type: 'text', text: JSON.stringify({ summary: 's', findings: [finding] }) }],
+              }),
+            }),
+          },
+        },
+      },
+    });
+    assert.ok(reviewed.findings.some(f => f.source === 'ai'));
+    assert.ok(warnings.some(line => line.includes('verifier answer was truncated')), warnings.join('\n'));
   } finally {
     await rm(repoDir, { recursive: true, force: true });
     await rm(outerDir, { recursive: true, force: true });
@@ -4140,7 +4165,7 @@ test('distillRegressionsWithAi and validateRegressionCandidates strictly validat
     model: {
       messages: {
         create: async () => ({
-          usage: { input_tokens: 320, output_tokens: 180 },
+          usage: { input_tokens: 320, output_tokens: 180, cache_read_input_tokens: 40, cache_creation_input_tokens: 90 },
           content: [
             {
               type: 'text',
@@ -4219,6 +4244,7 @@ test('distillRegressionsWithAi and validateRegressionCandidates strictly validat
   });
 
   assert.equal(distilled.learnings.length, 1);
+  assert.deepEqual(distilled.usage, { input: 320, output: 180, cacheRead: 40, cacheWrite: 90 });
   assert.equal(distilled.learnings[0].pattern, null, 'invalid regex pattern safely cleared to null');
   assert.equal(distilled.learnings[0].origin.kind, 'regression');
   assert.equal(distilled.learnings[0].origin.regressedPr, 400);
@@ -4801,12 +4827,12 @@ test('OpenAI defaults reserve output for reasoning, and compatible servers keep 
   };
 
   const deep = await review({});
-  assert.deepEqual([deep.model, deep.limit], ['gpt-6.2-sol', 32_000]);
+  assert.deepEqual([deep.model, deep.limit], ['gpt-6.2-sol', 25_000]);
   assert.equal(deep.url, 'https://api.openai.com/v1/chat/completions');
   assert.deepEqual(deep.usage, { input: 20, output: 5, cacheRead: 30, cacheWrite: 50 });
   const fast = await review({ tier: 'fast' });
   assert.deepEqual([fast.model, fast.limit], ['gpt-6-luna', 25_000]);
-  assert.equal((await review({ baseUrl: 'https://eu.api.openai.com/v1' })).limit, 32_000);
+  assert.equal((await review({ baseUrl: 'https://eu.api.openai.com/v1' })).limit, 25_000);
 
   for (const [baseUrl, model] of [
     ['https://openrouter.ai/api/v1', 'openai/gpt-6.2-sol'],
@@ -4819,41 +4845,115 @@ test('OpenAI defaults reserve output for reasoning, and compatible servers keep 
   }
 });
 
-test('the OpenAI explorer turns reasoning off for gpt-6-luna and answers every tool call', async () => {
-  const explore = async fastModel => {
-    const sent = [];
-    const calls = Array.from({ length: 6 }, (_, i) => ({
-      id: `call-${i}`,
-      type: 'function',
-      function: { name: 'unknown_tool', arguments: '{}' },
-    }));
-    const model = createFetchProvider({
-      provider: 'openai',
-      env: { OPENAI_API_KEY: 'k' },
-      fetchImpl: chatServer(sent, [
-        { choices: [{ finish_reason: 'tool_calls', message: { content: null, tool_calls: calls } }] },
-      ]),
-    });
-    const { steps } = await exploreContext({
-      model,
-      prompt: { user: 'diff' },
-      client: {},
-      pr: { number: 1, base: { sha: 'a' }, head: { sha: 'b' } },
-      config: resolveConfig({ ai: fastModel ? { fastModel } : {} }),
-    });
-    return { sent, steps };
-  };
+const toolCallAnswer = count => ({
+  choices: [
+    {
+      finish_reason: 'tool_calls',
+      message: {
+        content: null,
+        tool_calls: Array.from({ length: count }, (_, i) => ({
+          id: `call-${i}`,
+          type: 'function',
+          function: { name: 'unknown_tool', arguments: '{}' },
+        })),
+      },
+    },
+  ],
+  usage: { prompt_tokens: 100, completion_tokens: 5 },
+});
 
-  const { sent, steps } = await explore();
+const exploreWithOpenAi = async ({ ai = {}, baseUrl, answers = [], fetchImpl }) => {
+  const sent = [];
+  const explored = await exploreContext({
+    model: createFetchProvider({
+      provider: 'openai',
+      env: { OPENAI_API_KEY: 'k', OPENAI_BASE_URL: baseUrl },
+      fetchImpl: fetchImpl ?? chatServer(sent, answers),
+    }),
+    prompt: { user: 'diff' },
+    client: {},
+    pr: { number: 1, base: { sha: 'a' }, head: { sha: 'b' } },
+    config: resolveConfig({ ai }),
+  });
+  return { sent, ...explored };
+};
+
+test('the OpenAI explorer answers every tool call and turns reasoning off where tools need it', async () => {
+  const { sent, steps } = await exploreWithOpenAi({ answers: [toolCallAnswer(6)] });
   assert.equal(sent[0].model, 'gpt-6-luna');
-  assert.equal(sent[0].reasoning_effort, 'none');
   assert.equal(sent[0].max_completion_tokens, 2_048);
   assert.equal(steps, 4);
   const results = sent[1].messages.filter(m => m.role === 'tool');
   assert.deepEqual(results.map(m => m.tool_call_id), [0, 1, 2, 3, 4, 5].map(i => `call-${i}`));
   assert.deepEqual(results.map(m => m.content.startsWith('Skipped')), [false, false, false, false, true, true]);
 
-  assert.equal((await explore('gpt-4.1-mini')).sent[0].reasoning_effort, undefined);
+  const gateway = 'https://gateway.example.com/v1';
+  for (const [fastModel, baseUrl, effort] of [
+    ['gpt-6-luna', undefined, 'none'],
+    ['gpt-5.6-terra', undefined, 'none'],
+    ['gpt-5.5-2026-04-23', undefined, 'none'],
+    ['openai/gpt-6-sol', gateway, 'none'],
+    ['gpt-4.1-mini', undefined, undefined],
+    ['openai/gpt-6.2-sol', gateway, undefined],
+    ['qwen3-coder', gateway, undefined],
+  ]) {
+    const { sent } = await exploreWithOpenAi({ ai: { fastModel }, baseUrl });
+    assert.equal(sent[0].model, fastModel);
+    assert.equal(sent[0].reasoning_effort, effort, fastModel);
+  }
+});
+
+test('the explorer is skipped for OpenAI models that cannot call tools over chat completions', async () => {
+  for (const ai of [{ fastModel: '', model: 'gpt-6.2-sol' }, { fastModel: 'gpt-6.1-terra' }]) {
+    const { sent, skipped, usages } = await exploreWithOpenAi({ ai });
+    assert.equal(sent.length, 0);
+    assert.deepEqual(usages, []);
+    assert.match(skipped, /cannot call tools over chat completions/);
+  }
+});
+
+test('low effort reaches only the models that document it, and an unusable verifier answer is reported', async () => {
+  const verify = async ({ model, baseUrl, answer }) => {
+    const sent = [];
+    const audit = await verifyFindings({
+      model: createFetchProvider({
+        provider: 'openai',
+        env: { OPENAI_API_KEY: 'k', OPENAI_BASE_URL: baseUrl },
+        fetchImpl: chatServer(sent, [answer]),
+      }),
+      prompt: { user: 'diff' },
+      findings: [{ file: 'a.ts', line: 1, category: 'memory', severity: 'blocking', title: 't', detail: 'd' }],
+      config: resolveConfig({ ai: model ? { verifierModel: model } : {} }),
+    });
+    return { effort: sent[0].reasoning_effort, limit: sent[0].max_completion_tokens, audit };
+  };
+  const answer = (content, finish_reason = 'stop') => ({ choices: [{ finish_reason, message: { content } }] });
+  const keep = answer('{"decisions":[]}');
+  const gateway = 'https://gateway.example.com/v1';
+  for (const [model, baseUrl, effort, limit] of [
+    [undefined, undefined, 'low', 25_000],
+    [undefined, gateway, 'low', 4_096],
+    ['openai/gpt-6.1-terra', gateway, 'low', 4_096],
+    // These reason only when asked to, or do not document `low`.
+    ['gpt-5.4', undefined, undefined, 4_096],
+    ['gpt-6.2-sol', undefined, undefined, 25_000],
+    ['gpt-4.1-mini', undefined, undefined, 4_096],
+    ['gpt-oss:20b', 'http://localhost:11434/v1', undefined, 4_096],
+  ]) {
+    const sent = await verify({ model, baseUrl, answer: keep });
+    assert.deepEqual([sent.effort, sent.limit, sent.audit.unusable], [effort, limit, undefined], model);
+  }
+
+  for (const [bad, unusable] of [
+    [answer('', 'length'), 'truncated'],
+    [answer('{"decisions":[', 'length'), 'truncated'],
+    [answer(''), 'empty'],
+    [answer('Looks fine.'), 'unreadable'],
+  ]) {
+    const { audit } = await verify({ answer: bad });
+    assert.equal(audit.unusable, unusable);
+    assert.equal(audit.findings.length, 1);
+  }
 });
 
 test('Gemini gets back the id of each call, and never an id it did not send', async () => {

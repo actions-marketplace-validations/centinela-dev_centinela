@@ -72,13 +72,18 @@ mod tests {
     }
 
     #[test]
-    fn older_openai_models_price_at_their_list_rates() {
+    fn other_openai_models_price_at_their_list_rates() {
         for (model, input, cached, output) in [
+            ("gpt-6.1-sol", 2.0, 0.1, 10.0),
+            ("gpt-6-sol", 2.0, 0.2, 10.0),
+            ("gpt-6.1-terra", 1.0, 0.05, 5.0),
             ("gpt-5.6-sol", 5.0, 0.5, 30.0),
+            ("gpt-5.5-pro", 30.0, 30.0, 180.0),
             ("gpt-5.5", 5.0, 0.5, 30.0),
             ("gpt-5", 2.5, 1.25, 10.0),
             ("gpt-4.1", 2.0, 0.5, 8.0),
             ("gpt-4.1-mini", 0.4, 0.1, 1.6),
+            ("gpt-4o-mini", 0.15, 0.075, 0.6),
         ] {
             let usage = RawUsage {
                 input: Some(100_000.0),

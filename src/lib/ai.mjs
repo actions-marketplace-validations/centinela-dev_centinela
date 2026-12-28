@@ -4,6 +4,7 @@ import {
   createFetchProvider,
   estimateCostUsd,
   isGpt56OrLater,
+  lacksChatTools,
   outputTokenLimit,
   providerCapabilities,
   resolveModelForProvider,
@@ -672,7 +673,7 @@ export function estimateMaxReviewCostUsd({
   tier = 'deep',
   agentic = config.ai?.agentic !== false,
   maxInputTokens = config.ai?.maxInputTokens ?? 180_000,
-  reserveReasoning = false,
+  openAiHost = false,
   now = Date.now(),
 } = {}) {
   const costOf = (model, usage) => {
@@ -683,7 +684,7 @@ export function estimateMaxReviewCostUsd({
     return estimateCostUsd({ model, provider, usage: billed, now });
   };
   const outputLimit = (model, requested) =>
-    provider ? outputTokenLimit({ provider, model, requested, reserveReasoning }) : requested;
+    provider ? outputTokenLimit({ provider, model, requested, openAiHost }) : requested;
   const caps = provider ? providerCapabilities(provider) : null;
   const effectiveMaxInput = Math.min(maxInputTokens, caps?.maxInputTokens ?? maxInputTokens);
   const inputTokens = Math.max(0, Math.min(effectiveMaxInput, Number(promptTokens) || 0));
@@ -692,12 +693,16 @@ export function estimateMaxReviewCostUsd({
 
   const maxSteps =
     tier === 'fast' ? Math.min(2, config.ai?.maxToolSteps ?? 6) : (config.ai?.maxToolSteps ?? 6);
-  const runExplorer = Boolean(agentic) && caps?.supportsTools !== false && maxSteps > 0;
+  const exploreModel = resolveModelForProvider(config.ai?.fastModel || config.ai?.model, {
+    provider,
+    tier: 'fast',
+  });
+  const runExplorer =
+    Boolean(agentic) &&
+    caps?.supportsTools !== false &&
+    maxSteps > 0 &&
+    !lacksChatTools({ model: exploreModel, openAiHost });
   if (runExplorer) {
-    const exploreModel = resolveModelForProvider(config.ai?.fastModel || config.ai?.model, {
-      provider,
-      tier: 'fast',
-    });
     const baseInput = Math.min(inputTokens, Math.ceil(EXPLORE_MAX_PROMPT_CHARS / CHARS_PER_TOKEN));
     const stepGrowth =
       Math.ceil((EXPLORE_MAX_TOOL_CALLS_PER_STEP * MAX_TOOL_OUTPUT_CHARS) / CHARS_PER_TOKEN) +
@@ -1076,6 +1081,10 @@ export async function exploreContext({ model, prompt, client, pr, tracked = [], 
     provider: model?.provider,
     tier: 'fast',
   });
+  if (lacksChatTools({ model: exploreModel, openAiHost: model?.capabilities?.openAiHost })) {
+    const skipped = `${exploreModel} cannot call tools over chat completions`;
+    return { context: '', steps: 0, usages: [], skipped };
+  }
   const explorePayload = `Inspect this PR and fetch any missing cross-file context (callers, sibling implementations, desktop/Electron policies, sync contracts, overview readers, or open overlapping PRs).\n\n${prompt.user.slice(0, EXPLORE_MAX_PROMPT_CHARS)}`;
   // Cache the shared context prefix across multi-turn tool steps on the SAME model.
   const canCache =
@@ -1097,13 +1106,19 @@ export async function exploreContext({ model, prompt, client, pr, tracked = [], 
   let summary = '';
 
   for (let i = 0; i < maxSteps; i++) {
-    const response = await model.messages.create({
-      model: exploreModel,
-      max_tokens: EXPLORE_STEP_MAX_OUTPUT_TOKENS,
-      system: EXPLORER_SYSTEM,
-      tools: AGENTIC_TOOLS,
-      messages,
-    });
+    let response;
+    try {
+      response = await model.messages.create({
+        model: exploreModel,
+        max_tokens: EXPLORE_STEP_MAX_OUTPUT_TOKENS,
+        system: EXPLORER_SYSTEM,
+        tools: AGENTIC_TOOLS,
+        messages,
+      });
+    } catch (error) {
+      // The steps already paid for still count, and the review goes on without their context.
+      return { context: '', steps, usages, error: error.message };
+    }
     usages.push({
       input: response.usage?.input_tokens ?? 0,
       output: response.usage?.output_tokens ?? 0,
@@ -1336,7 +1351,9 @@ export async function verifyFindings({
     }
     return { findings: kept, dropped: findings.length - kept.length, usage };
   } catch {
-    return { findings, dropped: 0, usage };
+    const cutOff = response.stop_reason === 'max_tokens';
+    const unusable = cutOff ? 'truncated' : text ? 'unreadable' : 'empty';
+    return { findings, dropped: 0, usage, unusable };
   }
 }
 

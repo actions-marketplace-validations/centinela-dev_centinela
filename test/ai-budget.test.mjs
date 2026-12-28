@@ -560,17 +560,21 @@ test('worst-case estimate adds the explorer, review and verifier calls', () => {
   });
   assert.equal(openai, estimateCostUsd({ model: 'gpt-5', usage: { input: 20_000, output: 16_384 } }).usd);
   // GPT-5.6 and later: input at 1.25x the $2 rate, plus $10 output over the limit really sent.
-  const sol = (ai, reserveReasoning) =>
+  const sol = (ai, openAiHost) =>
     estimateMaxReviewCostUsd({
       promptTokens: 100_000,
       config: resolveConfig({ ai: { agentic: false, ...ai } }),
       provider: 'openai',
-      reserveReasoning,
+      openAiHost,
     });
-  assert.equal(sol({ verify: false }, true), 0.57);
+  assert.equal(sol({ verify: false }, true), 0.5);
   assert.equal(sol({ verify: false }, false), 0.41384);
   // The gpt-6-luna verifier: 39,131 input tokens at $0.125 and 25,000 output at $0.50.
-  assert.equal(sol({ verify: true }, true), 0.587391);
+  assert.equal(sol({ verify: true }, true), 0.517391);
+  // An explorer that cannot call tools over chat completions never runs, so it costs nothing.
+  const noTools = { agentic: true, fastModel: 'gpt-6.2-sol', verify: false };
+  assert.equal(sol(noTools, true), 0.5);
+  assert.ok(sol(noTools, false) > 0.5);
   // Two explorer steps re-send the 30k prompt, and the second also carries the first one's output.
   assert.ok(estimate({ agentic: true, verify: false }) > review + (2 * 30_000 * 2 + 2 * 2_048 * 10) / 1e6);
 });
@@ -740,7 +744,7 @@ test('the per-review cap prices the output limit the OpenAI client really sends'
     await runAiReview({
       options: {
         client: makePrClient(),
-        config: resolveConfig({ ai: { agentic: false, verify: false, maxCostUsdPerReview: 0.25 } }),
+        config: resolveConfig({ ai: { agentic: false, verify: false, maxCostUsdPerReview: 0.2 } }),
         number: 42,
         repo: 'acme/repo',
         version: 'abcdef12',
@@ -761,9 +765,83 @@ test('the per-review cap prices the output limit the OpenAI client really sends'
     });
     return sent;
   };
-  // 32,000 output tokens at $10 pass the $0.25 cap; the 16,384 of a compatible server do not.
+  // 25,000 output tokens at $10 pass the $0.20 cap; the 16,384 of a compatible server do not.
   assert.deepEqual(await run(), ['gpt-6-luna']);
   assert.deepEqual(await run('https://gateway.example.com/v1'), ['gpt-6.2-sol']);
+});
+
+test('a failed explorer call and an unusable verifier answer keep the review and its cost', async () => {
+  const log = [];
+  const client = makePrClient();
+  const tool = { id: 'call-1', type: 'function', function: { name: 'unknown_tool', arguments: '{}' } };
+  const finding = {
+    file: 'src/app.js', line: 1, startLine: 0, category: 'memory', severity: 'suggestion',
+    title: 'Leak', detail: 'd', suggestion: '',
+  };
+  const usage = { prompt_tokens: 10_000, completion_tokens: 0 };
+  const answers = [
+    { finish_reason: 'tool_calls', message: { tool_calls: [tool] } },
+    null,
+    { finish_reason: 'stop', message: { content: JSON.stringify({ summary: 'ok', findings: [finding] }) } },
+    { finish_reason: 'length', message: { content: '' } },
+  ];
+  const models = [];
+  await runAiReview({
+    options: {
+      client,
+      config: resolveConfig({}),
+      number: 42,
+      repo: 'acme/repo',
+      version: 'abcdef12',
+      botLogin: 'github-actions[bot]',
+      env: {},
+      log: line => log.push(line),
+    },
+    tier: 'deep',
+    model: createFetchProvider({
+      provider: 'openai',
+      env: { OPENAI_API_KEY: 'k' },
+      fetchImpl: async (_url, init) => {
+        models.push(JSON.parse(init.body).model);
+        const choice = answers[models.length - 1];
+        if (!choice) return { ok: false, status: 400, text: async () => 'bad request' };
+        return { ok: true, json: async () => ({ choices: [choice], usage }) };
+      },
+    }),
+  });
+  assert.deepEqual(models, ['gpt-6-luna', 'gpt-6-luna', 'gpt-6.2-sol', 'gpt-6-luna']);
+  assert.ok(log.some(line => /explorer failed, reviewing without its context: .*400/.test(line)), log.join('\n'));
+  assert.ok(log.some(line => line.includes('verifier answer was truncated, keeping every finding')), log.join('\n'));
+  // The paid explorer step, the review and the verifier: 10k input each at $0.10, $2 and $0.10.
+  assert.equal(readAiCost(client.postedComments[0]).usd, 0.022);
+
+  // A model that cannot call tools over chat completions reviews without the explorer.
+  models.length = 0;
+  answers.splice(0, 2);
+  log.length = 0;
+  await runAiReview({
+    options: {
+      client: makePrClient(),
+      config: resolveConfig({ ai: { model: 'gpt-6.2-sol', fastModel: '', verify: false } }),
+      number: 42,
+      repo: 'acme/repo',
+      version: 'abcdef12',
+      botLogin: 'github-actions[bot]',
+      env: {},
+      log: line => log.push(line),
+    },
+    tier: 'deep',
+    model: createFetchProvider({
+      provider: 'openai',
+      env: { OPENAI_API_KEY: 'k' },
+      fetchImpl: async (_url, init) => {
+        models.push(JSON.parse(init.body).model);
+        return { ok: true, json: async () => ({ choices: [answers[0]], usage }) };
+      },
+    }),
+  });
+  assert.deepEqual(models, ['gpt-6.2-sol']);
+  assert.ok(log.some(line => line.includes('agentic exploration skipped: gpt-6.2-sol')), log.join('\n'));
 });
 
 test('OpenAI and Gemini models are priced at their list rates', () => {
@@ -772,11 +850,17 @@ test('OpenAI and Gemini models are priced at their list rates', () => {
   // [model, input, cached input, output]; 200k tokens stay under every long-context threshold.
   for (const [model, input, cached, output] of [
     ['gpt-6.2-sol', 2, 0.1, 10],
+    ['gpt-6.1-sol', 2, 0.1, 10],
+    ['gpt-6-sol', 2, 0.2, 10],
+    ['gpt-6.1-terra', 1, 0.05, 5],
     ['gpt-6-luna', 0.1, 0.01, 0.5],
+    ['gpt-5.5-pro', 30, 30, 180],
+    ['gpt-5.5-2026-04-23', 5, 0.5, 30],
     ['gpt-5.6-sol', 5, 0.5, 30],
     ['gpt-5.5', 5, 0.5, 30],
     ['gpt-4.1', 2, 0.5, 8],
     ['gpt-4.1-mini', 0.4, 0.1, 1.6],
+    ['gpt-4o-mini', 0.15, 0.075, 0.6],
     ['gemini-3.5-flash-lite', 0.3, 0.03, 2.5],
     ['gemini-2.5-flash-lite', 0.1, 0.025, 0.4],
     ['gpt-5', 2.5, 1.25, 10],
