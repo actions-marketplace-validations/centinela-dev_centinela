@@ -721,3 +721,117 @@ test('runAiReview keeps a paid review when the verifier fails, and prices each e
   assert.equal(step, 3);
   assert.equal(readAiCost(explored).usd, 0.0195);
 });
+
+test('Gemini 3.8 Flash doubles on 2027-01-01, Gemini 4 Helium prices at $1.50/$7.50, and monthly cap enforces it', async () => {
+  const beforeSwitch = Date.UTC(2026, 11, 31, 23, 59, 59, 999);
+  const atSwitch = Date.UTC(2027, 0, 1, 0, 0, 0);
+  const cost = (model, usage, now) => estimateCostUsd({ model, provider: 'gemini', usage, now }).usd;
+
+  assert.equal(cost('gemini-3.8-flash', { input: 1_000_000 }, beforeSwitch), 0.75);
+  assert.equal(cost('gemini-3.8-flash', { output: 1_000_000 }, beforeSwitch), 3.75);
+  assert.equal(cost('gemini-3.8-flash', { cacheRead: 1_000_000 }, beforeSwitch), 0.075);
+
+  assert.equal(cost('gemini-3.8-flash', { input: 1_000_000 }, atSwitch), 1.5);
+  assert.equal(cost('gemini-3.8-flash', { output: 1_000_000 }, atSwitch), 7.5);
+  assert.equal(cost('gemini-3.8-flash', { cacheRead: 1_000_000 }, atSwitch), 0.15);
+  assert.equal(cost('models/gemini-3.8-flash', { input: 1_000_000 }, atSwitch), 1.5);
+
+  assert.equal(cost('gemini-4-helium', { input: 1_000_000 }, beforeSwitch), 1.5);
+  assert.equal(cost('gemini-4-helium', { output: 1_000_000 }, beforeSwitch), 7.5);
+  assert.equal(cost('gemini-4-helium', { cacheRead: 1_000_000 }, beforeSwitch), 0.15);
+
+  assert.equal(cost('gemini-2.5-flash', { input: 1_000_000 }, atSwitch), 0.3);
+  assert.equal(cost('gemini-2.5-flash-lite', { input: 1_000_000 }, atSwitch), 0.1);
+
+  const cfg = resolveConfig({
+    ai: {
+      provider: 'gemini',
+      model: 'gemini-3.8-flash',
+      fastModel: 'gemini-3.8-flash',
+      autoReview: 'always',
+      agentic: false,
+      verify: false,
+      maxCostUsdPerMonth: 0.02,
+    },
+  });
+  const geminiModel = {
+    provider: 'gemini',
+    capabilities: {
+      maxInputTokens: 180_000,
+      maxOutputTokens: 65_536,
+      supportsCaching: false,
+      supportsEffort: false,
+      supportsTools: true,
+      cacheReadMultiplier: 0.25,
+    },
+    messages: { create: async () => ({ content: [], stop_reason: 'end_turn', usage: { input_tokens: 0, output_tokens: 0 } }) },
+    beta: {
+      messages: {
+        stream: () => ({
+          finalMessage: async () => ({
+            model: 'gemini-3.8-flash',
+            stop_reason: 'end_turn',
+            content: [{ type: 'text', text: '{"summary":"ok","findings":[]}' }],
+            usage: { input_tokens: 10_000, output_tokens: 1_000 },
+          }),
+        }),
+      },
+    },
+  };
+
+  // At 2026-12-31 rates: 10k * $0.75/1M ($0.0075) + 1k * $3.75/1M ($0.00375) = $0.01125 < $0.02 cap.
+  const preClient = makePrClient();
+  await runAiReview({
+    options: {
+      client: preClient,
+      config: cfg,
+      number: 41,
+      repo: 'acme/repo',
+      version: 'abcdef12',
+      botLogin: 'github-actions[bot]',
+      env: {},
+      log: () => {},
+      clock: () => beforeSwitch,
+    },
+    model: geminiModel,
+  });
+  assert.deepEqual(readAiCost(preClient.postedComments[0]), { month: '2026-12', usd: 0.01125, partial: false });
+
+  // At 2027-01-01 rates: 10k * $1.50/1M ($0.015) + 1k * $7.50/1M ($0.0075) = $0.0225 >= $0.02 cap.
+  const firstClient = makePrClient();
+  await runAiReview({
+    options: {
+      client: firstClient,
+      config: cfg,
+      number: 42,
+      repo: 'acme/repo',
+      version: 'abcdef12',
+      botLogin: 'github-actions[bot]',
+      env: {},
+      log: () => {},
+      clock: () => atSwitch,
+    },
+    model: geminiModel,
+  });
+  const aiComment = firstClient.postedComments[0];
+  assert.deepEqual(readAiCost(aiComment), { month: '2027-01', usd: 0.0225, partial: false });
+
+  const nextClient = makePrClient({
+    repoIssueCommentsImpl: async () => [
+      { user: { type: 'Bot', login: 'github-actions[bot]' }, body: aiComment },
+    ],
+  });
+  await triagePullRequest({
+    client: nextClient,
+    config: cfg,
+    number: 43,
+    repo: 'acme/repo',
+    version: 'abcdef12',
+    botLogin: 'github-actions[bot]',
+    env: {},
+    log: () => {},
+    clock: () => atSwitch + 60_000,
+    model: geminiModel,
+  });
+  assert.match(nextClient.postedComments[0], /monthly spending cap \(\$0\.02 \/ \$0\.02\) reached/);
+});

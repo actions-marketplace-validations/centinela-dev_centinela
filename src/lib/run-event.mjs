@@ -40,7 +40,7 @@ function repositoryIds(repository) {
 }
 
 /** Token totals and estimated USD across every model call of the run, or null when none was made. */
-export function summarizeUsage(calls = []) {
+export function summarizeUsage(calls = [], { now = Date.now() } = {}) {
   if (!Array.isArray(calls)) return null;
   const totals = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
   const models = new Set();
@@ -59,7 +59,7 @@ export function summarizeUsage(calls = []) {
     if (!(cleanUsage.input || cleanUsage.output || cleanUsage.cacheRead || cleanUsage.cacheWrite)) {
       continue;
     }
-    const cost = estimateCostUsd({ model: call.model, provider: call.provider, usage: cleanUsage });
+    const cost = estimateCostUsd({ model: call.model, provider: call.provider, usage: cleanUsage, now });
     made = true;
     for (const field of Object.keys(totals)) totals[field] += cleanUsage[field];
     if (call.model) models.add(String(call.model).slice(0, MAX_ID));
@@ -175,6 +175,6 @@ export function buildRunEvent({
       size && typeof size.label === 'string'
         ? { label: size.label.slice(0, 8), lines: count(size.lines) }
         : null,
-    usage: summarizeUsage(usage),
+    usage: summarizeUsage(usage, { now: endedAt }),
   };
 }

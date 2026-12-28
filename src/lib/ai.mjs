@@ -670,6 +670,7 @@ export function estimateMaxReviewCostUsd({
   tier = 'deep',
   agentic = config.ai?.agentic !== false,
   maxInputTokens = config.ai?.maxInputTokens ?? 180_000,
+  now = Date.now(),
 } = {}) {
   const caps = provider ? providerCapabilities(provider) : null;
   const effectiveMaxInput = Math.min(maxInputTokens, caps?.maxInputTokens ?? maxInputTokens);
@@ -704,7 +705,7 @@ export function estimateMaxReviewCostUsd({
             input: Math.min(effectiveMaxInput, baseInput + deltaAccumulated),
             output: EXPLORE_STEP_MAX_OUTPUT_TOKENS,
           };
-      const cost = estimateCostUsd({ model: exploreModel, provider, usage: stepUsage });
+      const cost = estimateCostUsd({ model: exploreModel, provider, usage: stepUsage, now });
       if (!cost || cost.usd === null) return null;
       total += cost.usd;
       deltaAccumulated += stepGrowth;
@@ -732,6 +733,7 @@ export function estimateMaxReviewCostUsd({
       cacheWrite,
       output: mainOutput,
     },
+    now,
   });
   if (!mainCost || mainCost.usd === null) return null;
   total += mainCost.usd;
@@ -750,6 +752,7 @@ export function estimateMaxReviewCostUsd({
       model: verifierModel,
       provider,
       usage: { input: verifierInput, output: VERIFIER_MAX_OUTPUT_TOKENS },
+      now,
     });
     if (!verifierCost || verifierCost.usd === null) return null;
     total += verifierCost.usd;
@@ -827,8 +830,8 @@ export function checkAutoReviewQuota({
 }
 
 /** Formats token counts, cache hits and estimated USD cost for logs and step summaries. */
-export function formatUsageTelemetry({ model = '', usage = null, provider = null } = {}) {
-  const cost = estimateCostUsd({ model, usage, provider });
+export function formatUsageTelemetry({ model = '', usage = null, provider = null, now = Date.now() } = {}) {
+  const cost = estimateCostUsd({ model, usage, provider, now });
   if (!cost) return '';
   const cachePart =
     cost.cacheRead || cost.cacheWrite
