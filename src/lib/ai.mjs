@@ -3,6 +3,9 @@ import { inlineCode, matcher, sanitizeProse, sha256 } from './core.mjs';
 import {
   createFetchProvider,
   estimateCostUsd,
+  isGpt56OrLater,
+  lacksChatTools,
+  outputTokenLimit,
   providerCapabilities,
   resolveModelForProvider,
   resolveProvider,
@@ -670,8 +673,18 @@ export function estimateMaxReviewCostUsd({
   tier = 'deep',
   agentic = config.ai?.agentic !== false,
   maxInputTokens = config.ai?.maxInputTokens ?? 180_000,
+  openAiHost = false,
   now = Date.now(),
 } = {}) {
+  const costOf = (model, usage) => {
+    // GPT-5.6 and later can bill any input as a cache write, even without cache breakpoints.
+    const billed = isGpt56OrLater(model)
+      ? { ...usage, input: 0, cacheWrite: (usage.cacheWrite ?? 0) + (usage.input ?? 0) }
+      : usage;
+    return estimateCostUsd({ model, provider, usage: billed, now });
+  };
+  const outputLimit = (model, requested) =>
+    provider ? outputTokenLimit({ provider, model, requested, openAiHost }) : requested;
   const caps = provider ? providerCapabilities(provider) : null;
   const effectiveMaxInput = Math.min(maxInputTokens, caps?.maxInputTokens ?? maxInputTokens);
   const inputTokens = Math.max(0, Math.min(effectiveMaxInput, Number(promptTokens) || 0));
@@ -680,12 +693,16 @@ export function estimateMaxReviewCostUsd({
 
   const maxSteps =
     tier === 'fast' ? Math.min(2, config.ai?.maxToolSteps ?? 6) : (config.ai?.maxToolSteps ?? 6);
-  const runExplorer = Boolean(agentic) && caps?.supportsTools !== false && maxSteps > 0;
+  const exploreModel = resolveModelForProvider(config.ai?.fastModel || config.ai?.model, {
+    provider,
+    tier: 'fast',
+  });
+  const runExplorer =
+    Boolean(agentic) &&
+    caps?.supportsTools !== false &&
+    maxSteps > 0 &&
+    !lacksChatTools({ model: exploreModel, openAiHost });
   if (runExplorer) {
-    const exploreModel = resolveModelForProvider(config.ai?.fastModel || config.ai?.model, {
-      provider,
-      tier: 'fast',
-    });
     const baseInput = Math.min(inputTokens, Math.ceil(EXPLORE_MAX_PROMPT_CHARS / CHARS_PER_TOKEN));
     const stepGrowth =
       Math.ceil((EXPLORE_MAX_TOOL_CALLS_PER_STEP * MAX_TOOL_OUTPUT_CHARS) / CHARS_PER_TOKEN) +
@@ -705,7 +722,7 @@ export function estimateMaxReviewCostUsd({
             input: Math.min(effectiveMaxInput, baseInput + deltaAccumulated),
             output: EXPLORE_STEP_MAX_OUTPUT_TOKENS,
           };
-      const cost = estimateCostUsd({ model: exploreModel, provider, usage: stepUsage, now });
+      const cost = costOf(exploreModel, stepUsage);
       if (!cost || cost.usd === null) return null;
       total += cost.usd;
       deltaAccumulated += stepGrowth;
@@ -720,20 +737,15 @@ export function estimateMaxReviewCostUsd({
     effectiveMaxInput,
     inputTokens + (runExplorer ? Math.ceil(EXPLORE_MAX_SUMMARY_CHARS / CHARS_PER_TOKEN) : 0)
   );
-  const mainOutput = Math.min(
-    tier === 'fast' ? FAST_MAX_OUTPUT_TOKENS : DEEP_MAX_OUTPUT_TOKENS,
-    caps?.maxOutputTokens ?? Infinity
+  const mainOutput = outputLimit(
+    mainModel,
+    tier === 'fast' ? FAST_MAX_OUTPUT_TOKENS : DEEP_MAX_OUTPUT_TOKENS
   );
   const cacheWrite = cachingEnabled ? Math.min(mainInput, Math.ceil(MAX_RULES_CHARS / CHARS_PER_TOKEN)) : 0;
-  const mainCost = estimateCostUsd({
-    model: mainModel,
-    provider,
-    usage: {
-      input: Math.max(0, mainInput - cacheWrite),
-      cacheWrite,
-      output: mainOutput,
-    },
-    now,
+  const mainCost = costOf(mainModel, {
+    input: Math.max(0, mainInput - cacheWrite),
+    cacheWrite,
+    output: mainOutput,
   });
   if (!mainCost || mainCost.usd === null) return null;
   total += mainCost.usd;
@@ -748,11 +760,9 @@ export function estimateMaxReviewCostUsd({
       Math.min(mainInput, Math.ceil(VERIFIER_MAX_EVIDENCE_CHARS / CHARS_PER_TOKEN)) +
         Math.ceil(VERIFIER_CANDIDATES_CHARS / CHARS_PER_TOKEN)
     );
-    const verifierCost = estimateCostUsd({
-      model: verifierModel,
-      provider,
-      usage: { input: verifierInput, output: VERIFIER_MAX_OUTPUT_TOKENS },
-      now,
+    const verifierCost = costOf(verifierModel, {
+      input: verifierInput,
+      output: outputLimit(verifierModel, VERIFIER_MAX_OUTPUT_TOKENS),
     });
     if (!verifierCost || verifierCost.usd === null) return null;
     total += verifierCost.usd;
@@ -1071,6 +1081,10 @@ export async function exploreContext({ model, prompt, client, pr, tracked = [], 
     provider: model?.provider,
     tier: 'fast',
   });
+  if (lacksChatTools({ model: exploreModel, openAiHost: model?.capabilities?.openAiHost })) {
+    const skipped = `${exploreModel} cannot call tools over chat completions`;
+    return { context: '', steps: 0, usages: [], skipped };
+  }
   const explorePayload = `Inspect this PR and fetch any missing cross-file context (callers, sibling implementations, desktop/Electron policies, sync contracts, overview readers, or open overlapping PRs).\n\n${prompt.user.slice(0, EXPLORE_MAX_PROMPT_CHARS)}`;
   // Cache the shared context prefix across multi-turn tool steps on the SAME model.
   const canCache =
@@ -1092,13 +1106,19 @@ export async function exploreContext({ model, prompt, client, pr, tracked = [], 
   let summary = '';
 
   for (let i = 0; i < maxSteps; i++) {
-    const response = await model.messages.create({
-      model: exploreModel,
-      max_tokens: EXPLORE_STEP_MAX_OUTPUT_TOKENS,
-      system: EXPLORER_SYSTEM,
-      tools: AGENTIC_TOOLS,
-      messages,
-    });
+    let response;
+    try {
+      response = await model.messages.create({
+        model: exploreModel,
+        max_tokens: EXPLORE_STEP_MAX_OUTPUT_TOKENS,
+        system: EXPLORER_SYSTEM,
+        tools: AGENTIC_TOOLS,
+        messages,
+      });
+    } catch (error) {
+      // The steps already paid for still count, and the review goes on without their context.
+      return { context: '', steps, usages, error: error.message };
+    }
     usages.push({
       input: response.usage?.input_tokens ?? 0,
       output: response.usage?.output_tokens ?? 0,
@@ -1112,7 +1132,12 @@ export async function exploreContext({ model, prompt, client, pr, tracked = [], 
 
     messages.push({ role: 'assistant', content: response.content });
     const results = [];
-    for (const use of toolUses.slice(0, EXPLORE_MAX_TOOL_CALLS_PER_STEP)) {
+    for (const [i, use] of toolUses.entries()) {
+      // Providers reject a turn that leaves any call without a result.
+      if (i >= EXPLORE_MAX_TOOL_CALLS_PER_STEP) {
+        results.push({ type: 'tool_result', tool_use_id: use.id, content: 'Skipped: call limit for this step.' });
+        continue;
+      }
       steps++;
       const out = await executeReadOnlyTool({
         name: use.name,
@@ -1326,7 +1351,9 @@ export async function verifyFindings({
     }
     return { findings: kept, dropped: findings.length - kept.length, usage };
   } catch {
-    return { findings, dropped: 0, usage };
+    const cutOff = response.stop_reason === 'max_tokens';
+    const unusable = cutOff ? 'truncated' : text ? 'unreadable' : 'empty';
+    return { findings, dropped: 0, usage, unusable };
   }
 }
 

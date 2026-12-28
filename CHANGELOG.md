@@ -7,6 +7,13 @@ All notable changes to Centinela are documented in this file.
 ### Security
 - **Images, HTML and mentions in comments (`src/lib/core.mjs`, `src/lib/ai.mjs`, `src/lib/conversation.mjs`, `src/lib/issues.mjs`, `src/lib/learnings.mjs`, `src/lib/render.mjs`):** fixed several ways in which text written by a model, or a file name, could still show an image, raw HTML or a mention in a comment. Code spans are now found the way GitHub finds them, a backtick without a pair or a link left open is escaped so it cannot affect the text after it, and a file name stays in one code span. The native engine gets the same fix.
 
+### Fixed
+- **Retired OpenAI and Gemini default models (`src/lib/providers.mjs`, `src/lib/ai.mjs`, `src/centinela.mjs`):** the defaults are now `gpt-6.2-sol` (deep) and `gpt-6-luna` (fast) for OpenAI, and `gemini-3.8-flash` (deep) and `gemini-3.5-flash-lite` (fast) for Gemini. OpenAI shut down `gpt-5` on 2026-12-11 and retires `gpt-4.1-mini` on 2027-01-14; Google has routed `gemini-2.5-pro` and `gemini-2.5-flash` to the new defaults since 2026-12-01. Set `ai.model`, `ai.fastModel` and `ai.verifierModel` to keep fixed models. On OpenAI's own API, GPT-5.6 and later get 25,000 output tokens, because reasoning counts as output; compatible servers keep the previous limit. Verifier, triage and reply calls ask for `low` reasoning on the models that document it.
+- **OpenAI and Gemini prices (`src/lib/providers.mjs`):** added the new models, added `gpt-6-sol`, `gpt-6.1-sol`, `gpt-6.1-terra` and `gpt-5.5-pro`, corrected `gpt-5.5` and `gpt-5.6-sol` ($5/$30), `gpt-4.1` ($2/$8), `gpt-4o-mini` ($0.15/$0.60) and the cached input of `gpt-4.1-mini`, and counted OpenAI cache writes in the recorded cost and in the `ai.maxCostUsdPerReview` estimate. The native engine gets the same prices.
+- **Tool calls in the agentic explorer (`src/lib/ai.mjs`, `src/lib/providers.mjs`):** calls past the limit of 4 per step now get a "skipped" result, since a provider can reject a turn with unanswered calls, and Gemini tool results carry the id of their call. On OpenAI's API the explorer turns reasoning off for the models that allow it, and is skipped for those that cannot call tools over chat completions, such as `gpt-6.2-sol`.
+- **AI reviews when a helper call fails (`src/lib/ai.mjs`, `src/centinela.mjs`, `src/cli-review.mjs`):** a failed explorer call no longer stops the review, which goes on without its context and keeps the cost already paid. The log now says when the verifier answer was truncated, empty or unreadable.
+- **Learning runs (`src/lib/learnings.mjs`):** their recorded usage includes cache reads and writes.
+
 ## [1.16.3] - 2026-12-28
 
 ### Fixed

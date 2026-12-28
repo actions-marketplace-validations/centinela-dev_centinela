@@ -1056,6 +1056,12 @@ export async function distillSignalsWithAi({
   const usage = {
     input: response.usage?.input_tokens ?? 0,
     output: response.usage?.output_tokens ?? 0,
+    ...(response.usage?.cache_read_input_tokens
+      ? { cacheRead: response.usage.cache_read_input_tokens }
+      : {}),
+    ...(response.usage?.cache_creation_input_tokens
+      ? { cacheWrite: response.usage.cache_creation_input_tokens }
+      : {}),
   };
   const text = (response.content?.find(b => b.type === 'text')?.text ?? '')
     .trim()
@@ -1331,6 +1337,12 @@ export async function distillRegressionsWithAi({
   const usage = {
     input: response.usage?.input_tokens ?? 0,
     output: response.usage?.output_tokens ?? 0,
+    ...(response.usage?.cache_read_input_tokens
+      ? { cacheRead: response.usage.cache_read_input_tokens }
+      : {}),
+    ...(response.usage?.cache_creation_input_tokens
+      ? { cacheWrite: response.usage.cache_creation_input_tokens }
+      : {}),
   };
   const text = (response.content?.find(b => b.type === 'text')?.text ?? '')
     .trim()

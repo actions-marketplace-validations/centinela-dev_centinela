@@ -122,12 +122,32 @@ fn pricing_table() -> &'static [CompiledRate] {
                 RateSpec { input: 1.0, output: 5.0, cache_read: 0.1, long: None, schedule: &[] },
             ),
             (
-                r"(?i)gpt-6[-.]2-sol",
+                r"(?i)gpt-6[-.][12]-sol",
                 RateSpec {
                     input: 2.0,
                     output: 10.0,
                     cache_read: 0.05,
                     long: Some(LongContextRate { over: 272_000.0, input: 4.0, output: 15.0 }),
+                    schedule: &[],
+                },
+            ),
+            (
+                r"(?i)gpt-6-sol",
+                RateSpec {
+                    input: 2.0,
+                    output: 10.0,
+                    cache_read: 0.1,
+                    long: Some(LongContextRate { over: 272_000.0, input: 4.0, output: 15.0 }),
+                    schedule: &[],
+                },
+            ),
+            (
+                r"(?i)gpt-6[-.]1-terra",
+                RateSpec {
+                    input: 1.0,
+                    output: 5.0,
+                    cache_read: 0.05,
+                    long: Some(LongContextRate { over: 272_000.0, input: 2.0, output: 7.5 }),
                     schedule: &[],
                 },
             ),
@@ -142,11 +162,39 @@ fn pricing_table() -> &'static [CompiledRate] {
                 },
             ),
             (
-                r"(?i)gpt-4\.1-mini|gpt-4o-mini",
-                RateSpec { input: 0.4, output: 1.6, cache_read: 0.5, long: None, schedule: &[] },
+                r"(?i)gpt-5[-.]5-pro",
+                RateSpec {
+                    input: 30.0,
+                    output: 180.0,
+                    cache_read: 1.0,
+                    long: Some(LongContextRate { over: 272_000.0, input: 60.0, output: 270.0 }),
+                    schedule: &[],
+                },
             ),
             (
-                r"(?i)gpt-5|gpt-4\.1|gpt-4o",
+                r"(?i)gpt-5[-.](?:5|6-sol)",
+                RateSpec {
+                    input: 5.0,
+                    output: 30.0,
+                    cache_read: 0.1,
+                    long: Some(LongContextRate { over: 272_000.0, input: 10.0, output: 45.0 }),
+                    schedule: &[],
+                },
+            ),
+            (
+                r"(?i)gpt-4\.1-mini",
+                RateSpec { input: 0.4, output: 1.6, cache_read: 0.25, long: None, schedule: &[] },
+            ),
+            (
+                r"(?i)gpt-4\.1",
+                RateSpec { input: 2.0, output: 8.0, cache_read: 0.25, long: None, schedule: &[] },
+            ),
+            (
+                r"(?i)gpt-4o-mini",
+                RateSpec { input: 0.15, output: 0.6, cache_read: 0.5, long: None, schedule: &[] },
+            ),
+            (
+                r"(?i)gpt-5|gpt-4o",
                 RateSpec { input: 2.5, output: 10.0, cache_read: 0.5, long: None, schedule: &[] },
             ),
             (
