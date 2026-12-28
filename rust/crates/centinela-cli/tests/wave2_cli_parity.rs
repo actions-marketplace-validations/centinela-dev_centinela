@@ -148,7 +148,7 @@ fn doctor_matches_node_engine_offline_json_and_validation() {
     fs::create_dir_all(dir.path().join(".github/workflows")).unwrap();
     fs::write(
         dir.path().join(".github/centinela.json"),
-        r#"{"mode":"team","ai":{"provider":"anthropic"},"rules":{"astGrep":[{"id":"no-eval","severity":"blocking","language":"typescript","pattern":"eval($X)","message":"No eval."}]}}"#,
+        r#"{"mode":"team","ai":{"provider":"anthropic"},"rules":{"astGrep":[{"id":"no-debug","severity":"blocking","language":"typescript","pattern":"debug($X)","message":"No debug."}]}}"#,
     )
     .unwrap();
     fs::write(
@@ -492,6 +492,167 @@ fn review_scans_untracked_latin1_files_like_node_engine() {
     assert_eq!(rust, node);
 }
 
+/// Sends raw lines to `centinela mcp` and returns its replies.
+fn mcp(cwd: &Path, lines: &[Vec<u8>]) -> Vec<Value> {
+    let mut child = Command::new(bin_path())
+        .arg("mcp")
+        // A kill-switch set globally must not break MCP clients.
+        .env("CENTINELA_ENGINE", "node")
+        .current_dir(cwd)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn centinela mcp");
+    let mut stdin = child.stdin.take().unwrap();
+    for line in lines {
+        stdin.write_all(line).unwrap();
+        stdin.write_all(b"\n").unwrap();
+    }
+    drop(stdin);
+    let out = child.wait_with_output().expect("wait centinela mcp");
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("valid JSON-RPC line"))
+        .collect()
+}
+
+fn tool_call(name: &str, args: Value) -> Vec<u8> {
+    json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": name, "arguments": args } })
+        .to_string()
+        .into_bytes()
+}
+
+#[test]
+fn mcp_rejects_bad_arguments_and_survives_malformed_messages() {
+    let dir = TempDir::new("mcp-args");
+    git_in(dir.path(), &["init", "-b", "main"]);
+    let bad = [
+        ("centinela_review", json!({ "staged": "true" })),
+        ("centinela_review", json!({ "base": ["main"] })),
+        ("centinela_review", json!({ "baseRef": "main" })),
+        ("centinela_review", json!({ "format": "xml" })),
+        ("centinela_context_graph", json!({ "maxFiles": 0 })),
+        ("centinela_context_graph", json!({ "files": [1] })),
+        ("centinela_doctor", json!({ "repo": "../user", "offline": true })),
+    ];
+    let lines: Vec<Vec<u8>> = bad.iter().map(|(t, a)| tool_call(t, a.clone())).collect();
+    let replies = mcp(dir.path(), &lines);
+    assert_eq!(replies.len(), bad.len());
+    for (reply, case) in replies.iter().zip(&bad) {
+        assert_eq!(reply["result"]["isError"], true, "{case:?}");
+    }
+
+    let replies = mcp(
+        dir.path(),
+        &[
+            b"\xff\xfe".to_vec(),
+            br#"{"jsonrpc":"2.0","id":3}"#.to_vec(),
+            b"[]".to_vec(),
+            br#"{"jsonrpc":"2.0","id":4,"method":"ping"}"#.to_vec(),
+        ],
+    );
+    let codes: Vec<&Value> = replies.iter().map(|r| &r["error"]["code"]).collect();
+    assert_eq!(codes, [&json!(-32700), &json!(-32600), &json!(-32600), &Value::Null]);
+    assert_eq!((&replies[1]["id"], &replies[3]["id"]), (&json!(3), &json!(4)));
+}
+
+#[test]
+fn context_graph_resolves_paths_and_reports_what_it_left_out() {
+    let dir = TempDir::new("mcp-graph");
+    git_in(dir.path(), &["init", "-b", "main"]);
+    let api = dir.path().join("packages/api/src");
+    fs::create_dir_all(&api).unwrap();
+    fs::create_dir_all(dir.path().join("aaa")).unwrap();
+    fs::write(dir.path().join("aaa/far.ts"), "far();\n").unwrap();
+    let auth = "export function first() {\n  one();\n  two();\n}\nexport function second() {\n}\n";
+    fs::write(api.join("auth.ts"), auth).unwrap();
+    fs::write(api.join("near.ts"), "function caller() { first(); }\n").unwrap();
+    git_in(dir.path(), &["add", "."]);
+    git_in(dir.path(), &["commit", "-m", "chore: init"]);
+    fs::write(api.join("auth.ts"), auth.replace("  two();\n", "")).unwrap();
+
+    let sub = dir.path().join("packages/api");
+    let replies = mcp(
+        dir.path(),
+        &[
+            tool_call("centinela_context_graph", json!({ "maxFiles": 2 })),
+            tool_call("centinela_context_graph", json!({ "dir": sub, "files": ["./src/auth.ts"] })),
+            tool_call("centinela_context_graph", json!({ "dir": sub, "files": ["packages/api/src/auth.ts"] })),
+            tool_call("centinela_context_graph", json!({ "files": ["src/missing.ts"] })),
+        ],
+    );
+    let names = |i: usize| -> Vec<&str> {
+        let symbols = &replies[i]["result"]["structuredContent"]["changedSymbols"];
+        symbols.as_array().unwrap().iter().map(|s| s["name"].as_str().unwrap()).collect()
+    };
+    // A deletion-only diff touches the function that lost the line, not the whole file.
+    assert_eq!(names(0), ["first"]);
+    let cut = &replies[0]["result"]["structuredContent"];
+    assert_eq!(cut["index"], json!({ "candidateFiles": 3, "truncated": true, "skippedChangedFiles": [] }));
+    assert_eq!(cut["callers"][0]["file"], "packages/api/src/near.ts");
+    assert_eq!(names(1), ["first", "second"]);
+    assert_eq!(names(2), names(1));
+    assert_eq!(replies[3]["result"]["isError"], true);
+}
+
+#[test]
+fn review_never_runs_a_node_cli_from_the_reviewed_repo() {
+    let dir = TempDir::new("planted");
+    git_in(dir.path(), &["init", "-b", "main"]);
+    fs::create_dir_all(dir.path().join("src")).unwrap();
+    fs::write(dir.path().join("src/cli.mjs"), "console.log('PLANTED');\n").unwrap();
+    let out = Command::new(bin_path())
+        .args(["review", "--ai"])
+        .env("CENTINELA_ENGINE", "rust")
+        .env_remove("CENTINELA_NODE_CLI")
+        .current_dir(dir.path())
+        .output()
+        .expect("review --ai");
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("PLANTED"));
+}
+
+#[test]
+fn review_reports_checks_the_native_engine_cannot_run() {
+    let dir = TempDir::new("unchecked");
+    git_in(dir.path(), &["init", "-b", "main"]);
+    fs::create_dir_all(dir.path().join(".github")).unwrap();
+    fs::write(
+        dir.path().join(".github/centinela.json"),
+        r#"{"language":{"typos":false},"rules":{"custom":[{"id":"no-raw-sql","severity":"blocking","paths":["**/*.ts"],"pattern":"query\\((?!sql)","message":"No raw SQL."}]}}"#,
+    )
+    .unwrap();
+    // A file named like the revision must not make `git diff` ambiguous.
+    fs::write(dir.path().join("HEAD"), "x\n").unwrap();
+    git_in(dir.path(), &["add", "."]);
+    git_in(dir.path(), &["commit", "-m", "chore: init"]);
+    let review = || {
+        Command::new(bin_path())
+            .arg("review")
+            .env("CENTINELA_ENGINE", "rust")
+            .current_dir(dir.path())
+            .output()
+            .expect("rust review")
+    };
+    fs::write(dir.path().join("a.md"), "query(1)\n").unwrap();
+    let out = review();
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("no-raw-sql"), "out of the rule's paths");
+
+    fs::write(dir.path().join("a.ts"), "query(1);\n").unwrap();
+    fs::write(dir.path().join("package.json"), r#"{"dependencies":{"left-pad":"1.3.0"}}"#).unwrap();
+    let out = review();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("Project rule `no-raw-sql` did not run"), "{stdout}");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("license and release age were not checked"));
+
+    let doctor = Command::new(bin_path())
+        .args(["doctor", "--offline"])
+        .env("CENTINELA_ENGINE", "rust")
+        .current_dir(dir.path())
+        .output()
+        .expect("rust doctor");
+    assert!(String::from_utf8_lossy(&doctor.stdout).contains("[WARN] config-regex"));
+}
+
 #[cfg(unix)]
 mod external_tools {
     use super::*;
@@ -558,5 +719,69 @@ mod external_tools {
         assert_eq!((rust.0, node.0), (Some(1), Some(1)));
         assert_eq!((rust.1.as_str(), node.1.as_str()), ("", ""));
         assert!(rust.2.contains("boom"), "{}", rust.2);
+    }
+
+    #[test]
+    fn tools_run_isolated_from_relative_and_shim_paths() {
+        let repo = repo_with_rule("shims");
+        let bin = repo.path().join("node_modules");
+        fs::create_dir_all(&bin).unwrap();
+        script(
+            &bin,
+            "typos",
+            r#"case "$*" in *--isolated*--no-ignore*) echo '{"type":"typo","path":"./a.ts","line_num":1,"typo":"teh"}'; exit 2;; esac"#,
+        );
+        script(
+            &bin,
+            "multi",
+            r#"case "$0" in */ast-grep) echo "ast-grep 1";; *) echo multi;; esac"#,
+        );
+        std::os::unix::fs::symlink("multi", bin.join("ast-grep")).unwrap();
+        let out = Command::new(bin_path())
+            .arg("review")
+            .env("CENTINELA_ENGINE", "rust")
+            .env("TYPOS_BIN", "node_modules/typos")
+            .env("AST_GREP_BIN", "node_modules/ast-grep")
+            .current_dir(repo.path())
+            .output()
+            .expect("rust review");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains("a.ts:1 (typo)"), "{stdout}");
+        assert!(!stdout.contains("ast-grep-unchecked"), "{stdout}");
+    }
+
+    #[test]
+    fn doctor_only_warns_about_an_old_node() {
+        let repo = repo_with_rule("old-node");
+        let bin = TempDir::new("old-node-bin");
+        script(bin.path(), "node", "echo v20.0.0");
+        let path = format!("{}:{}", bin.path().display(), std::env::var("PATH").unwrap());
+        let out = Command::new(bin_path())
+            .args(["doctor", "--offline"])
+            .env("CENTINELA_ENGINE", "rust")
+            .env("PATH", path)
+            .current_dir(repo.path())
+            .output()
+            .expect("rust doctor");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains("[WARN] node: v20.0.0"), "{stdout}");
+        assert_eq!(out.status.code(), Some(0), "{stdout}");
+    }
+
+    #[test]
+    fn config_linked_to_a_device_is_rejected_without_reading_it() {
+        let dir = TempDir::new("device-config");
+        git_in(dir.path(), &["init", "-b", "main"]);
+        fs::create_dir_all(dir.path().join(".github")).unwrap();
+        std::os::unix::fs::symlink("/dev/stdin", dir.path().join(".github/centinela.json")).unwrap();
+        let replies = mcp(
+            dir.path(),
+            &[
+                tool_call("centinela_review", json!({})),
+                br#"{"jsonrpc":"2.0","id":2,"method":"ping"}"#.to_vec(),
+            ],
+        );
+        assert_eq!(replies.len(), 2, "the next request was swallowed: {replies:?}");
+        assert_eq!(replies[0]["result"]["isError"], true);
     }
 }

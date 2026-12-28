@@ -1156,6 +1156,18 @@ export function buildParityCases() {
           '.github/workflows/centinela.yml'
         ),
     },
+    ...['**', '**/*.yml', '*/**', '?github/**', '[.]github/**', '*.github/**', '**/.github/**', '.github/**.yml', '.github/**'].map(
+      glob => {
+        const policy = { conditions: { workflow_path: { include: [glob] } } };
+        const rel = '.github/workflows/centinela.yml';
+        return {
+          name: `policy_covers_workflow: ${glob} and leading dots`,
+          op: 'policy_covers_workflow',
+          input: { policy, rel },
+          js: () => policyCoversWorkflow(policy, rel),
+        };
+      }
+    ),
     {
       name: 'unquote_git_path: UTF-8 octal and tab escapes',
       op: 'unquote_git_path',

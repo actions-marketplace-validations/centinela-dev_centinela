@@ -122,11 +122,17 @@ fn parse_posix_glob(chars: &[char]) -> Vec<PosixToken> {
     let mut i = 0usize;
     while i < chars.len() {
         let ch = chars[i];
-        if i + 2 < chars.len() && ch == '*' && chars[i + 1] == '*' && chars[i + 2] == '/' {
+        // `**` crosses directories only as a whole segment; elsewhere it acts like `*`.
+        let segment_start = i == 0 || chars[i - 1] == '/';
+        if segment_start && chars[i..].starts_with(&['*', '*', '/']) {
             tokens.push(PosixToken::Dirs);
             i += 3;
         } else if ch == '*' && i + 1 < chars.len() && chars[i + 1] == '*' {
-            tokens.push(PosixToken::Deep);
+            tokens.push(if segment_start && i + 2 == chars.len() {
+                PosixToken::Deep
+            } else {
+                PosixToken::Star
+            });
             i += 2;
         } else if ch == '*' {
             tokens.push(PosixToken::Star);
@@ -176,6 +182,10 @@ fn parse_bracket_class(chars: &[char], start: usize) -> Option<(PosixToken, usiz
     let first_idx = i;
     while i < chars.len() {
         if chars[i] == ']' && i > first_idx {
+            // `[.]` is a literal, so unlike other classes it can match a leading dot.
+            if let ([ClassElem::Char(c)], false) = (items.as_slice(), negated) {
+                return Some((PosixToken::Lit(*c), i + 1));
+            }
             return Some((PosixToken::Class { negated, items }, i + 1));
         }
         let c = chars[i];
@@ -239,8 +249,10 @@ fn parse_braces(chars: &[char], open: usize) -> Option<(Vec<&[char]>, usize)> {
     }
 }
 
+/// Positions reachable after `tokens`. As in Node, wildcards never match a segment's leading dot.
 fn advance_posix(tokens: &[PosixToken], text: &[char], from: Vec<u8>) -> Vec<u8> {
     let n = text.len();
+    let hidden = |j: usize| text[j] == '.' && (j == 0 || text[j - 1] == '/');
     let mut at = from;
     for tok in tokens {
         let mut out = vec![0u8; n + 1];
@@ -256,11 +268,14 @@ fn advance_posix(tokens: &[PosixToken], text: &[char], from: Vec<u8>) -> Vec<u8>
             PosixToken::Star => {
                 for j in 0..=n {
                     out[j] = u8::from(at[j] != 0 || (j > 0 && out[j - 1] != 0 && text[j - 1] != '/'));
+                    if j < n && hidden(j) {
+                        out[j] = 0;
+                    }
                 }
             }
             PosixToken::Deep => {
                 for j in 0..=n {
-                    out[j] = u8::from(at[j] != 0 || (j > 0 && out[j - 1] != 0));
+                    out[j] = u8::from(at[j] != 0 || (j > 0 && out[j - 1] != 0 && !hidden(j - 1)));
                 }
             }
             PosixToken::Dirs => {
@@ -268,11 +283,14 @@ fn advance_posix(tokens: &[PosixToken], text: &[char], from: Vec<u8>) -> Vec<u8>
                 for j in 0..=n {
                     out[j] = u8::from(at[j] != 0 || (j > 0 && text[j - 1] == '/' && seen != 0));
                     seen |= at[j];
+                    if j < n && hidden(j) {
+                        seen = 0;
+                    }
                 }
             }
             PosixToken::Any => {
                 for j in 0..n {
-                    if at[j] != 0 && text[j] != '/' {
+                    if at[j] != 0 && text[j] != '/' && !hidden(j) {
                         out[j + 1] = 1;
                     }
                 }
@@ -286,7 +304,7 @@ fn advance_posix(tokens: &[PosixToken], text: &[char], from: Vec<u8>) -> Vec<u8>
             }
             PosixToken::Class { negated, items } => {
                 for j in 0..n {
-                    if at[j] != 0 && text[j] != '/' {
+                    if at[j] != 0 && text[j] != '/' && !hidden(j) {
                         let ch = text[j];
                         let matched = items.iter().any(|el| match el {
                             ClassElem::Char(c) => ch == *c,

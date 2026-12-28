@@ -3,16 +3,18 @@
 //! Exposes deterministic Centinela review, tree-sitter symbol/caller context graph,
 //! config validation, and repository diagnostics directly to coding agents.
 
-use crate::doctor::diagnose_repo;
+use crate::doctor::{diagnose_repo, is_valid_repo_arg};
 use crate::process::unicode_env;
 use crate::review::{GitLocalSource, format_review_output, review_local_repo};
-use centinela_context::{ChangedFileLines, ContextGraph, LanguageId};
+use centinela_context::{ChangedFileLines, ContextGraph, LanguageId, TouchedLines};
 use centinela_core::config::parse_config_with_warn;
-use centinela_core::core::added_lines;
+use centinela_core::core::{added_lines, deletion_gaps};
 use serde_json::{Value, json};
+use std::cmp::Reverse;
+use std::collections::HashSet;
 use std::fs;
 use std::io::{self, BufRead, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
 
 const PROTOCOL_VERSION: &str = "2024-11-05";
@@ -48,7 +50,7 @@ fn tool_definitions() -> Value {
                     "files": {
                         "type": "array",
                         "items": { "type": "string" },
-                        "description": "Optional explicit relative file paths to compute impact for instead of git diff."
+                        "description": "Optional explicit file paths, relative to dir or to the repository root, to compute impact for instead of git diff."
                     },
                     "maxFiles": { "type": "integer", "minimum": 1, "maximum": 2000 },
                     "maxCallers": { "type": "integer", "minimum": 1, "maximum": 200 },
@@ -85,6 +87,75 @@ fn tool_definitions() -> Value {
     ])
 }
 
+/// Checks tool arguments against the tool's own `inputSchema`, so a misspelled or mistyped one is
+/// an error instead of an answer to a different question.
+fn validate_args(tool: &str, args: &Value) -> Result<(), String> {
+    let tools = tool_definitions();
+    let schema = tools
+        .as_array()
+        .and_then(|list| list.iter().find(|t| t["name"] == tool))
+        .map(|t| &t["inputSchema"]["properties"])
+        .ok_or_else(|| format!("unknown tool: {tool}"))?;
+    let given = args.as_object().ok_or("arguments must be an object")?;
+    for (key, value) in given {
+        let spec = schema
+            .get(key)
+            .ok_or_else(|| format!("unknown argument: {key}"))?;
+        let expected = spec["type"].as_str().unwrap_or_default();
+        let typed = match expected {
+            "string" => value.is_string(),
+            "boolean" => value.is_boolean(),
+            "integer" => value.is_u64(),
+            _ => value
+                .as_array()
+                .is_some_and(|items| items.iter().all(Value::is_string)),
+        };
+        if !typed {
+            return Err(format!("invalid {key}: expected {expected}"));
+        }
+        if let Some(allowed) = spec["enum"].as_array()
+            && !allowed.contains(value)
+        {
+            return Err(format!("invalid {key}: expected one of {}", spec["enum"]));
+        }
+        if let (Some(n), Some(min), Some(max)) = (
+            value.as_u64(),
+            spec["minimum"].as_u64(),
+            spec["maximum"].as_u64(),
+        ) && !(min..=max).contains(&n)
+        {
+            return Err(format!("invalid {key}: expected {min} to {max}"));
+        }
+    }
+    Ok(())
+}
+
+/// Resolves `.` and `..` in a relative path; `None` when it is absolute or leaves the root.
+fn normalize_relative(path: &Path) -> Option<String> {
+    let mut parts: Vec<&str> = Vec::new();
+    for component in path.components() {
+        match component {
+            Component::Normal(part) => parts.push(part.to_str()?),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                parts.pop()?;
+            }
+            Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    Some(parts.join("/"))
+}
+
+/// Leading directories two repository paths share.
+fn shared_dirs(a: &str, b: &str) -> usize {
+    let dirs = |p: &str| p.matches('/').count();
+    a.split('/')
+        .zip(b.split('/'))
+        .take(dirs(a).min(dirs(b)))
+        .take_while(|(x, y)| x == y)
+        .count()
+}
+
 fn build_context_graph_for_repo(args: &Value) -> Result<Value, String> {
     let dir_str = args
         .get("dir")
@@ -96,86 +167,109 @@ fn build_context_graph_for_repo(args: &Value) -> Result<Value, String> {
     if staged && base.is_some() {
         return Err("pass either staged or base, not both".into());
     }
-    let max_files = args
-        .get("maxFiles")
-        .and_then(Value::as_u64)
-        .map_or(DEFAULT_MAX_GRAPH_FILES, |v| (v as usize).clamp(1, 2000));
-    let max_callers = args
-        .get("maxCallers")
-        .and_then(Value::as_u64)
-        .map_or(40, |v| (v as usize).clamp(1, 200));
-    let max_related = args
-        .get("maxRelated")
-        .and_then(Value::as_u64)
-        .map_or(20, |v| (v as usize).clamp(1, 100));
+    let limit = |name: &str, default: usize| {
+        args.get(name)
+            .and_then(Value::as_u64)
+            .map_or(default, |v| v as usize)
+    };
+    let max_files = limit("maxFiles", DEFAULT_MAX_GRAPH_FILES);
 
     let source = GitLocalSource::open(Path::new(dir_str), staged, base)?;
-    let explicit_files: Vec<String> = args
+    let explicit_files: Vec<&str> = args
         .get("files")
         .and_then(Value::as_array)
-        .map(|a| {
-            a.iter()
-                .filter_map(Value::as_str)
-                .map(str::to_owned)
-                .collect()
-        })
+        .map(|a| a.iter().filter_map(Value::as_str).collect())
         .unwrap_or_default();
 
     let changes: Vec<ChangedFileLines> = if !explicit_files.is_empty() {
+        let dir = fs::canonicalize(dir_str).map_err(|e| format!("{dir_str}: {e}"))?;
+        let prefix = dir.strip_prefix(&source.root).unwrap_or(Path::new(""));
+        let resolve = |file: &str| -> Result<String, String> {
+            // Callers pass paths relative to `dir`, or to the root as other tools report them.
+            [prefix.join(file), PathBuf::from(file)]
+                .iter()
+                .filter_map(|p| normalize_relative(p))
+                .find(|p| source.file_at(p, "head").is_some())
+                .ok_or_else(|| format!("cannot read file: {file}"))
+        };
+        if explicit_files.len() > max_files {
+            return Err(format!("too many files: pass at most {max_files} (maxFiles)"));
+        }
         explicit_files
             .into_iter()
-            .map(|file| ChangedFileLines {
-                file,
-                lines: Vec::new(),
+            .map(|file| {
+                Ok(ChangedFileLines {
+                    file: resolve(file)?,
+                    touched: None,
+                })
             })
-            .collect()
+            .collect::<Result<_, String>>()?
     } else {
         source
             .pull_files()?
             .into_iter()
             .filter(|f| f.status != "removed")
             .map(|f| ChangedFileLines {
+                touched: Some(TouchedLines {
+                    added: added_lines(f.patch.as_deref())
+                        .into_iter()
+                        .map(|l| l.line)
+                        .collect(),
+                    gaps: deletion_gaps(f.patch.as_deref()),
+                }),
                 file: f.filename,
-                lines: added_lines(f.patch.as_deref())
-                    .into_iter()
-                    .map(|l| l.line)
-                    .collect(),
             })
             .collect()
     };
 
-    // Collect candidate files from tracked tree + changed files (bounded to `max_files`).
-    let mut candidate_paths: Vec<String> = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-    for ch in &changes {
-        if LanguageId::from_path(&ch.file).is_some() && seen.insert(ch.file.clone()) {
-            candidate_paths.push(ch.file.clone());
-        }
+    // Changed files first, then tracked files nearest to them, so a cut index keeps likely callers.
+    let supported = |path: &String| LanguageId::from_path(path).is_some();
+    let mut seen = HashSet::new();
+    let mut candidates: Vec<String> = changes
+        .iter()
+        .map(|c| c.file.clone())
+        .filter(|p| supported(p) && seen.insert(p.clone()))
+        .collect();
+    let changed = candidates.clone();
+    let mut tracked: Vec<String> = source
+        .tree()
+        .into_iter()
+        .filter(|p| supported(p) && seen.insert(p.clone()))
+        .collect();
+    if changed.len() + tracked.len() > max_files {
+        tracked.sort_by_cached_key(|p| {
+            Reverse(changed.iter().map(|c| shared_dirs(c, p)).max().unwrap_or(0))
+        });
     }
-    for path in source.tree() {
-        if candidate_paths.len() >= max_files {
-            break;
-        }
-        if LanguageId::from_path(&path).is_some() && seen.insert(path.clone()) {
-            candidate_paths.push(path);
-        }
-    }
+    candidates.append(&mut tracked);
+    let candidate_count = candidates.len();
+    let mut skipped: Vec<String> = changed.iter().skip(max_files).cloned().collect();
+    candidates.truncate(max_files);
 
-    let mut indexed_sources: Vec<(String, String)> = Vec::with_capacity(candidate_paths.len());
-    for path in candidate_paths {
-        if let Some(content) = source.file_at(&path, "head")
-            && content.len() <= MAX_GRAPH_FILE_BYTES
-        {
-            indexed_sources.push((path, content));
+    let mut indexed_sources: Vec<(String, String)> = Vec::with_capacity(candidates.len());
+    for (i, path) in candidates.into_iter().enumerate() {
+        match source.file_at(&path, "head") {
+            Some(content) if content.len() <= MAX_GRAPH_FILE_BYTES => {
+                indexed_sources.push((path, content));
+            }
+            _ if i < changed.len() => skipped.push(path),
+            _ => {}
         }
     }
 
     let graph = ContextGraph::build(&indexed_sources);
-    let report = graph.impact(&changes, max_callers, max_related);
-    serde_json::to_value(report).map_err(|e| e.to_string())
+    let report = graph.impact(&changes, limit("maxCallers", 40), limit("maxRelated", 20));
+    let mut report = serde_json::to_value(report).map_err(|e| e.to_string())?;
+    report["index"] = json!({
+        "candidateFiles": candidate_count,
+        "truncated": candidate_count > max_files,
+        "skippedChangedFiles": skipped,
+    });
+    Ok(report)
 }
 
 fn call_tool(name: &str, args: &Value) -> Result<Value, String> {
+    validate_args(name, args)?;
     match name {
         "centinela_review" => {
             let dir_str = args
@@ -210,8 +304,13 @@ fn call_tool(name: &str, args: &Value) -> Result<Value, String> {
                 "review": result,
                 "warnings": warnings,
             });
+            // Clients may show only the text, so checks that did not run must be there too.
+            let mut content = vec![json!({ "type": "text", "text": text })];
+            if !warnings.is_empty() {
+                content.push(json!({ "type": "text", "text": warnings.join("\n") }));
+            }
             Ok(json!({
-                "content": [{ "type": "text", "text": text }],
+                "content": content,
                 "structuredContent": structured,
                 "isError": false
             }))
@@ -266,6 +365,11 @@ fn call_tool(name: &str, args: &Value) -> Result<Value, String> {
                 .get("repo")
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty());
+            if let Some(r) = repo
+                && !is_valid_repo_arg(r)
+            {
+                return Err(format!(r#"invalid repo "{r}" (expected owner/name)"#));
+            }
             let offline = args.get("offline").and_then(Value::as_bool).unwrap_or(true);
             let report = diagnose_repo(dir, config, repo, offline, &unicode_env());
             let text = serde_json::to_string_pretty(&report).unwrap_or_default();
@@ -279,8 +383,19 @@ fn call_tool(name: &str, args: &Value) -> Result<Value, String> {
     }
 }
 
+fn error_response(id: Value, code: i32, message: String) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": { "code": code, "message": message }
+    })
+}
+
 fn handle_request(req: &Value) -> Option<Value> {
-    let method = req.get("method").and_then(Value::as_str)?;
+    let Some(method) = req.get("method").and_then(Value::as_str) else {
+        let id = req.get("id").cloned().unwrap_or(Value::Null);
+        return Some(error_response(id, -32600, "Invalid Request".into()));
+    };
     let id = req.get("id").cloned();
 
     // JSON-RPC notifications (no `id`) receive no response.
@@ -337,14 +452,7 @@ fn handle_request(req: &Value) -> Option<Value> {
                 }),
             }
         }
-        _ => json!({
-            "jsonrpc": "2.0",
-            "id": id_val,
-            "error": {
-                "code": -32601,
-                "message": format!("Method not found: {method}")
-            }
-        }),
+        _ => error_response(id_val, -32601, format!("Method not found: {method}")),
     };
     Some(response)
 }
@@ -355,26 +463,26 @@ pub fn run_mcp() -> ExitCode {
     let stdout = io::stdout();
     let mut out = stdout.lock();
 
-    for line_res in stdin.lock().lines() {
-        let Ok(line) = line_res else {
-            break;
-        };
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
+    let mut input = stdin.lock();
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        match input.read_until(b'\n', &mut line) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(err) => {
+                eprintln!("centinela mcp: {err}");
+                return ExitCode::from(1);
+            }
+        }
+        if line.trim_ascii().is_empty() {
             continue;
         }
-        let req: Value = match serde_json::from_str(trimmed) {
+        let req: Value = match serde_json::from_slice(&line) {
             Ok(v) => v,
             Err(err) => {
-                let err_resp = json!({
-                    "jsonrpc": "2.0",
-                    "id": null,
-                    "error": {
-                        "code": -32700,
-                        "message": format!("Parse error: {err}")
-                    }
-                });
-                let _ = writeln!(out, "{err_resp}");
+                let resp = error_response(Value::Null, -32700, format!("Parse error: {err}"));
+                let _ = writeln!(out, "{resp}");
                 let _ = out.flush();
                 continue;
             }

@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-const POLL: Duration = Duration::from_millis(5);
+const POLL: Duration = Duration::from_millis(1);
 const KILL_GRACE: Duration = Duration::from_millis(100);
 
 pub struct Captured {
@@ -65,6 +65,8 @@ pub fn capture(cmd: &mut Command, timeout: Duration) -> io::Result<Captured> {
     let stdout = Pipe::drain(child.stdout.take().expect("stdout is piped"));
     let stderr = Pipe::drain(child.stderr.take().expect("stderr is piped"));
 
+    // Output normally ends when the child does; the poll covers one that closes stdout and keeps running.
+    let _ = stdout.done.recv_timeout(timeout);
     let status = loop {
         if let Some(status) = child.try_wait()? {
             break Some(status);

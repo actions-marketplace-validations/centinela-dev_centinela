@@ -5,6 +5,7 @@
 use crate::args::parse_args;
 use crate::engine::delegate_to_node;
 use crate::external_tools::{find_ast_grep_findings, find_typos};
+use crate::process::capture;
 use centinela_core::checks::{
     DependencyInfo, PrFile, PrTotals, check_dependencies, check_language, check_patterns_with_warn,
     check_sensitive, check_size,
@@ -25,11 +26,13 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode, Stdio};
+use std::process::{Command, ExitCode};
+use std::time::Duration;
 
 const REVIEW_USAGE: &str = "Usage:\n  centinela review [--dir .] [--staged | --base <ref>] [--format text|json|prompt]\n                   [--ai] [--config <path>] [--no-fail]";
 
 const MAX_LOCAL_FILE_BYTES: u64 = 1024 * 1024;
+const GIT_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NormalizedFinding {
@@ -60,18 +63,15 @@ fn is_safe_ref(r: &str) -> bool {
 }
 
 fn run_git(dir: &Path, args: &[&str]) -> Result<String, String> {
-    let out = Command::new("git")
-        .args(args)
-        .current_dir(dir)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
+    let out = capture(Command::new("git").args(args).current_dir(dir), GIT_TIMEOUT)
         .map_err(|e| format!("git failed: {e}"))?;
-    if !out.status.success() {
-        return Err(String::from_utf8_lossy(&out.stderr).trim().to_owned());
+    if out.status.is_none() {
+        return Err(format!("git {} timed out", args.join(" ")));
     }
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    if !out.success() {
+        return Err(out.stderr.trim().to_owned());
+    }
+    Ok(out.stdout)
 }
 
 fn safe_git_show(dir: &Path, spec: &str) -> Option<String> {
@@ -100,6 +100,8 @@ impl GitLocalSource {
                 let p = PathBuf::from(out.trim());
                 fs::canonicalize(&p).unwrap_or(p)
             }
+            // Not a repository, unless git hung: then every later call would hang as well.
+            Err(err) if err.ends_with("timed out") => return Err(err),
             _ => start_dir,
         };
         let has_head = run_git(&root, &["rev-parse", "--verify", "HEAD"]).is_ok();
@@ -206,6 +208,8 @@ impl GitLocalSource {
         } else {
             args.push("--cached");
         }
+        // Without `--` a file named like the revision makes git refuse the argument as ambiguous.
+        args.push("--");
         let diff_out = run_git(&self.root, &args)?;
         let mut files = parse_unified_diff(&diff_out);
         if self.staged || self.base.is_some() {
@@ -266,6 +270,13 @@ fn load_local_config(
     }
     if !target.exists() {
         return resolve_config_with_warn(&json!({}), warn);
+    }
+    // A link to a device or pipe would read forever, or swallow the MCP client's next request.
+    if !target.is_file() {
+        return Err(format!(
+            "centinela review: not a config file: {}",
+            target.display()
+        ));
     }
     let text = fs::read_to_string(&target).map_err(|e| format!("centinela review: {e}"))?;
     parse_config_with_warn(&text, warn)
@@ -421,6 +432,7 @@ pub fn review_local_repo(
 
     // Local dependency changes (no npm registry HTTP calls in deterministic offline review).
     let mut dependencies = Vec::new();
+    let mut unverified = 0usize;
     for f in &pr_files {
         if (f.filename == "package.json" || f.filename.ends_with("/package.json"))
             && f.status.as_deref() != Some("removed")
@@ -435,7 +447,9 @@ pub fn review_local_repo(
                 if dependencies.len() >= 10 {
                     break;
                 }
-                let ver = pinned_version(&ch.spec).unwrap_or(ch.spec);
+                let pinned = pinned_version(&ch.spec);
+                unverified += usize::from(pinned.is_some());
+                let ver = pinned.unwrap_or(ch.spec);
                 dependencies.push(DependencyInfo {
                     name: ch.name,
                     version: ver,
@@ -444,6 +458,12 @@ pub fn review_local_repo(
                 });
             }
         }
+    }
+
+    if unverified > 0 {
+        warn(format!(
+            "centinela review: license and release age were not checked for {unverified} changed dependencies (deps.blockedLicenses, deps.minAgeDays); run with CENTINELA_ENGINE=node to check them"
+        ));
     }
 
     let typos = if effective

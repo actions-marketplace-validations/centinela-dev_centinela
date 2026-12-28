@@ -91,35 +91,49 @@ where
     SEVERITIES.iter().copied().find(|s| present.contains(s))
 }
 
-/// Added lines of a unified diff patch with their 1-based line numbers in the new file.
-pub fn added_lines(patch: Option<&str>) -> Vec<AddedLine> {
-    let Some(patch) = patch else {
-        return Vec::new();
-    };
-    if patch.is_empty() {
-        return Vec::new();
-    }
+/// Calls `on_change(raw_line, next_new_line)` for each `+` or `-` line of a unified diff patch.
+fn walk_changes<'a>(patch: &'a str, mut on_change: impl FnMut(&'a str, usize)) {
     static HUNK_RE: OnceLock<Regex> = OnceLock::new();
     let hunk_re = HUNK_RE
         .get_or_init(|| Regex::new(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@").expect("valid hunk"));
-    let mut lines = Vec::new();
     let mut next: usize = 0;
     for raw in patch.split('\n') {
         if let Some(caps) = hunk_re.captures(raw) {
             next = caps[1].parse::<usize>().unwrap_or(0);
             continue;
         }
-        if let Some(rest) = raw.strip_prefix('+') {
-            lines.push(AddedLine {
-                line: next,
-                text: rest.to_owned(),
-            });
-            next += 1;
-        } else if !raw.starts_with('-') && !raw.starts_with('\\') {
+        if raw.starts_with(['+', '-']) {
+            on_change(raw, next);
+        }
+        if !raw.starts_with(['-', '\\']) {
             next += 1;
         }
     }
+}
+
+/// Added lines of a unified diff patch with their 1-based line numbers in the new file.
+pub fn added_lines(patch: Option<&str>) -> Vec<AddedLine> {
+    let mut lines = Vec::new();
+    walk_changes(patch.unwrap_or(""), |raw, line| {
+        if let Some(text) = raw.strip_prefix('+') {
+            lines.push(AddedLine {
+                line,
+                text: text.to_owned(),
+            });
+        }
+    });
     lines
+}
+
+/// Where a patch removed lines: the number of the new-file line that follows each removal.
+pub fn deletion_gaps(patch: Option<&str>) -> Vec<usize> {
+    let mut gaps = Vec::new();
+    walk_changes(patch.unwrap_or(""), |raw, line| {
+        if raw.starts_with('-') && gaps.last() != Some(&line) {
+            gaps.push(line);
+        }
+    });
+    gaps
 }
 
 /// Strips HTML comments in a linear scan; an unclosed comment hides the rest.
@@ -374,6 +388,13 @@ mod tests {
         assert_eq!(lines.len(), 2);
         assert_eq!(lines[0], AddedLine { line: 21, text: "new1".into() });
         assert_eq!(lines[1], AddedLine { line: 22, text: "new2".into() });
+    }
+
+    #[test]
+    fn deletion_gaps_point_at_the_line_after_each_removal() {
+        let patch = "@@ -1,5 +1,3 @@\n a\n-b\n-c\n d\n+e\n-f";
+        assert_eq!(deletion_gaps(Some(patch)), vec![2, 4]);
+        assert_eq!(deletion_gaps(None), Vec::<usize>::new());
     }
 
     #[test]

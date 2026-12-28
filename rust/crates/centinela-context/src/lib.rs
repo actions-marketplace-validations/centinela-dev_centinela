@@ -79,8 +79,33 @@ pub struct CallSite {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ChangedFileLines {
     pub file: String,
+    /// `None` means the whole file.
     #[serde(default)]
-    pub lines: Vec<usize>,
+    pub touched: Option<TouchedLines>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct TouchedLines {
+    /// Added or modified lines in the new file.
+    pub added: Vec<usize>,
+    /// For each removal, the new-file line that follows it.
+    pub gaps: Vec<usize>,
+}
+
+impl TouchedLines {
+    fn touches(&self, sym: &SymbolDef) -> bool {
+        // A Python body has no closing line, so removing its last line leaves a gap just past the end.
+        let open_ended = LanguageId::from_path(&sym.file) == Some(LanguageId::Python);
+        let last_gap = sym.end_line + usize::from(open_ended);
+        any_in(&self.added, sym.start_line, sym.end_line)
+            || any_in(&self.gaps, sym.start_line + 1, last_gap)
+    }
+}
+
+/// Whether an ascending list has a value in `first..=last`.
+fn any_in(sorted: &[usize], first: usize, last: usize) -> bool {
+    let i = sorted.partition_point(|&line| line < first);
+    sorted.get(i).is_some_and(|&line| line <= last)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -123,54 +148,61 @@ fn node_text<'a>(node: Node<'_>, src: &'a [u8]) -> &'a str {
     node.utf8_text(src).unwrap_or("")
 }
 
-fn first_line_trimmed(text: &str, max_chars: usize) -> String {
-    let first = text.lines().next().unwrap_or("").trim();
-    first.chars().take(max_chars).collect()
+/// First line of a node, decoding only that line because an outer node can span the whole file.
+fn first_line_trimmed(node: Node<'_>, src: &[u8], max_chars: usize) -> String {
+    let text = &src[node.byte_range()];
+    let window = &text[..text.len().min(max_chars * 8)];
+    let first = window.split(|&b| b == b'\n').next().unwrap_or_default();
+    String::from_utf8_lossy(first)
+        .trim()
+        .chars()
+        .take(max_chars)
+        .collect()
 }
 
-fn is_exported_parent(node: Node<'_>, lang: LanguageId, src: &[u8]) -> bool {
+fn is_exported(node: Node<'_>, lang: LanguageId, src: &[u8], in_export: bool) -> bool {
+    let name = || {
+        node.child_by_field_name("name")
+            .map_or("", |n| node_text(n, src))
+    };
     match lang {
-        LanguageId::TypeScript | LanguageId::Tsx | LanguageId::JavaScript => {
-            node.parent().is_some_and(|p| p.kind() == "export_statement")
-        }
+        LanguageId::TypeScript | LanguageId::Tsx | LanguageId::JavaScript => in_export,
         LanguageId::Rust => {
             let mut cursor = node.walk();
             node.children(&mut cursor)
                 .any(|c| c.kind() == "visibility_modifier" && node_text(c, src).starts_with("pub"))
         }
-        LanguageId::Go => node
-            .child_by_field_name("name")
-            .map(|n| node_text(n, src))
-            .is_some_and(|s| s.chars().next().is_some_and(char::is_uppercase)),
-        LanguageId::Python => node
-            .child_by_field_name("name")
-            .map(|n| node_text(n, src))
-            .is_some_and(|s| !s.starts_with('_')),
+        LanguageId::Go => name().chars().next().is_some_and(char::is_uppercase),
+        LanguageId::Python => !name().starts_with('_'),
     }
 }
 
-fn extract_callee_name(callee_node: Node<'_>, src: &[u8]) -> Option<String> {
-    let text = node_text(callee_node, src).trim();
-    if text.is_empty() {
-        return None;
+/// The called name: the last identifier of a member, path or generic expression.
+fn callee_name(callee: Node<'_>, src: &[u8]) -> Option<String> {
+    let mut node = callee;
+    loop {
+        let next = match node.kind() {
+            "identifier" | "property_identifier" | "private_property_identifier"
+            | "field_identifier" | "type_identifier" => break,
+            "member_expression" | "nested_identifier" => node.child_by_field_name("property"),
+            "selector_expression" | "field_expression" => node.child_by_field_name("field"),
+            "attribute" => node.child_by_field_name("attribute"),
+            "scoped_identifier" => node.child_by_field_name("name"),
+            "generic_function" => node.child_by_field_name("function"),
+            "parenthesized_expression" | "non_null_expression" => node.named_child(0),
+            _ => None,
+        };
+        node = next?;
     }
-    // Extract trailing identifier from member/path expressions (`obj.method`, `mod::func`, `self.run`).
-    let leaf = text
-        .rsplit(['.', ':', '?'])
-        .next()
-        .unwrap_or(text)
-        .trim();
-    if leaf.is_empty() || leaf.len() > 80 {
-        return None;
-    }
-    if leaf
-        .chars()
-        .all(|c| c.is_alphanumeric() || matches!(c, '_' | '$'))
-    {
-        Some(leaf.to_owned())
-    } else {
-        None
-    }
+    let name = node_text(node, src);
+    (!name.is_empty() && name.len() <= 80).then(|| name.to_owned())
+}
+
+/// What a node inherits from its parent during the walk.
+#[derive(Clone, Copy)]
+struct Scope {
+    enclosing: Option<usize>,
+    in_export: bool,
 }
 
 /// Collects symbols and calls in source order. The explicit stack keeps deeply nested or
@@ -184,13 +216,36 @@ fn walk_tree(
     calls: &mut Vec<CallSite>,
 ) {
     let mut cursor = root.walk();
-    let mut pending: Vec<(Node<'_>, Option<usize>)> = vec![(root, None)];
-    while let Some((node, enclosing)) = pending.pop() {
-        let inner = visit_node(node, lang, file, src, enclosing, symbols, calls);
+    let mut pending: Vec<(Node<'_>, Scope)> = vec![(
+        root,
+        Scope {
+            enclosing: None,
+            in_export: false,
+        },
+    )];
+    while let Some((node, scope)) = pending.pop() {
+        let enclosing = visit_node(node, lang, file, src, scope, symbols, calls);
+        let kind = node.kind();
+        let inner = Scope {
+            enclosing,
+            // `export const x = ...` puts a declaration between the export and the declarator.
+            in_export: kind == "export_statement"
+                || (scope.in_export
+                    && matches!(kind, "lexical_declaration" | "variable_declaration")),
+        };
         let first_child = pending.len();
         pending.extend(node.children(&mut cursor).map(|child| (child, inner)));
         pending[first_child..].reverse();
     }
+}
+
+fn has_function_value(node: Node<'_>) -> bool {
+    node.child_by_field_name("value").is_some_and(|v| {
+        matches!(
+            v.kind(),
+            "arrow_function" | "function_expression" | "function"
+        )
+    })
 }
 
 /// Records what `node` defines or calls and returns the index of the symbol enclosing its children.
@@ -199,43 +254,43 @@ fn visit_node(
     lang: LanguageId,
     file: &str,
     src: &[u8],
-    enclosing: Option<usize>,
+    scope: Scope,
     symbols: &mut Vec<SymbolDef>,
     calls: &mut Vec<CallSite>,
 ) -> Option<usize> {
     let kind = node.kind();
-    let mut enclosing = enclosing;
+    let mut enclosing = scope.enclosing;
 
     // 1. Symbol definitions
     let sym_info: Option<(String, &str, bool)> = match lang {
         LanguageId::TypeScript | LanguageId::Tsx | LanguageId::JavaScript => match kind {
             "function_declaration" | "generator_function_declaration" => node
                 .child_by_field_name("name")
-                .map(|n| (node_text(n, src).to_owned(), "function", is_exported_parent(node, lang, src))),
+                .map(|n| (node_text(n, src).to_owned(), "function", is_exported(node, lang, src, scope.in_export))),
             "method_definition" => node
                 .child_by_field_name("name")
                 .map(|n| (node_text(n, src).to_owned(), "method", false)),
-            "class_declaration" => node
+            "class_declaration" | "abstract_class_declaration" => node
                 .child_by_field_name("name")
-                .map(|n| (node_text(n, src).to_owned(), "class", is_exported_parent(node, lang, src))),
+                .map(|n| (node_text(n, src).to_owned(), "class", is_exported(node, lang, src, scope.in_export))),
             "interface_declaration" => node
                 .child_by_field_name("name")
-                .map(|n| (node_text(n, src).to_owned(), "interface", is_exported_parent(node, lang, src))),
+                .map(|n| (node_text(n, src).to_owned(), "interface", is_exported(node, lang, src, scope.in_export))),
             "type_alias_declaration" => node
                 .child_by_field_name("name")
-                .map(|n| (node_text(n, src).to_owned(), "type", is_exported_parent(node, lang, src))),
+                .map(|n| (node_text(n, src).to_owned(), "type", is_exported(node, lang, src, scope.in_export))),
             "enum_declaration" => node
                 .child_by_field_name("name")
-                .map(|n| (node_text(n, src).to_owned(), "enum", is_exported_parent(node, lang, src))),
+                .map(|n| (node_text(n, src).to_owned(), "enum", is_exported(node, lang, src, scope.in_export))),
+            // Class fields holding a function, named `name` in the TS grammar and `property` in the JS one.
+            "public_field_definition" | "field_definition" if has_function_value(node) => node
+                .child_by_field_name("name")
+                .or_else(|| node.child_by_field_name("property"))
+                .map(|n| (node_text(n, src).to_owned(), "method", false)),
             "variable_declarator" => {
                 // Capture arrow functions and exported const bindings.
-                let is_fn_val = node.child_by_field_name("value").is_some_and(|v| {
-                    matches!(v.kind(), "arrow_function" | "function_expression" | "function")
-                });
-                let exported = node
-                    .parent()
-                    .and_then(|p| p.parent())
-                    .is_some_and(|gp| gp.kind() == "export_statement");
+                let is_fn_val = has_function_value(node);
+                let exported = scope.in_export;
                 if is_fn_val || exported {
                     node.child_by_field_name("name")
                         .filter(|n| n.kind() == "identifier")
@@ -255,40 +310,40 @@ fn visit_node(
         LanguageId::Rust => match kind {
             "function_item" => node
                 .child_by_field_name("name")
-                .map(|n| (node_text(n, src).to_owned(), "function", is_exported_parent(node, lang, src))),
+                .map(|n| (node_text(n, src).to_owned(), "function", is_exported(node, lang, src, scope.in_export))),
             "struct_item" => node
                 .child_by_field_name("name")
-                .map(|n| (node_text(n, src).to_owned(), "struct", is_exported_parent(node, lang, src))),
+                .map(|n| (node_text(n, src).to_owned(), "struct", is_exported(node, lang, src, scope.in_export))),
             "enum_item" => node
                 .child_by_field_name("name")
-                .map(|n| (node_text(n, src).to_owned(), "enum", is_exported_parent(node, lang, src))),
+                .map(|n| (node_text(n, src).to_owned(), "enum", is_exported(node, lang, src, scope.in_export))),
             "trait_item" => node
                 .child_by_field_name("name")
-                .map(|n| (node_text(n, src).to_owned(), "trait", is_exported_parent(node, lang, src))),
+                .map(|n| (node_text(n, src).to_owned(), "trait", is_exported(node, lang, src, scope.in_export))),
             "type_item" => node
                 .child_by_field_name("name")
-                .map(|n| (node_text(n, src).to_owned(), "type", is_exported_parent(node, lang, src))),
+                .map(|n| (node_text(n, src).to_owned(), "type", is_exported(node, lang, src, scope.in_export))),
             _ => None,
         },
         LanguageId::Go => match kind {
             "function_declaration" => node
                 .child_by_field_name("name")
-                .map(|n| (node_text(n, src).to_owned(), "function", is_exported_parent(node, lang, src))),
+                .map(|n| (node_text(n, src).to_owned(), "function", is_exported(node, lang, src, scope.in_export))),
             "method_declaration" => node
                 .child_by_field_name("name")
-                .map(|n| (node_text(n, src).to_owned(), "method", is_exported_parent(node, lang, src))),
+                .map(|n| (node_text(n, src).to_owned(), "method", is_exported(node, lang, src, scope.in_export))),
             "type_spec" => node
                 .child_by_field_name("name")
-                .map(|n| (node_text(n, src).to_owned(), "type", is_exported_parent(node, lang, src))),
+                .map(|n| (node_text(n, src).to_owned(), "type", is_exported(node, lang, src, scope.in_export))),
             _ => None,
         },
         LanguageId::Python => match kind {
             "function_definition" => node
                 .child_by_field_name("name")
-                .map(|n| (node_text(n, src).to_owned(), "function", is_exported_parent(node, lang, src))),
+                .map(|n| (node_text(n, src).to_owned(), "function", is_exported(node, lang, src, scope.in_export))),
             "class_definition" => node
                 .child_by_field_name("name")
-                .map(|n| (node_text(n, src).to_owned(), "class", is_exported_parent(node, lang, src))),
+                .map(|n| (node_text(n, src).to_owned(), "class", is_exported(node, lang, src, scope.in_export))),
             _ => None,
         },
     };
@@ -302,43 +357,51 @@ fn visit_node(
             file: file.to_owned(),
             start_line: node.start_position().row + 1,
             end_line: node.end_position().row + 1,
-            signature: first_line_trimmed(node_text(node, src), 140),
+            signature: first_line_trimmed(node, src, 140),
             exported,
         });
         enclosing = Some(symbols.len() - 1);
     }
 
-    // 2. Call expressions
-    let call_target = match lang {
-        LanguageId::TypeScript | LanguageId::Tsx | LanguageId::JavaScript => {
-            if kind == "call_expression" {
-                node.child_by_field_name("function")
-            } else if kind == "new_expression" {
-                node.child_by_field_name("constructor")
-            } else {
-                None
-            }
-        }
-        LanguageId::Rust | LanguageId::Go | LanguageId::Python => {
-            if kind == "call_expression" || kind == "call" {
-                node.child_by_field_name("function")
-            } else {
-                None
-            }
+    // 2. Calls
+    let mut record = |callee: Option<String>, at: Node<'_>| {
+        if let Some(callee) = callee {
+            calls.push(CallSite {
+                callee,
+                file: file.to_owned(),
+                line: at.start_position().row + 1,
+                enclosing_symbol: enclosing.map(|i| symbols[i].name.clone()),
+                snippet: first_line_trimmed(at, src, 120),
+            });
         }
     };
-    if let Some(target) = call_target
-        && let Some(callee) = extract_callee_name(target, src)
-    {
-        calls.push(CallSite {
-            callee,
-            file: file.to_owned(),
-            line: node.start_position().row + 1,
-            enclosing_symbol: enclosing.map(|i| symbols[i].name.clone()),
-            snippet: first_line_trimmed(node_text(node, src), 120),
-        });
+    match kind {
+        "call_expression" | "call" | "new_expression" => {
+            let target = node
+                .child_by_field_name("function")
+                .or_else(|| node.child_by_field_name("constructor"));
+            record(target.and_then(|t| callee_name(t, src)), node);
+        }
+        // Lowercase JSX names are DOM elements, not components.
+        "jsx_opening_element" | "jsx_self_closing_element" => {
+            let component = node.child_by_field_name("name").filter(|n| {
+                n.kind() != "identifier" || node_text(*n, src).starts_with(char::is_uppercase)
+            });
+            record(component.and_then(|n| callee_name(n, src)), node);
+        }
+        // Macro arguments are raw tokens: a name directly followed by `(...)` is a call.
+        "token_tree" => {
+            let mut cursor = node.walk();
+            let mut name: Option<Node<'_>> = None;
+            for child in node.children(&mut cursor) {
+                if child.kind() == "token_tree" && src[child.start_byte()] == b'(' {
+                    record(name.and_then(|n| callee_name(n, src)), name.unwrap_or(child));
+                }
+                name = (child.kind() == "identifier").then_some(child);
+            }
+        }
+        _ => {}
     }
-
     enclosing
 }
 
@@ -390,24 +453,18 @@ impl ContextGraph {
         max_callers: usize,
         max_related: usize,
     ) -> ImpactReport {
-        let changed_map: HashMap<&str, HashSet<usize>> = changes
+        let changed_map: HashMap<&str, Option<&TouchedLines>> = changes
             .iter()
-            .map(|c| (c.file.as_str(), c.lines.iter().copied().collect()))
+            .map(|c| (c.file.as_str(), c.touched.as_ref()))
             .collect();
 
         let mut changed_symbols: Vec<SymbolDef> = self
             .symbols
             .iter()
             .filter(|sym| {
-                let Some(line_set) = changed_map.get(sym.file.as_str()) else {
-                    return false;
-                };
-                if line_set.is_empty() {
-                    return true;
-                }
-                line_set
-                    .iter()
-                    .any(|&ln| ln >= sym.start_line && ln <= sym.end_line)
+                changed_map
+                    .get(sym.file.as_str())
+                    .is_some_and(|touched| touched.is_none_or(|t| t.touches(sym)))
             })
             .cloned()
             .collect();
@@ -444,11 +501,10 @@ impl ContextGraph {
         // Callees invoked inside changed lines/symbols, resolved to definitions in other files.
         let mut outgoing_names: HashSet<&str> = HashSet::new();
         for call in &self.calls {
-            let Some(line_set) = changed_map.get(call.file.as_str()) else {
+            let Some(touched) = changed_map.get(call.file.as_str()) else {
                 continue;
             };
-            let inside_change = line_set.is_empty()
-                || line_set.contains(&call.line)
+            let inside_change = touched.is_none_or(|t| any_in(&t.added, call.line, call.line))
                 || call
                     .enclosing_symbol
                     .as_deref()
@@ -556,7 +612,10 @@ mod tests {
         let report = graph.impact(
             &[ChangedFileLines {
                 file: "src/auth.ts".into(),
-                lines: vec![2],
+                touched: Some(TouchedLines {
+                    added: vec![2],
+                    gaps: Vec::new(),
+                }),
             }],
             20,
             10,
@@ -581,5 +640,71 @@ mod tests {
         let graph = ContextGraph::build(&[("src/deep.js".to_owned(), source)]);
         assert_eq!(graph.files_indexed, 1);
         assert_eq!(graph.calls[0].callee, "hit");
+    }
+
+    fn graph_of(path: &str, source: &str) -> ContextGraph {
+        ContextGraph::build(&[(path.to_owned(), source.to_owned())])
+    }
+
+    #[test]
+    fn records_components_macro_calls_turbofish_and_function_fields() {
+        let calls = |path: &str, source: &str| -> Vec<(String, Option<String>)> {
+            graph_of(path, source)
+                .calls
+                .into_iter()
+                .map(|c| (c.callee, c.enclosing_symbol))
+                .collect()
+        };
+        let by = |callee: &str, symbol: &str| (callee.to_owned(), Some(symbol.to_owned()));
+        assert_eq!(
+            calls("a.tsx", "function Page() { return <Form.Row><Button /><div /></Form.Row>; }"),
+            vec![by("Row", "Page"), by("Button", "Page")]
+        );
+        assert_eq!(
+            calls(
+                "a.rs",
+                "fn t() { assert_eq!(cfg.budget(1), x[0]); crate::load::<Config>(p); vec![a, b]; }"
+            ),
+            vec![by("budget", "t"), by("load", "t")]
+        );
+        for path in ["a.ts", "a.js"] {
+            assert_eq!(
+                calls(path, "class A { size = 1; run = () => { go(); }; }"),
+                vec![by("go", "run")]
+            );
+        }
+        let base = graph_of("b.ts", "export abstract class Base { stop() {} }");
+        assert_eq!((base.symbols[0].name.as_str(), base.symbols[0].exported), ("Base", true));
+    }
+
+    #[test]
+    fn removals_mark_only_the_symbol_they_were_in() {
+        let changed = |path: &str, source: &str, gap: usize| -> Vec<String> {
+            let touched = Some(TouchedLines {
+                added: Vec::new(),
+                gaps: vec![gap],
+            });
+            let change = ChangedFileLines {
+                file: path.into(),
+                touched,
+            };
+            let report = graph_of(path, source).impact(&[change], 10, 10);
+            report.changed_symbols.into_iter().map(|s| s.name).collect()
+        };
+        let js = "function a() {\n}\nfunction b() {\n}\n";
+        assert_eq!(changed("a.js", js, 4), vec!["b"]);
+        assert_eq!(changed("a.js", js, 3), Vec::<String>::new());
+        assert_eq!(changed("a.py", "def a():\n    x()\n\ndef b():\n    y()\n", 3), vec!["a"]);
+    }
+
+    #[test]
+    fn nested_functions_and_call_chains_stay_near_linear() {
+        let depth = 12_000;
+        let nested = "function a(){\n".repeat(depth) + &"}".repeat(depth);
+        let chained = format!("x{}", ".then()".repeat(depth));
+        let started = Instant::now();
+        assert_eq!(graph_of("a.js", &nested).symbols.len(), depth);
+        assert_eq!(graph_of("b.js", &chained).calls.len(), depth);
+        assert!(started.elapsed().as_secs() < 5, "{:?}", started.elapsed());
     }
 }

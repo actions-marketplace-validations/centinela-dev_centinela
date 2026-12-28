@@ -2,6 +2,7 @@
 
 use crate::args::parse_args;
 use crate::process::{Captured, capture, unicode_env};
+use centinela_core::checks::unsupported_pattern_warnings;
 use centinela_core::config::{AI_PROVIDERS, parse_config_with_warn, resolve_config};
 use centinela_core::event_policy::{policy_covers_workflow, strip_yaml_comments, workflow_events};
 use regex::Regex;
@@ -591,11 +592,13 @@ pub fn diagnose_repo(
         let ok = semver_gte(stripped, NODE_FLOOR);
         checks.push(check(
             "node",
-            if ok { "ok" } else { "fail" },
+            if ok { "ok" } else { "warn" },
             if ok {
                 format!("v{stripped} satisfies {NODE_FLOOR}")
             } else {
-                format!("v{stripped} does not satisfy required {NODE_FLOOR}")
+                format!(
+                    "v{stripped} does not satisfy {NODE_FLOOR} (only `--ai` and CENTINELA_ENGINE=node need Node.js)"
+                )
             },
         ));
     } else {
@@ -681,6 +684,7 @@ pub fn diagnose_repo(
             match loaded {
                 Ok(cfg) => {
                     config = cfg;
+                    warnings.extend(unsupported_pattern_warnings(&config));
                     let abs = fs::canonicalize(&target).unwrap_or(target);
                     let shown = abs.strip_prefix(&repo_root).map_or_else(
                         |_| abs.file_name().unwrap_or_default().to_string_lossy(),
@@ -877,7 +881,7 @@ pub fn format_doctor_report(report: &DoctorReport, as_json: bool) -> String {
     lines.join("\n")
 }
 
-fn is_valid_repo_arg(repo: &str) -> bool {
+pub fn is_valid_repo_arg(repo: &str) -> bool {
     let Some((owner, name)) = repo.split_once('/') else {
         return false;
     };

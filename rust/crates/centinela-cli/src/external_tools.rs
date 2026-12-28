@@ -73,6 +73,18 @@ fn is_safe_relative_file(filename: &str) -> bool {
     filename.split('/').all(|p| p != ".." && p != ".")
 }
 
+/// Pins a relative tool path to where it was given, because scans run in a temp directory.
+/// Symlinks stay as they are: a multi-call shim picks its tool from the name it is called by.
+fn pin_binary(requested: &str) -> String {
+    if !requested.contains(['/', '\\']) {
+        return requested.to_owned();
+    }
+    std::path::absolute(requested).map_or_else(
+        |_| requested.to_owned(),
+        |p| p.to_string_lossy().into_owned(),
+    )
+}
+
 /// Runs external `typos` on added lines only, mapping findings back to PR/diff line numbers.
 /// `Ok(None)` means no binary; one that runs but fails is an error, never a clean result.
 pub fn find_typos(
@@ -133,12 +145,13 @@ pub fn find_typos(
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
         .or_else(|| std::env::var("TYPOS_BIN").ok().filter(|s| !s.is_empty()))
-        .unwrap_or_else(|| "typos".into());
+        .map_or_else(|| "typos".into(), |s| pin_binary(&s));
 
     let failed = |why: String| Err(format!("centinela review: {bin} failed: {why}"));
     let out = match capture(
         Command::new(&bin)
-            .args(["--format", "json", "."])
+            // The scanned files are untrusted, so none of them may act as typos config or ignore list.
+            .args(["--isolated", "--no-ignore", "--format", "json", "."])
             .current_dir(tmp.path()),
         SCAN_TIMEOUT,
     ) {
@@ -204,14 +217,7 @@ fn resolve_ast_grep_binary(requested: Option<&str>) -> (Option<String>, bool) {
     };
 
     if let Some(req) = requested.filter(|s| !s.is_empty()) {
-        let bin = if req.contains('/') || req.contains('\\') {
-            fs::canonicalize(req)
-                .unwrap_or_else(|_| PathBuf::from(req))
-                .to_string_lossy()
-                .into_owned()
-        } else {
-            req.to_owned()
-        };
+        let bin = pin_binary(req);
         return match check_ident(&bin) {
             Ok(true) => (Some(bin), false),
             Ok(false) => (None, true),
