@@ -1,0 +1,11 @@
+[package]
+name = "centinela-github"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "GitHub API boundary and base-ref safety types for Centinela"
+
+[dependencies]
+serde.workspace = true
+thiserror.workspace = true

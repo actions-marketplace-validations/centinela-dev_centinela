@@ -61,6 +61,7 @@
   "scripts": {
     "test": "node --test test/",
     "eval": "node evals/run-eval.mjs",
+    "parity": "node scripts/parity-bridge.mjs",
     "init": "node src/cli-init.mjs",
     "review": "node src/cli.mjs review",
     "doctor": "node src/cli.mjs doctor",
