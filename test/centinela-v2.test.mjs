@@ -4619,3 +4619,152 @@ test('tracked files point at the centinela-dev org and never at the unrelated ce
   }
   assert.deepEqual(hits, []);
 });
+
+test('model text never shows a live image in any comment, and real code spans keep their content', async () => {
+  const review = detail =>
+    renderAiComment({
+      head: 'abc1234',
+      language: 'en',
+      model: 'claude-opus-5-5',
+      files: ['a.ts'],
+      outcome: {
+        result: {
+          findings: [
+            { file: 'a.ts', line: 1, category: 'memory', severity: 'suggestion', title: 'a ` b', detail },
+          ],
+        },
+      },
+    });
+  const learning = rule =>
+    renderLearningPrBody({ addedLocal: [{ id: 'x', category: 'memory', rule }] }, { repo: 'o/r' });
+  const thread = async reason => {
+    const { resolved } = await verifyOpenThreads({
+      model: {
+        messages: {
+          create: async () => ({
+            content: [
+              { type: 'text', text: JSON.stringify({ decisions: [{ threadId: 'T1', status: 'addressed', reason }] }) },
+            ],
+          }),
+        },
+      },
+      pr: { number: 1, title: 't', head: { sha: 'abc1234' } },
+      threads: [{ id: 'T1', path: 'a.ts', line: 1, body: 'Bug', replies: [] }],
+      files: [{ filename: 'a.ts', status: 'modified', patch: '@@ -1 +1 @@\n+a' }],
+      fileAt: async () => 'a',
+      language: 'en',
+      config: defaults,
+    });
+    return resolved[0].reason;
+  };
+  const long = '`'.repeat(81);
+  for (const text of [
+    '!![x](u)',
+    '`` ` ``![x](u)`',
+    '\\` ![x](u) `',
+    'www.e.test/` ![x](u) `',
+    '[l](/`) ![x](u) `',
+    '[l](/u "`") ![x](u) `',
+    '](www.e.test/)` ![x](u) `',
+    `${long}![x](u)${long}`,
+  ]) {
+    const issue = renderIssueAiComment({
+      issue: { title: 't', body: 'b' },
+      result: { summary: text, needsClarification: true, questions: [text], contributionBrief: text },
+    });
+    const reply = renderThreadReply({ result: { reply: text, outcome: 'clarified' } });
+    for (const out of [review(text), learning(text), issue, reply, await thread(text)]) {
+      assert.ok(!out.includes('!['), out);
+    }
+  }
+  const code = 'Use `![x](u)` or `` a`b <td> @x ``.';
+  assert.ok(learning(code).includes(code));
+  assert.ok(review(code).includes(code));
+  assert.ok(review(code).includes('**a \\` b**'), 'an unpaired backtick cannot pair with the next field');
+
+  for (const [text, expected] of [
+    ['a `x\r\r![x](u) y` b', 'a `x ![x](u) y` b'],
+    ['www.e.test/\f` ![x](u) `', 'www.e.test/ ` ![x](u) `'],
+    ['www.e.test/\v` ![x](u) `', 'www.e.test/ ` ![x](u) `'],
+    ['&#64;x &#x40;x &commat;x @&#111;x', '&amp;#64;x &amp;#x40;x &amp;commat;x @&amp;#111;x'],
+    ['a\u00a0\nb \x01\nc', 'a\u00a0 b c'],
+    ['tail \\', 'tail \\\\'],
+    ['[l](/u "a\\" `") ![x](u) `', '[l]\\(/u "a\\" `") ![x](u) `'],
+    ...[
+      'See [docs](https://e.test/a) (or run `npm i @scope/pkg`) and `a <b> c`.',
+      "See [docs](https://e.test/a_(b)) 'or `<b>`' and \"`@x`\".",
+      'See [docs](https://e.test/a "the title") `<b>` and https://e.test/b (`@x`).',
+      'R&D, a && b, `&lt;` and /?a=1&b=2.',
+      'See [q](https://e.test/?a=1&amp;b=2), &lt;b> and arr[0].',
+    ].map(text => [text, text]),
+  ]) {
+    assert.ok(learning(text).endsWith(`: ${expected}`), learning(text));
+    assert.ok(review(text).includes(` ${expected}\n`), review(text));
+  }
+});
+
+test('a field left open by the model cannot reach the next field of the same comment', () => {
+  const findings = [
+    { file: 'a.ts', line: 1, category: 'memory', title: '[l](/u "', detail: '` ") ![x](u) @org <b> `' },
+    { file: 'a.ts', line: 2, category: 'memory', title: "[l](/u '", detail: "` ') ![x](u) `" },
+    { file: 'a.ts', line: 3, category: 'memory', title: '[l](', detail: '/u`) ![x](u) `' },
+  ];
+  for (const severity of ['maintainer', 'suggestion']) {
+    const body = renderAiComment({
+      head: 'abc1234',
+      language: 'en',
+      model: 'm',
+      files: ['a.ts'],
+      outcome: { result: { summary: '[`]: /u "`"', findings: findings.map(f => ({ ...f, severity })) } },
+    });
+    assert.ok(body.includes('**[l]\\(/u "** ` ") ![x](u) @org <b> `\n'), body);
+    assert.ok(body.includes("**[l]\\(/u '** ` ') ![x](u) `\n"), body);
+    assert.ok(body.includes('**[l]\\(** /u`) ![x](u) `'), body);
+    assert.ok(body.includes('\n\\[`]: /u "`"\n'), 'a reference definition stays text');
+  }
+  const pr = renderLearningPrBody(
+    {
+      regressions: [
+        { kind: 'hotfix', fixPr: { number: 2, title: '[l](/u "' }, paths: ['") ![x](u) .js'] },
+      ],
+    },
+    { repo: 'o/r' }
+  );
+  assert.ok(pr.includes('PR #2: [l]\\(/u " · paths: `") ![x](u) .js`'), pr);
+});
+
+test('an untrusted file name never leaves its code span in a comment', () => {
+  const file = 'a.js\n\n![x](u) `@org/team`\n\nb';
+  const issue = renderIssueAiComment({
+    issue: { title: 't', body: 'b' },
+    result: { summary: 's', contributionBrief: 'c', relevantFiles: [file, ' ', `${'`'.repeat(90)}x`] },
+  });
+  const listed = `Key files: \`\`a.js  ![x](u) \`@org/team\`  b\`\`, \`${"'".repeat(90)}x\`\n`;
+  assert.ok(issue.includes(listed), issue);
+  const long = `${'d/'.repeat(150)}file.js`;
+  const files = relevantFiles =>
+    renderIssueAiComment({ issue: {}, result: { summary: 's', contributionBrief: 'c', relevantFiles } });
+  assert.ok(files([long]).includes(`Key files: \`${long}\`\n`));
+  assert.ok(!files([' ', '\n']).includes('Key files'));
+  const finding = { file, line: 3, category: 'memory', severity: 'suggestion', title: 't', detail: 'd' };
+  const review = renderAiComment({
+    head: 'abc1234',
+    language: 'en',
+    model: 'm',
+    files: [file],
+    outcome: { result: { findings: [finding] } },
+  });
+  assert.ok(review.includes('- ``a.js  ![x](u) `@org/team`  b:3`` '), review);
+  const status = renderComment({
+    kind: 'pr',
+    repo: 'o/r',
+    config: defaults,
+    author: 'dev',
+    findings: [],
+    language: 'en',
+    key: 'k1',
+    rulesVersion: '12345678',
+    threadProgress: { ownOpen: [{ path: file, line: 3, url: 'https://github.com/o/r/pull/1#r1' }] },
+  });
+  assert.ok(status.includes('[``a.js  ![x](u) `@org/team`  b:3``](https://github.com/o/r/pull/1#r1)'), status);
+});

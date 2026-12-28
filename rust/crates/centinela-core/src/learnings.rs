@@ -6,7 +6,7 @@ use crate::glob::{GlobMatcher, escape_glob};
 use crate::hash::sha256_hex;
 use crate::regex_risk::regex_risk;
 use crate::time_util::parse_iso8601_ms;
-use regex::Regex;
+use regex::{Captures, Regex};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -754,61 +754,163 @@ pub fn sanitize_shared_candidate(
     out
 }
 
-/// Neutralizes `@mentions`, `![images]`, and `<html` in rendered prose outside backtick code spans (lookaround-free).
-pub fn sanitize_prose(text: &str, max: usize) -> String {
-    static NL_WS: OnceLock<Regex> = OnceLock::new();
-    let nl_ws = NL_WS.get_or_init(|| Regex::new(r"\s*\n\s*").unwrap());
+/// Trims what JS `trim()` trims, so both engines cut the same text.
+fn js_trim(text: &str) -> &str {
+    text.trim_matches(|c: char| (c.is_whitespace() && c != '\u{85}') || c == '\u{feff}')
+}
 
-    let capped = slice_utf16(text, max);
-    let flat = nl_ws.replace_all(capped, " ");
-    let mut out = String::with_capacity(flat.len());
-    let chars: Vec<char> = flat.chars().collect();
-    let mut i = 0usize;
-
-    while i < chars.len() {
-        if chars[i] == '`'
-            && let Some(rel_close) = chars[i + 1..].iter().position(|&c| c == '`')
-        {
-            let close = i + 1 + rel_close;
-            for &c in &chars[i..=close] {
-                out.push(c);
-            }
-            i = close + 1;
-            continue;
-        }
-        let ch = chars[i];
-        if ch == '@'
-            && chars
-                .get(i + 1)
-                .is_some_and(|&n| n.is_ascii_alphanumeric() || n == '_')
-        {
-            out.push('@');
-            out.push('\u{200b}');
-        } else if ch == '!' && chars.get(i + 1) == Some(&'[') {
-            out.push('[');
-            i += 2;
-            continue;
-        } else if ch == '<' {
-            out.push_str("&lt;");
+/// Neutralizes mentions, images and raw HTML, code spans included.
+fn neutralize(text: &str) -> String {
+    static REFERENCE_RE: OnceLock<Regex> = OnceLock::new();
+    static MENTION_RE: OnceLock<Regex> = OnceLock::new();
+    static IMAGE_RE: OnceLock<Regex> = OnceLock::new();
+    // GitHub decodes character references before it links mentions, so none may give `@` or a letter.
+    let reference_re = REFERENCE_RE
+        .get_or_init(|| Regex::new(r"(?i-u)&(#[0-9]+|#x[0-9a-f]+|commat|fjlig);").unwrap());
+    let mention_re = MENTION_RE.get_or_init(|| Regex::new(r"@([0-9A-Za-z_])").unwrap());
+    // The whole run of `!`: removing only one would turn `!![` into a live image.
+    let image_re = IMAGE_RE.get_or_init(|| Regex::new(r"!+\[").unwrap());
+    let references = reference_re.replace_all(text, |found: &Captures<'_>| {
+        let name = &found[1];
+        let code = match name.strip_prefix('#') {
+            Some(hex) if hex.starts_with(['x', 'X']) => u32::from_str_radix(&hex[1..], 16),
+            Some(decimal) => decimal.parse(),
+            None => Ok(64),
+        };
+        let mention = code
+            .ok()
+            .and_then(char::from_u32)
+            .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == '@');
+        if mention {
+            format!("&amp;{name};")
         } else {
-            out.push(ch);
+            found[0].to_owned()
+        }
+    });
+    let mentions = mention_re.replace_all(&references, "@\u{200b}$1");
+    image_re.replace_all(&mentions, "[").replace('<', "&lt;")
+}
+
+/// GitHub never opens a code span with a longer run.
+const MAX_BACKTICK_RUN: usize = 80;
+
+fn blank_at(text: &str, from: usize) -> usize {
+    text[from..]
+        .find([' ', '\t'])
+        .map_or(text.len(), |at| from + at)
+}
+
+/// Where a link target that starts after `](` closes, title included, or `None` when it stays open.
+fn link_target_end(text: &str, start: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let skip_blanks = |mut from: usize| {
+        while matches!(bytes.get(from), Some(b' ' | b'\t')) {
+            from += 1;
+        }
+        from
+    };
+    let mut i = skip_blanks(start);
+    let blank = blank_at(text, i);
+    let mut depth = 0usize;
+    while i < blank {
+        match bytes[i] {
+            b'\\' if i + 1 < blank => i += 1,
+            b'(' => depth += 1,
+            b')' if depth == 0 => return Some(i + 1),
+            b')' => depth -= 1,
+            _ => {}
         }
         i += 1;
     }
-    out.trim().to_owned()
+    i = skip_blanks(blank);
+    let quote = match bytes.get(i)? {
+        b'(' => ')',
+        b'"' => '"',
+        b'\'' => '\'',
+        _ => return None,
+    };
+    let close = i + 1 + text[i + 1..].find(quote)?;
+    if bytes[close - 1] == b'\\' {
+        return None;
+    }
+    let end = skip_blanks(close + 1);
+    (bytes.get(end) == Some(&b')')).then_some(end + 1)
+}
+
+/// Flattens prose to one line and neutralizes mentions, images and HTML outside code spans.
+/// Nothing stays open at the end, so the text is also safe next to other text on the same line.
+pub fn sanitize_prose(text: &str, max: usize) -> String {
+    static CTRL_RE: OnceLock<Regex> = OnceLock::new();
+    static NL_WS: OnceLock<Regex> = OnceLock::new();
+    static TOKEN_RE: OnceLock<Regex> = OnceLock::new();
+    static TICKS_RE: OnceLock<Regex> = OnceLock::new();
+    static DEFINITION_RE: OnceLock<Regex> = OnceLock::new();
+    let ctrl_re = CTRL_RE.get_or_init(|| Regex::new(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]").unwrap());
+    let nl_ws = NL_WS.get_or_init(|| Regex::new(r"[ \t]*[\r\n][ \t\r\n]*").unwrap());
+    let token_re = TOKEN_RE
+        .get_or_init(|| Regex::new(r"`+|\\[\\`]|\]\(|(?i-u:(?:https?|ftp)://|www\.)").unwrap());
+    let ticks_re = TICKS_RE.get_or_init(|| Regex::new("`+").unwrap());
+
+    let printable = ctrl_re.replace_all(slice_utf16(text, max), " ");
+    let flat = nl_ws.replace_all(&printable, " ");
+    let mut out = String::with_capacity(flat.len());
+    let mut from = 0usize;
+    let mut scan = 0usize;
+    // GitHub reads a backtick in a bare URL or a link target as text, not code.
+    let mut target_end = 0usize;
+    while let Some(found) = token_re.find_at(&flat, scan) {
+        let (token, end) = (found.as_str(), found.end());
+        scan = end;
+        if token == "](" {
+            if let Some(close) = link_target_end(&flat, end) {
+                target_end = target_end.max(close);
+            } else {
+                out.push_str(&neutralize(&flat[from..found.start()]));
+                out.push_str(r"]\(");
+                from = end;
+            }
+        } else if token.starts_with(|c: char| c.is_ascii_alphabetic()) {
+            target_end = target_end.max(blank_at(&flat, end));
+        }
+        if !token.starts_with('`') {
+            continue;
+        }
+        out.push_str(&neutralize(&flat[from..found.start()]));
+        let close = (found.start() >= target_end && token.len() <= MAX_BACKTICK_RUN)
+            .then(|| {
+                ticks_re
+                    .find_iter(&flat[end..])
+                    .find(|run| run.len() == token.len())
+            })
+            .flatten();
+        if let Some(run) = close {
+            scan = end + run.end();
+            out.push_str(&flat[found.start()..scan]);
+        } else {
+            // Escaped, so it cannot pair with a backtick in the text next to it.
+            out.push_str(&r"\`".repeat(token.len()));
+        }
+        from = scan;
+    }
+    out.push_str(&neutralize(&flat[from..]));
+    let mut out = js_trim(&out).to_owned();
+    // A definition such as `[x]: url` can make a later `][x]` a link, with any backtick in its label.
+    let definition_re = DEFINITION_RE.get_or_init(|| {
+        Regex::new(r"^((?:[ \t>]|[-+*][ \t]|[0-9]{1,9}[.)][ \t])*)\[(?:\\(?s:.)|[^\\\]])*\]:")
+            .unwrap()
+    });
+    if let Some(prefix) = definition_re.captures(&out).map(|found| found[1].len()) {
+        out.insert(prefix, '\\');
+    }
+    if out.bytes().rev().take_while(|&b| b == b'\\').count() % 2 == 1 {
+        out.push('\\');
+    }
+    out
 }
 
 /// Escapes model prose for a comment, code spans included, and keeps its line breaks.
 pub fn escape_prose(text: &str, max: usize) -> String {
-    static MENTION_RE: OnceLock<Regex> = OnceLock::new();
-    static IMAGE_RE: OnceLock<Regex> = OnceLock::new();
-    let mention_re = MENTION_RE.get_or_init(|| Regex::new(r"@([0-9A-Za-z_])").unwrap());
-    // The whole run of `!`: removing only one would turn `!![` into a live image.
-    let image_re = IMAGE_RE.get_or_init(|| Regex::new(r"!+\[").unwrap());
-    let clipped = slice_utf16(text, max);
-    let mentions = mention_re.replace_all(clipped, "@\u{200b}$1");
-    let images = image_re.replace_all(&mentions, "[");
-    images.replace('<', "&lt;").trim().to_owned()
+    js_trim(&neutralize(slice_utf16(text, max))).to_owned()
 }
 
 pub fn sanitize_xml_text(value: &str, max: usize) -> String {
@@ -824,24 +926,20 @@ pub fn sanitize_xml_text(value: &str, max: usize) -> String {
     slice_utf16(&no_tags, max).to_owned()
 }
 
-fn inline_code(text: &str, max: usize) -> String {
+/// Wraps untrusted text in a one-line code span that nothing inside it can close.
+pub fn inline_code(text: &str, max: usize) -> String {
     static CTRL_RE: OnceLock<Regex> = OnceLock::new();
     let ctrl_re = CTRL_RE.get_or_init(|| Regex::new(r"[\x00-\x1f\x7f]").unwrap());
     let replaced = ctrl_re.replace_all(text, " ");
-    let clean = slice_utf16(&replaced, max).trim();
-    let mut max_run = 0usize;
-    let mut run = 0usize;
-    for ch in clean.chars() {
-        if ch == '`' {
-            run += 1;
-            if run > max_run {
-                max_run = run;
-            }
-        } else {
-            run = 0;
-        }
+    let clean = js_trim(slice_utf16(&replaced, max));
+    if clean.is_empty() {
+        return String::new();
     }
-    let fence = "`".repeat(max_run + 1);
+    let longest = clean.split(|c| c != '`').map(str::len).max().unwrap_or(0);
+    if longest >= MAX_BACKTICK_RUN {
+        return format!("`{}`", clean.replace('`', "'"));
+    }
+    let fence = "`".repeat(longest + 1);
     let pad = if clean.starts_with('`') || clean.ends_with('`') {
         " "
     } else {
@@ -2186,5 +2284,85 @@ mod tests {
     fn sanitize_prose_neutralizes_mentions_images_and_html_outside_code() {
         let out = sanitize_prose("Hi @alice `keep @bob <tag>` ![img](x) <script>", 400);
         assert_eq!(out, "Hi @\u{200b}alice `keep @bob <tag>` [img](x) &lt;script>");
+    }
+
+    #[test]
+    fn sanitize_prose_leaves_no_live_image_and_keeps_real_code() {
+        let long = "`".repeat(81);
+        for text in [
+            "!!![x](u)".to_owned(),
+            "`` ` ``![x](u)`".to_owned(),
+            "\\` ![x](u) `".to_owned(),
+            "www.e.test/` ![x](u) `".to_owned(),
+            "[l](/`) ![x](u) `".to_owned(),
+            "[l](/u \"`\") ![x](u) `".to_owned(),
+            format!("{long}![x](u){long}"),
+        ] {
+            let out = sanitize_prose(&text, 400);
+            assert!(!out.contains("!["), "{out}");
+        }
+        for code in ["`![x](u)`", "`` a`b ![x](u) <td> ``", "\\\\`![x](u)`"] {
+            assert_eq!(sanitize_prose(code, 400), code);
+        }
+        // An unpaired backtick must not pair with one in the next field.
+        assert_eq!(sanitize_prose("a ` b", 400), "a \\` b");
+    }
+
+    #[test]
+    fn sanitize_prose_flattens_controls_escapes_references_and_keeps_ordinary_prose() {
+        for (text, expected) in [
+            ("a `x\r\r![x](u) y` b", "a `x ![x](u) y` b"),
+            ("www.e.test/\u{c}` ![x](u) `", "www.e.test/ ` ![x](u) `"),
+            ("www.e.test/\u{b}` ![x](u) `", "www.e.test/ ` ![x](u) `"),
+            (
+                "&#64;x &#x40;x &commat;x @&#111;x",
+                "&amp;#64;x &amp;#x40;x &amp;commat;x @&amp;#111;x",
+            ),
+        ] {
+            assert_eq!(sanitize_prose(text, 400), expected);
+        }
+        for text in [
+            "See [docs](https://e.test/a) (or run `npm i @scope/pkg`) and `a <b> c`.",
+            "See [docs](https://e.test/a_(b)) 'or `<b>`' and \"`@x`\".",
+            "See [docs](https://e.test/a \"the title\") `<b>` and https://e.test/b (`@x`).",
+            "R&D, a && b, `&lt;` and /?a=1&b=2.",
+            "See [q](https://e.test/?a=1&amp;b=2), &lt;b> and arr[0].",
+        ] {
+            assert_eq!(sanitize_prose(text, 400), text);
+        }
+    }
+
+    #[test]
+    fn sanitize_prose_leaves_nothing_open_for_the_next_field() {
+        for (text, expected) in [
+            ("[l](/u \"", "[l]\\(/u \""),
+            ("[l](/u 'a\\' b", "[l]\\(/u 'a\\' b"),
+            ("[l](", "[l]\\("),
+            ("> [`]: /u \"`\"", "> \\[`]: /u \"`\""),
+            ("tail \\", "tail \\\\"),
+        ] {
+            assert_eq!(sanitize_prose(text, 400), expected);
+        }
+        let plan = json!({ "regressions": [{
+            "kind": "hotfix", "fixPr": { "number": 2, "title": "[l](/u \"" }, "paths": ["\") ![x](u) .js"]
+        }] });
+        let body = render_learning_pr_body(&plan, "o/r", "en", "usted");
+        assert!(
+            body.contains("PR #2: [l]\\(/u \" · paths: `\") ![x](u) .js`"),
+            "{body}"
+        );
+    }
+
+    #[test]
+    fn inline_code_keeps_untrusted_text_in_one_span() {
+        assert_eq!(
+            inline_code("a.js\n\n![x](u) `@o`\n\nb", 200),
+            "``a.js  ![x](u) `@o`  b``"
+        );
+        assert_eq!(inline_code(" \n", 200), "");
+        assert_eq!(
+            inline_code(&format!("{}x", "`".repeat(90)), 200),
+            format!("`{}x`", "'".repeat(90))
+        );
     }
 }

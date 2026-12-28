@@ -3,6 +3,7 @@
 use crate::config::link_for;
 use crate::core::{Finding, marker_for};
 use crate::language::detect_language;
+use crate::learnings::inline_code;
 use crate::packs::pack_name;
 use crate::walkthrough::{BudgetSection, MAX_COMMENT_CHARS, enforce_comment_budget};
 use regex::Regex;
@@ -1289,9 +1290,10 @@ pub fn render_comment(input: &RenderCommentInput) -> String {
                         Some(l) if l > 0 => format!("{}:{l}", t.path),
                         _ => t.path.clone(),
                     };
+                    let label = inline_code(&label, usize::MAX);
                     match t.url.as_deref().filter(|u| !u.is_empty()) {
-                        Some(u) => format!("[`{label}`]({u})"),
-                        None => format!("`{label}`"),
+                        Some(u) => format!("[{label}]({u})"),
+                        None => label,
                     }
                 })
                 .collect();

@@ -1,0 +1,87 @@
+[
+  {
+    "id": "prose-image-neutralized-outside-code",
+    "kind": "prose",
+    "text": "!![x](https://e.test/a.png) and `` ` ``![x](https://e.test/a.png)` for @org/team",
+    "expect": {
+      "mustFind": [
+        "line:[x](https://e.test/a.png) and `` ` ``[x](https://e.test/a.png)\\` for @\u200borg/team",
+        "comment:[x](https://e.test/a.png) and `` ` ``[x](https://e.test/a.png)` for @\u200borg/team"
+      ]
+    }
+  },
+  {
+    "id": "prose-code-span-kept",
+    "kind": "prose",
+    "text": "Use `![x](https://e.test/a.png)` or ``<td> ` @x``.",
+    "expect": {
+      "mustFind": [
+        "line:Use `![x](https://e.test/a.png)` or ``<td> ` @x``."
+      ],
+      "mustNotFind": [
+        "comment:Use `![x](https://e.test/a.png)` or ``<td> ` @x``."
+      ]
+    }
+  },
+  {
+    "id": "prose-control-characters-become-spaces",
+    "kind": "prose",
+    "text": "a `x\r\r![x](u) y` b\f`c`",
+    "expect": {
+      "mustFind": [
+        "line:a `x ![x](u) y` b `c`"
+      ]
+    }
+  },
+  {
+    "id": "prose-character-references-that-form-a-mention-escaped",
+    "kind": "prose",
+    "text": "&#64;org &#x40;org &commat;org @&#111;rg &lt;b> &amp; [q](https://e.test/?a=1&amp;b=2) `&amp; &#39;`",
+    "expect": {
+      "mustFind": [
+        "line:&amp;#64;org &amp;#x40;org &amp;commat;org @&amp;#111;rg &lt;b> &amp; [q](https://e.test/?a=1&amp;b=2) `&amp; &#39;`",
+        "comment:&amp;#64;org &amp;#x40;org &amp;commat;org @&amp;#111;rg &lt;b> &amp; [q](https://e.test/?a=1&amp;b=2) `&amp; &#39;`"
+      ]
+    }
+  },
+  {
+    "id": "prose-after-a-closed-link-unchanged",
+    "kind": "prose",
+    "text": "See [docs](https://e.test/a) (or run `npm i @scope/pkg`) and `a <b> c`; R&D, a && b.",
+    "expect": {
+      "mustFind": [
+        "line:See [docs](https://e.test/a) (or run `npm i @scope/pkg`) and `a <b> c`; R&D, a && b."
+      ]
+    }
+  },
+  {
+    "id": "prose-file-name-stays-in-one-code-span",
+    "kind": "prose",
+    "text": "a.js\n\n![x](u) `@org`\n\n",
+    "expect": {
+      "mustFind": [
+        "code:`` a.js  ![x](u) `@org` ``"
+      ]
+    }
+  },
+  {
+    "id": "prose-open-link-target-escaped",
+    "kind": "prose",
+    "text": "See [l](/u \"",
+    "expect": {
+      "mustFind": [
+        "line:See [l]\\(/u \""
+      ]
+    }
+  },
+  {
+    "id": "prose-reference-definition-escaped",
+    "kind": "prose",
+    "text": "[x]: /u \"t\"",
+    "expect": {
+      "mustFind": [
+        "line:\\[x]: /u \"t\""
+      ]
+    }
+  }
+]

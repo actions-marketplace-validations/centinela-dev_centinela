@@ -1,4 +1,4 @@
-import { sha256 } from './core.mjs';
+import { escapeProse, inlineCode, sha256 } from './core.mjs';
 import { resolveReviewLanguage } from './ai.mjs';
 
 export const ISSUE_AI_MARKER = '<!-- centinela-issue-ai';
@@ -283,14 +283,6 @@ export const issueAiKey = issue =>
 export const readIssueAiKey = (body = '') =>
   body.match(/^<!-- centinela-issue-ai key=([a-f0-9]+) -->/)?.[1] ?? null;
 
-const clean = (text = '', max = 900) =>
-  String(text)
-    .slice(0, max)
-    .replace(/@(?=\w)/g, '@\u200b')
-    .replace(/!\[/g, '[')
-    .replace(/</g, '&lt;')
-    .trim();
-
 export function renderIssueAiComment({
   issue,
   result,
@@ -301,7 +293,7 @@ export function renderIssueAiComment({
   const es = language === 'es';
   const tu = es && formality === 'tu';
   const out = [`${ISSUE_AI_MARKER} key=${issueAiKey(issue)} -->`];
-  out.push(clean(result.summary, 900), '');
+  out.push(escapeProse(result.summary, 900), '');
 
   if (result.fixedByPr) {
     out.push(
@@ -325,17 +317,18 @@ export function renderIssueAiComment({
   }
   if (result.needsClarification && result.questions?.length) {
     out.push(es ? '**Para avanzar**' : '**To help narrow this down**', '');
-    for (const q of result.questions.slice(0, 3)) out.push(`- ${clean(q, 240)}`);
+    for (const q of result.questions.slice(0, 3)) out.push(`- ${escapeProse(q, 240)}`);
     out.push('');
   }
   if (result.contributionBrief?.trim()) {
     out.push(es ? '**Guía si desea abrir una PR**' : '**Direction for a pull request**', '');
-    out.push(clean(result.contributionBrief, 1200));
-    if (result.relevantFiles?.length) {
-      const files = result.relevantFiles
-        .slice(0, 6)
-        .map(f => `\`${f.replace(/`/g, "'")}\``)
-        .join(', ');
+    out.push(escapeProse(result.contributionBrief, 1200));
+    const files = (result.relevantFiles ?? [])
+      .slice(0, 6)
+      .map(f => inlineCode(f, Infinity))
+      .filter(Boolean)
+      .join(', ');
+    if (files) {
       out.push('', es ? `Archivos clave: ${files}` : `Key files: ${files}`);
     }
     out.push('');
