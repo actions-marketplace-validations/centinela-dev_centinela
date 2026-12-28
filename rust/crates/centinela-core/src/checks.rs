@@ -223,7 +223,7 @@ pub struct DependencyInfo {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct TypoInfo {
     pub file: String,
-    pub line: usize,
+    pub line: Option<usize>,
     pub typo: String,
     #[serde(default)]
     pub corrections: Vec<String>,
@@ -620,12 +620,11 @@ pub fn check_language(
         let mut params = Map::new();
         params.insert("typo".into(), json!(typo.typo));
         params.insert("corrections".into(), json!(typo.corrections));
-        results.push(
-            Finding::new("typo", "suggestion")
-                .with_params(params)
-                .with_file(&typo.file)
-                .with_line(typo.line),
-        );
+        let mut finding = Finding::new("typo", "suggestion")
+            .with_params(params)
+            .with_file(&typo.file);
+        finding.line = typo.line;
+        results.push(finding);
     }
 
     results

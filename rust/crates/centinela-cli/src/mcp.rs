@@ -4,12 +4,12 @@
 //! config validation, and repository diagnostics directly to coding agents.
 
 use crate::doctor::diagnose_repo;
+use crate::process::unicode_env;
 use crate::review::{GitLocalSource, format_review_output, review_local_repo};
 use centinela_context::{ChangedFileLines, ContextGraph, LanguageId};
 use centinela_core::config::parse_config_with_warn;
 use centinela_core::core::added_lines;
 use serde_json::{Value, json};
-use std::collections::HashMap;
 use std::fs;
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
@@ -267,8 +267,7 @@ fn call_tool(name: &str, args: &Value) -> Result<Value, String> {
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty());
             let offline = args.get("offline").and_then(Value::as_bool).unwrap_or(true);
-            let env: HashMap<String, String> = std::env::vars().collect();
-            let report = diagnose_repo(dir, config, repo, offline, &env);
+            let report = diagnose_repo(dir, config, repo, offline, &unicode_env());
             let text = serde_json::to_string_pretty(&report).unwrap_or_default();
             Ok(json!({
                 "content": [{ "type": "text", "text": text }],

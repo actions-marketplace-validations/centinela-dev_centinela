@@ -2,6 +2,7 @@
 //!
 //! When `--ai` is passed, delegates cleanly to Node before any side effects.
 
+use crate::args::parse_args;
 use crate::engine::delegate_to_node;
 use crate::external_tools::{find_ast_grep_findings, find_typos};
 use centinela_core::checks::{
@@ -153,7 +154,9 @@ impl GitLocalSource {
         if !canon.starts_with(&self.root) {
             return None;
         }
-        fs::read_to_string(&canon).ok()
+        // Decode lossily: a Latin-1 file is still text the checks must see, not a binary.
+        let bytes = fs::read(&canon).ok()?;
+        Some(String::from_utf8_lossy(&bytes).into_owned())
     }
 
     fn untracked_files(&self) -> Vec<String> {
@@ -461,7 +464,7 @@ pub fn review_local_repo(
         let spanish_enabled = effective
             .pointer("/language/spanishRegister")
             .is_some_and(Value::is_object);
-        find_typos(&pr_files, &exclude, &ignore_words, spanish_enabled, None).unwrap_or_default()
+        find_typos(&pr_files, &exclude, &ignore_words, spanish_enabled, None)?.unwrap_or_default()
     } else {
         Vec::new()
     };
@@ -595,63 +598,23 @@ pub fn format_review_output(result: &LocalReviewResult, format: &str) -> String 
     lines.join("\n")
 }
 
-fn take_opt_value(args: &[String], i: &mut usize, flag: &str) -> Result<String, String> {
-    if let Some((_, val)) = args[*i].split_once('=') {
-        return Ok(val.to_owned());
-    }
-    if *i + 1 >= args.len() {
-        return Err(format!("centinela review: Option '{flag}' argument missing"));
-    }
-    *i += 1;
-    Ok(args[*i].clone())
-}
-
 pub fn run_review(args: &[String]) -> ExitCode {
-    let mut dir: Option<String> = None;
-    let mut staged = false;
-    let mut base: Option<String> = None;
-    let mut format: Option<String> = None;
-    let mut config: Option<String> = None;
-    let mut ai = false;
-    let mut no_fail = false;
-    let mut help = false;
-
-    let mut i = 0usize;
-    while i < args.len() {
-        let arg = &args[i];
-        let key = arg.split('=').next().unwrap_or(arg);
-        let res: Result<(), String> = match key {
-            "-h" | "--help" => {
-                help = true;
-                Ok(())
-            }
-            "--staged" => {
-                staged = true;
-                Ok(())
-            }
-            "--ai" => {
-                ai = true;
-                Ok(())
-            }
-            "--no-fail" => {
-                no_fail = true;
-                Ok(())
-            }
-            "--dir" => take_opt_value(args, &mut i, "--dir").map(|v| dir = Some(v)),
-            "--base" => take_opt_value(args, &mut i, "--base").map(|v| base = Some(v)),
-            "--format" => take_opt_value(args, &mut i, "--format").map(|v| format = Some(v)),
-            "--config" => take_opt_value(args, &mut i, "--config").map(|v| config = Some(v)),
-            _ if arg.starts_with('-') => Err(format!("centinela review: Unknown option '{arg}'")),
-            _ => Err(format!("centinela review: Unexpected argument '{arg}'")),
-        };
-        if let Err(err) = res {
+    let parsed = match parse_args(
+        "review",
+        args,
+        &["dir", "base", "format", "config"],
+        &["staged", "ai", "no-fail"],
+    ) {
+        Ok(parsed) => parsed,
+        Err(err) => {
             eprintln!("{err}");
             return ExitCode::from(1);
         }
-        i += 1;
-    }
+    };
+    let staged = parsed.flag("staged");
+    let base = parsed.value("base");
 
-    if help {
+    if parsed.flag("help") {
         println!("{REVIEW_USAGE}");
         return ExitCode::SUCCESS;
     }
@@ -659,35 +622,26 @@ pub fn run_review(args: &[String]) -> ExitCode {
         eprintln!("centinela review: pass either --staged or --base, not both");
         return ExitCode::from(1);
     }
-    let fmt = format
-        .as_deref()
-        .filter(|s| !s.is_empty())
-        .unwrap_or("text");
+    let fmt = parsed.non_empty("format").unwrap_or("text");
     if !matches!(fmt, "text" | "json" | "prompt") {
         eprintln!(r#"centinela review: invalid --format "{fmt}" (expected text, json, or prompt)"#);
         return ExitCode::from(1);
     }
 
     // Delegate `--ai` to Node until HTTP LLM providers are native in Rust.
-    if ai {
+    if parsed.flag("ai") {
         let mut full = Vec::with_capacity(args.len() + 1);
         full.push("review".to_owned());
         full.extend(args.iter().cloned());
         return delegate_to_node(&full);
     }
 
-    let target_dir = dir
-        .as_deref()
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
-
     // Warnings go to stderr so `--format json` stdout always stays valid JSON.
     let result = match review_local_repo(
-        &target_dir,
+        Path::new(parsed.non_empty("dir").unwrap_or(".")),
         staged,
-        base.as_deref(),
-        config.as_deref(),
+        base,
+        parsed.value("config"),
         &mut |w| eprintln!("{w}"),
     ) {
         Ok(r) => r,
@@ -699,7 +653,7 @@ pub fn run_review(args: &[String]) -> ExitCode {
 
     println!("{}", format_review_output(&result, fmt));
     let has_blocking = result.findings.iter().any(|f| f.severity == "blocking");
-    if has_blocking && !no_fail {
+    if has_blocking && !parsed.flag("no-fail") {
         ExitCode::from(1)
     } else {
         ExitCode::SUCCESS

@@ -1,5 +1,6 @@
 //! External identity-checked subprocess wrappers for `typos` and `ast-grep`.
 
+use crate::process::{Captured, capture};
 use centinela_core::checks::{PrFile, TypoInfo};
 use centinela_core::core::{Finding, added_lines};
 use centinela_core::glob::GlobMatcher;
@@ -7,8 +8,9 @@ use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 const LOCKFILES: &[&str] = &[
     "**/package-lock.json",
@@ -25,6 +27,8 @@ const SPANISH_COMMON_TYPO_FP: &[&str] = &[
 
 const MAX_AST_GREP_BYTES: usize = 500 * 1024;
 const MAX_AST_GREP_FILES: usize = 40;
+const SCAN_TIMEOUT: Duration = Duration::from_secs(15);
+const VERSION_TIMEOUT: Duration = Duration::from_secs(5);
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -32,11 +36,19 @@ struct TempDirGuard(PathBuf);
 
 impl TempDirGuard {
     fn new(prefix: &str) -> std::io::Result<Self> {
-        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("{prefix}-{}-{seq}", std::process::id()));
-        fs::create_dir_all(&dir)?;
-        let canon = fs::canonicalize(&dir).unwrap_or(dir);
-        Ok(Self(canon))
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        // The name is guessable in a shared temp dir, so never adopt a directory or link already there.
+        loop {
+            let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!("{prefix}-{}-{seq}", std::process::id()));
+            match builder.create(&dir) {
+                Ok(()) => return Ok(Self(fs::canonicalize(&dir).unwrap_or(dir))),
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(err) => return Err(err),
+            }
+        }
     }
 
     fn path(&self) -> &Path {
@@ -62,13 +74,14 @@ fn is_safe_relative_file(filename: &str) -> bool {
 }
 
 /// Runs external `typos` on added lines only, mapping findings back to PR/diff line numbers.
+/// `Ok(None)` means no binary; one that runs but fails is an error, never a clean result.
 pub fn find_typos(
     files: &[PrFile],
     exclude: &[String],
     ignore_words: &[String],
     spanish_enabled: bool,
     binary: Option<&str>,
-) -> Option<Vec<TypoInfo>> {
+) -> Result<Option<Vec<TypoInfo>>, String> {
     let mut skip_globs: Vec<String> = LOCKFILES.iter().map(|s| (*s).to_owned()).collect();
     skip_globs.push("**/*.svg".into());
     skip_globs.extend(exclude.iter().cloned());
@@ -81,7 +94,7 @@ pub fn find_typos(
         }
     }
 
-    let tmp = TempDirGuard::new("centinela-typos").ok()?;
+    let tmp = TempDirGuard::new("centinela-typos").map_err(|e| format!("centinela review: {e}"))?;
     let mut line_map: HashMap<String, Vec<usize>> = HashMap::new();
 
     for file in files {
@@ -113,7 +126,7 @@ pub fn find_typos(
     }
 
     if line_map.is_empty() {
-        return Some(Vec::new());
+        return Ok(Some(Vec::new()));
     }
 
     let bin = binary
@@ -122,22 +135,25 @@ pub fn find_typos(
         .or_else(|| std::env::var("TYPOS_BIN").ok().filter(|s| !s.is_empty()))
         .unwrap_or_else(|| "typos".into());
 
-    let out = match Command::new(&bin)
-        .args(["--format", "json", "."])
-        .current_dir(tmp.path())
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-    {
-        Ok(o) => o,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
-        Err(_) => return None,
+    let failed = |why: String| Err(format!("centinela review: {bin} failed: {why}"));
+    let out = match capture(
+        Command::new(&bin)
+            .args(["--format", "json", "."])
+            .current_dir(tmp.path()),
+        SCAN_TIMEOUT,
+    ) {
+        Ok(Captured { status: None, .. }) => return failed("timed out".into()),
+        // Exit 2 means typos were found, so only a failure without output is an error.
+        Ok(out) if !out.success() && out.stdout.is_empty() => {
+            return failed(out.stderr.trim().to_owned());
+        }
+        Ok(out) => out,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return failed(err.to_string()),
     };
 
-    let stdout = String::from_utf8_lossy(&out.stdout);
     let mut results = Vec::new();
-    for raw_line in stdout.lines().filter(|l| !l.trim().is_empty()) {
+    for raw_line in out.stdout.lines().filter(|l| !l.trim().is_empty()) {
         let Ok(entry) = serde_json::from_str::<Value>(raw_line) else {
             continue;
         };
@@ -155,14 +171,11 @@ pub fn find_typos(
             .and_then(Value::as_str)
             .unwrap_or("")
             .trim_start_matches("./");
-        let line_num = entry
+        // A typo in the file name has no line.
+        let orig_line = entry
             .get("line_num")
             .and_then(Value::as_u64)
-            .unwrap_or(0) as usize;
-        let orig_line = line_map
-            .get(rel)
-            .and_then(|v| line_num.checked_sub(1).and_then(|i| v.get(i)).copied())
-            .unwrap_or(0);
+            .and_then(|n| line_map.get(rel)?.get((n as usize).checked_sub(1)?).copied());
         let corrections: Vec<String> = entry
             .get("corrections")
             .and_then(Value::as_array)
@@ -180,23 +193,14 @@ pub fn find_typos(
             corrections,
         });
     }
-    Some(results)
+    Ok(Some(results))
 }
 
 fn resolve_ast_grep_binary(requested: Option<&str>) -> (Option<String>, bool) {
     let check_ident = |bin: &str| -> Result<bool, std::io::Error> {
-        let out = Command::new(bin)
-            .arg("--version")
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .output()?;
-        let combined = format!(
-            "{}{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-        Ok(out.status.success() && combined.to_ascii_lowercase().contains("ast-grep"))
+        let out = capture(Command::new(bin).arg("--version"), VERSION_TIMEOUT)?;
+        let combined = format!("{}{}", out.stdout, out.stderr).to_ascii_lowercase();
+        Ok(out.success() && combined.contains("ast-grep"))
     };
 
     if let Some(req) = requested.filter(|s| !s.is_empty()) {
@@ -216,8 +220,10 @@ fn resolve_ast_grep_binary(requested: Option<&str>) -> (Option<String>, bool) {
         };
     }
 
-    if let Ok(true) = check_ident("ast-grep") {
-        return (Some("ast-grep".into()), false);
+    // A broken `ast-grep` is still used: its failing scans report every file as unchecked.
+    match check_ident("ast-grep") {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        _ => return (Some("ast-grep".into()), false),
     }
     if let Ok(true) = check_ident("sg") {
         return (Some("sg".into()), false);
@@ -249,7 +255,8 @@ where
     let matched_by_rule: Vec<(&Value, Vec<&PrFile>)> = rules
         .iter()
         .map(|rule| {
-            let in_paths = rule.get("paths").and_then(Value::as_array).map(|a| {
+            let paths = rule.get("paths").and_then(Value::as_array);
+            let in_paths = paths.filter(|a| !a.is_empty()).map(|a| {
                 let globs: Vec<String> = a
                     .iter()
                     .filter_map(Value::as_str)
@@ -409,14 +416,10 @@ where
         ];
         args.extend(targets.iter().map(|t| (*t).to_owned()));
 
-        let out = match Command::new(&bin)
-            .args(&args)
-            .current_dir(tmp.path())
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .output()
-        {
+        let out = match capture(
+            Command::new(&bin).args(&args).current_dir(tmp.path()),
+            SCAN_TIMEOUT,
+        ) {
             Ok(o) => o,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
             Err(_) => {
@@ -426,13 +429,13 @@ where
                 continue;
             }
         };
-        if !out.status.success() && out.status.code() != Some(1) {
+        // Exit 1 only means no match; after any other failure the matches already streamed still count.
+        if !matches!(out.status.and_then(|s| s.code()), Some(0 | 1)) {
             for t in &targets {
                 miss(t, &[*rule]);
             }
         }
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        for raw_line in stdout.lines().filter(|l| !l.trim().is_empty()) {
+        for raw_line in out.stdout.lines().filter(|l| !l.trim().is_empty()) {
             let Ok(m) = serde_json::from_str::<Value>(raw_line) else {
                 continue;
             };

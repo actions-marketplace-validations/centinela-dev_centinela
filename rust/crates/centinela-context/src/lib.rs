@@ -173,17 +173,38 @@ fn extract_callee_name(callee_node: Node<'_>, src: &[u8]) -> Option<String> {
     }
 }
 
+/// Collects symbols and calls in source order. The explicit stack keeps deeply nested or
+/// generated source from overflowing the thread stack and killing the MCP server.
 fn walk_tree(
+    root: Node<'_>,
+    lang: LanguageId,
+    file: &str,
+    src: &[u8],
+    symbols: &mut Vec<SymbolDef>,
+    calls: &mut Vec<CallSite>,
+) {
+    let mut cursor = root.walk();
+    let mut pending: Vec<(Node<'_>, Option<usize>)> = vec![(root, None)];
+    while let Some((node, enclosing)) = pending.pop() {
+        let inner = visit_node(node, lang, file, src, enclosing, symbols, calls);
+        let first_child = pending.len();
+        pending.extend(node.children(&mut cursor).map(|child| (child, inner)));
+        pending[first_child..].reverse();
+    }
+}
+
+/// Records what `node` defines or calls and returns the index of the symbol enclosing its children.
+fn visit_node(
     node: Node<'_>,
     lang: LanguageId,
     file: &str,
     src: &[u8],
-    enclosing: Option<&str>,
+    enclosing: Option<usize>,
     symbols: &mut Vec<SymbolDef>,
     calls: &mut Vec<CallSite>,
-) {
+) -> Option<usize> {
     let kind = node.kind();
-    let mut next_enclosing = enclosing.map(str::to_owned);
+    let mut enclosing = enclosing;
 
     // 1. Symbol definitions
     let sym_info: Option<(String, &str, bool)> = match lang {
@@ -276,7 +297,7 @@ fn walk_tree(
         && !name.is_empty()
     {
         symbols.push(SymbolDef {
-            name: name.clone(),
+            name,
             kind: sym_kind.to_owned(),
             file: file.to_owned(),
             start_line: node.start_position().row + 1,
@@ -284,7 +305,7 @@ fn walk_tree(
             signature: first_line_trimmed(node_text(node, src), 140),
             exported,
         });
-        next_enclosing = Some(name);
+        enclosing = Some(symbols.len() - 1);
     }
 
     // 2. Call expressions
@@ -313,23 +334,12 @@ fn walk_tree(
             callee,
             file: file.to_owned(),
             line: node.start_position().row + 1,
-            enclosing_symbol: next_enclosing.clone(),
+            enclosing_symbol: enclosing.map(|i| symbols[i].name.clone()),
             snippet: first_line_trimmed(node_text(node, src), 120),
         });
     }
 
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        walk_tree(
-            child,
-            lang,
-            file,
-            src,
-            next_enclosing.as_deref(),
-            symbols,
-            calls,
-        );
-    }
+    enclosing
 }
 
 impl ContextGraph {
@@ -360,7 +370,6 @@ impl ContextGraph {
                 lang,
                 path,
                 source.as_bytes(),
-                None,
                 &mut symbols,
                 &mut calls,
             );
@@ -563,5 +572,14 @@ mod tests {
         assert!(report.callees.iter().any(|c| c.name == "parseClaims" && c.file == "src/claims.ts"));
         assert!(report.related_files.iter().any(|r| r.file == "src/handler.tsx"));
         assert!(report.related_files.iter().any(|r| r.file == "src/claims.ts"));
+    }
+
+    #[test]
+    fn deeply_nested_source_does_not_overflow_the_stack() {
+        let depth = 20_000;
+        let source = format!("const x = {}hit(){};\n", "[".repeat(depth), "]".repeat(depth));
+        let graph = ContextGraph::build(&[("src/deep.js".to_owned(), source)]);
+        assert_eq!(graph.files_indexed, 1);
+        assert_eq!(graph.calls[0].callee, "hit");
     }
 }

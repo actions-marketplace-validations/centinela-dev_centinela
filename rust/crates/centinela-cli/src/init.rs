@@ -1,5 +1,6 @@
 //! Native `centinela init` onboarding CLI matching `src/cli-init.mjs`.
 
+use crate::args::parse_args;
 use crate::doctor::EVENT_POLICY_DOCS;
 use centinela_core::config::resolve_config;
 use centinela_core::packs::detect_packs;
@@ -302,93 +303,46 @@ pub fn scaffold_for_repo(opts: &InitOptions) -> Result<InitPlan, String> {
     })
 }
 
-fn take_opt_value(args: &[String], i: &mut usize, flag: &str) -> Result<String, String> {
-    if let Some((_, val)) = args[*i].split_once('=') {
-        return Ok(val.to_owned());
-    }
-    if *i + 1 >= args.len() {
-        return Err(format!("centinela init: Option '{flag}' argument missing"));
-    }
-    *i += 1;
-    Ok(args[*i].clone())
-}
-
 pub fn run_init(args: &[String]) -> ExitCode {
-    let mut dir: Option<String> = None;
-    let mut mode: Option<String> = None;
-    let mut provider: Option<String> = None;
-    let mut formality: Option<String> = None;
-    let mut output: Option<String> = None;
-    let mut maintainer: Option<String> = None;
-    let mut shared: Option<String> = None;
-    let mut extends_ref: Option<String> = None;
-    let mut schedule = false;
-    let mut write = false;
-    let mut help = false;
-
-    let mut i = 0usize;
-    while i < args.len() {
-        let arg = &args[i];
-        let key = arg.split('=').next().unwrap_or(arg);
-        let res: Result<(), String> = match key {
-            "-h" | "--help" => {
-                help = true;
-                Ok(())
-            }
-            "--schedule" => {
-                schedule = true;
-                Ok(())
-            }
-            "--write" => {
-                write = true;
-                Ok(())
-            }
-            "--dir" => take_opt_value(args, &mut i, "--dir").map(|v| dir = Some(v)),
-            "--mode" => take_opt_value(args, &mut i, "--mode").map(|v| mode = Some(v)),
-            "--provider" => take_opt_value(args, &mut i, "--provider").map(|v| provider = Some(v)),
-            "--formality" => {
-                take_opt_value(args, &mut i, "--formality").map(|v| formality = Some(v))
-            }
-            "--output" => take_opt_value(args, &mut i, "--output").map(|v| output = Some(v)),
-            "--maintainer" => {
-                take_opt_value(args, &mut i, "--maintainer").map(|v| maintainer = Some(v))
-            }
-            "--shared" => take_opt_value(args, &mut i, "--shared").map(|v| shared = Some(v)),
-            "--extends" => take_opt_value(args, &mut i, "--extends").map(|v| extends_ref = Some(v)),
-            _ if arg.starts_with('-') => Err(format!("centinela init: Unknown option '{arg}'")),
-            _ => Err(format!("centinela init: Unexpected argument '{arg}'")),
-        };
-        if let Err(err) = res {
+    let parsed = match parse_args(
+        "init",
+        args,
+        &[
+            "dir",
+            "mode",
+            "provider",
+            "formality",
+            "output",
+            "maintainer",
+            "shared",
+            "extends",
+        ],
+        &["schedule", "write"],
+    ) {
+        Ok(parsed) => parsed,
+        Err(err) => {
             eprintln!("{err}");
             return ExitCode::from(1);
         }
-        i += 1;
-    }
+    };
 
-    if help {
+    if parsed.flag("help") {
         println!("{INIT_USAGE}");
         return ExitCode::SUCCESS;
     }
 
-    let resolved_dir = match dir.as_deref().filter(|s| !s.is_empty()) {
-        Some(d) => PathBuf::from(d),
-        None => std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
-    };
+    let owned = |name: &str| parsed.non_empty(name).map(str::to_owned);
     let opts = InitOptions {
-        dir: resolved_dir,
-        mode: mode
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "external".into()),
-        provider: provider
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "auto".into()),
-        formality,
-        output,
-        maintainer,
-        shared,
-        extends_ref,
-        schedule,
-        write,
+        dir: PathBuf::from(parsed.non_empty("dir").unwrap_or(".")),
+        mode: owned("mode").unwrap_or_else(|| "external".into()),
+        provider: owned("provider").unwrap_or_else(|| "auto".into()),
+        formality: owned("formality"),
+        output: owned("output"),
+        maintainer: owned("maintainer"),
+        shared: owned("shared"),
+        extends_ref: owned("extends"),
+        schedule: parsed.flag("schedule"),
+        write: parsed.flag("write"),
     };
 
     let plan = match scaffold_for_repo(&opts) {

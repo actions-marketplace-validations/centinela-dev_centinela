@@ -1,5 +1,7 @@
 //! Native `centinela doctor` environment and repository diagnostics matching `src/cli-doctor.mjs`.
 
+use crate::args::parse_args;
+use crate::process::{Captured, capture, unicode_env};
 use centinela_core::config::{AI_PROVIDERS, parse_config_with_warn, resolve_config};
 use centinela_core::event_policy::{policy_covers_workflow, strip_yaml_comments, workflow_events};
 use regex::Regex;
@@ -8,8 +10,9 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode, Stdio};
+use std::process::{Command, ExitCode};
 use std::sync::OnceLock;
+use std::time::Duration;
 
 pub const EVENT_POLICY_DOCS: &str =
     "https://github.com/centinela-dev/centinela#public-repositories-allow-pull_request_target";
@@ -18,6 +21,8 @@ const DOCTOR_USAGE: &str =
     "Usage:\n  centinela doctor [--dir .] [--config <path>] [--repo owner/name] [--offline] [--json]";
 
 const NODE_FLOOR: &str = ">=26.13.1";
+const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+const GH_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DoctorCheck {
@@ -65,26 +70,22 @@ struct ProbeResult {
 
 fn probe_binary(bin: &str, args: &[&str], cwd: Option<&Path>, env: &HashMap<String, String>) -> ProbeResult {
     let mut cmd = Command::new(bin);
-    cmd.args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .env_clear()
-        .envs(env);
+    cmd.args(args).env_clear().envs(env);
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
     }
-    match cmd.output() {
+    match capture(&mut cmd, PROBE_TIMEOUT) {
         Ok(out) => {
-            let stdout = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-            let first_line = stdout
+            let first_line = out
+                .stdout
+                .trim()
                 .lines()
                 .next()
                 .unwrap_or("")
                 .trim_end_matches('\r')
                 .to_owned();
             ProbeResult {
-                ok: out.status.success(),
+                ok: out.success(),
                 output: first_line,
             }
         }
@@ -299,15 +300,23 @@ fn check_workflow_file(root: &Path, config: &Value) -> (DoctorCheck, Option<Work
     }
 }
 
-fn gh_failure(not_found: bool, stderr: &str) -> String {
+enum GhError {
+    NotInstalled,
+    TimedOut,
+    Failed(String),
+}
+
+fn gh_failure(error: &GhError) -> String {
     static HTTP_RE: OnceLock<Regex> = OnceLock::new();
     static AUTH_RE: OnceLock<Regex> = OnceLock::new();
     let http_re = HTTP_RE.get_or_init(|| Regex::new(r"HTTP (\d{3})").unwrap());
     let auth_re = AUTH_RE.get_or_init(|| Regex::new(r"(?i)auth login|not logged").unwrap());
 
-    if not_found {
-        return "`gh` is not installed".into();
-    }
+    let stderr = match error {
+        GhError::NotInstalled => return "`gh` is not installed".into(),
+        GhError::TimedOut => return "`gh api` timed out".into(),
+        GhError::Failed(stderr) => stderr,
+    };
     if let Some(caps) = http_re.captures(stderr) {
         return format!("GitHub answered HTTP {}", &caps[1]);
     }
@@ -321,22 +330,19 @@ fn gh_api_json(
     api_path: &str,
     cwd: &Path,
     env: &HashMap<String, String>,
-) -> Result<Value, (bool, String)> {
+) -> Result<Value, GhError> {
     let mut cmd = Command::new("gh");
     cmd.args(["api", api_path])
         .current_dir(cwd)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
         .env_clear()
         .envs(env);
-    let out = cmd
-        .output()
-        .map_err(|e| (e.kind() == std::io::ErrorKind::NotFound, e.to_string()))?;
-    if !out.status.success() {
-        return Err((false, String::from_utf8_lossy(&out.stderr).into_owned()));
+    match capture(&mut cmd, GH_TIMEOUT) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(GhError::NotInstalled),
+        Err(e) => Err(GhError::Failed(e.to_string())),
+        Ok(Captured { status: None, .. }) => Err(GhError::TimedOut),
+        Ok(out) if !out.success() => Err(GhError::Failed(out.stderr)),
+        Ok(out) => serde_json::from_str(&out.stdout).map_err(|e| GhError::Failed(e.to_string())),
     }
-    serde_json::from_slice(&out.stdout).map_err(|e| (false, e.to_string()))
 }
 
 fn check_event_policy(
@@ -351,13 +357,13 @@ fn check_event_policy(
     let see = format!("See {EVENT_POLICY_DOCS}");
     let meta = match gh_api_json("repos/{owner}/{repo}", cwd, env) {
         Ok(v) => v,
-        Err((nf, stderr)) => {
+        Err(error) => {
             return Some(check(
                 "event-policy",
                 "warn",
                 format!(
                     "could not read the repository ({}; pass --repo owner/name), so whether GitHub blocks pull_request_target is unknown. {see}",
-                    gh_failure(nf, &stderr)
+                    gh_failure(&error)
                 ),
             ));
         }
@@ -395,10 +401,10 @@ fn check_event_policy(
     };
 
     match gh_api_json("repos/{owner}/{repo}/actions/policies?per_page=100", cwd, env) {
-        Err((nf, stderr)) => {
+        Err(error) => {
             problems.push(format!(
                 "could not read the Actions policies of {repo} ({}; reading them needs admin access), so whether pull_request_target is allowed is unknown",
-                gh_failure(nf, &stderr)
+                gh_failure(&error)
             ));
         }
         Ok(list) => {
@@ -443,9 +449,9 @@ fn check_event_policy(
                             unreadable.push(format!("{} (unexpected response)", label(summary)));
                             continue;
                         }
-                        Err((nf, stderr)) => {
+                        Err(error) => {
                             unreadable
-                                .push(format!("{} ({})", label(summary), gh_failure(nf, &stderr)));
+                                .push(format!("{} ({})", label(summary), gh_failure(&error)));
                             continue;
                         }
                     }
@@ -542,9 +548,9 @@ fn check_event_policy(
                 }
             }
         }
-        Err((nf, stderr)) => {
-            if !stderr.contains("HTTP 404") {
-                runs_note = format!(" Recent runs not checked ({}).", gh_failure(nf, &stderr));
+        Err(error) => {
+            if !matches!(&error, GhError::Failed(stderr) if stderr.contains("HTTP 404")) {
+                runs_note = format!(" Recent runs not checked ({}).", gh_failure(&error));
             }
         }
     }
@@ -660,92 +666,61 @@ pub fn diagnose_repo(
 
     // 4. Config validation.
     let mut config = resolve_config(&json!({})).expect("defaults valid");
-    if let Some(cf) = config_file {
-        if cf.trim().is_empty() {
-            checks.push(check("config", "fail", "config file path is empty"));
-        } else {
-            let target = PathBuf::from(cf);
-            match fs::metadata(&target) {
-                Ok(m) if m.is_file() => match fs::read_to_string(&target) {
-                    Ok(text) => {
-                        let mut warnings = Vec::new();
-                        match parse_config_with_warn(&text, &mut |w| warnings.push(w)) {
-                            Ok(cfg) => {
-                                config = cfg;
-                                let abs = fs::canonicalize(&target).unwrap_or(target);
-                                let rel = abs
-                                    .strip_prefix(&repo_root)
-                                    .ok()
-                                    .map(|p| p.to_string_lossy().replace('\\', "/"))
-                                    .filter(|s| !s.is_empty())
-                                    .unwrap_or_else(|| {
-                                        abs.file_name()
-                                            .map(|n| n.to_string_lossy().into_owned())
-                                            .unwrap_or_else(|| cf.to_owned())
-                                    });
-                                let ast_n = config
-                                    .pointer("/rules/astGrep")
-                                    .and_then(Value::as_array)
-                                    .map_or(0, Vec::len);
-                                checks.push(check(
-                                    "config",
-                                    "ok",
-                                    format!(
-                                        "{rel} valid (mode={}, ai.provider={}, ai.profile={}, astGrep={ast_n})",
-                                        config["mode"].as_str().unwrap_or(""),
-                                        config["ai"]["provider"].as_str().unwrap_or(""),
-                                        config["ai"]["profile"].as_str().unwrap_or("")
-                                    ),
-                                ));
-                                for w in warnings {
-                                    checks.push(check("config-regex", "warn", w));
-                                }
-                            }
-                            Err(err) => checks.push(check("config", "fail", err)),
-                        }
-                    }
-                    Err(err) => checks.push(check("config", "fail", err.to_string())),
-                },
-                _ => checks.push(check("config", "fail", format!("config file not found: {cf}"))),
-            }
-        }
+    if config_file.is_some_and(|cf| cf.trim().is_empty()) {
+        checks.push(check("config", "fail", "config file path is empty"));
     } else {
-        let target = repo_root.join(".github/centinela.json");
-        match fs::metadata(&target) {
-            Ok(m) if m.is_file() => match fs::read_to_string(&target) {
-                Ok(text) => {
-                    let mut warnings = Vec::new();
-                    match parse_config_with_warn(&text, &mut |w| warnings.push(w)) {
-                        Ok(cfg) => {
-                            config = cfg;
-                            let ast_n = config
-                                .pointer("/rules/astGrep")
-                                .and_then(Value::as_array)
-                                .map_or(0, Vec::len);
-                            checks.push(check(
-                                "config",
-                                "ok",
-                                format!(
-                                    ".github/centinela.json valid (mode={}, ai.provider={}, ai.profile={}, astGrep={ast_n})",
-                                    config["mode"].as_str().unwrap_or(""),
-                                    config["ai"]["provider"].as_str().unwrap_or(""),
-                                    config["ai"]["profile"].as_str().unwrap_or("")
-                                ),
-                            ));
-                            for w in warnings {
-                                checks.push(check("config-regex", "warn", w));
-                            }
-                        }
-                        Err(err) => checks.push(check("config", "fail", err)),
-                    }
+        let target = match config_file {
+            Some(cf) => PathBuf::from(cf),
+            None => repo_root.join(".github/centinela.json"),
+        };
+        if target.is_file() {
+            let mut warnings = Vec::new();
+            let loaded = fs::read_to_string(&target)
+                .map_err(|e| e.to_string())
+                .and_then(|text| parse_config_with_warn(&text, &mut |w| warnings.push(w)));
+            match loaded {
+                Ok(cfg) => {
+                    config = cfg;
+                    let abs = fs::canonicalize(&target).unwrap_or(target);
+                    let shown = abs.strip_prefix(&repo_root).map_or_else(
+                        |_| abs.file_name().unwrap_or_default().to_string_lossy(),
+                        Path::to_string_lossy,
+                    );
+                    let ast_n = config
+                        .pointer("/rules/astGrep")
+                        .and_then(Value::as_array)
+                        .map_or(0, Vec::len);
+                    checks.push(check(
+                        "config",
+                        "ok",
+                        format!(
+                            "{} valid (mode={}, ai.provider={}, ai.profile={}, astGrep={ast_n})",
+                            shown.replace('\\', "/"),
+                            config["mode"].as_str().unwrap_or(""),
+                            config["ai"]["provider"].as_str().unwrap_or(""),
+                            config["ai"]["profile"].as_str().unwrap_or("")
+                        ),
+                    ));
+                    checks.extend(
+                        warnings
+                            .into_iter()
+                            .map(|w| check("config-regex", "warn", w)),
+                    );
                 }
-                Err(err) => checks.push(check("config", "fail", err.to_string())),
-            },
-            _ => checks.push(check(
+                Err(err) => checks.push(check("config", "fail", err)),
+            }
+        } else if let Some(cf) = config_file {
+            checks.push(check(
+                "config",
+                "fail",
+                format!("config file not found: {cf}"),
+            ));
+        } else {
+            checks.push(check(
                 "config",
                 "warn",
                 "No .github/centinela.json found (using built-in defaults).",
-            )),
+            ));
         }
     }
 
@@ -917,76 +892,41 @@ fn is_valid_repo_arg(repo: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
-fn take_opt_value(args: &[String], i: &mut usize, flag: &str) -> Result<String, String> {
-    if let Some((_, val)) = args[*i].split_once('=') {
-        return Ok(val.to_owned());
-    }
-    if *i + 1 >= args.len() {
-        return Err(format!("centinela doctor: Option '{flag}' argument missing"));
-    }
-    *i += 1;
-    Ok(args[*i].clone())
-}
-
 pub fn run_doctor(args: &[String]) -> ExitCode {
-    let mut dir: Option<String> = None;
-    let mut config: Option<String> = None;
-    let mut repo: Option<String> = None;
-    let mut offline = false;
-    let mut as_json = false;
-    let mut help = false;
-
-    let mut i = 0usize;
-    while i < args.len() {
-        let arg = &args[i];
-        let key = arg.split('=').next().unwrap_or(arg);
-        let res: Result<(), String> = match key {
-            "-h" | "--help" => {
-                help = true;
-                Ok(())
-            }
-            "--offline" => {
-                offline = true;
-                Ok(())
-            }
-            "--json" => {
-                as_json = true;
-                Ok(())
-            }
-            "--dir" => take_opt_value(args, &mut i, "--dir").map(|v| dir = Some(v)),
-            "--config" => take_opt_value(args, &mut i, "--config").map(|v| config = Some(v)),
-            "--repo" => take_opt_value(args, &mut i, "--repo").map(|v| repo = Some(v)),
-            _ if arg.starts_with('-') => Err(format!("centinela doctor: Unknown option '{arg}'")),
-            _ => Err(format!("centinela doctor: Unexpected argument '{arg}'")),
-        };
-        if let Err(err) = res {
+    let parsed = match parse_args(
+        "doctor",
+        args,
+        &["dir", "config", "repo"],
+        &["offline", "json"],
+    ) {
+        Ok(parsed) => parsed,
+        Err(err) => {
             eprintln!("{err}");
             return ExitCode::from(1);
         }
-        i += 1;
-    }
+    };
 
-    if help {
+    if parsed.flag("help") {
         println!("{DOCTOR_USAGE}");
         return ExitCode::SUCCESS;
     }
 
-    if let Some(ref r) = repo
+    let repo = parsed.value("repo");
+    if let Some(r) = repo
         && !is_valid_repo_arg(r)
     {
         eprintln!(r#"centinela doctor: invalid --repo "{r}" (expected owner/name)"#);
         return ExitCode::from(1);
     }
 
-    let env: HashMap<String, String> = std::env::vars().collect();
     let report = diagnose_repo(
-        dir.as_deref().filter(|s| !s.is_empty()).unwrap_or("."),
-        config.as_deref(),
-        repo.as_deref(),
-        offline,
-        &env,
+        parsed.non_empty("dir").unwrap_or("."),
+        parsed.value("config"),
+        repo,
+        parsed.flag("offline"),
+        &unicode_env(),
     );
-    println!("{}", format_doctor_report(&report, as_json));
+    println!("{}", format_doctor_report(&report, parsed.flag("json")));
     if report.ok {
         ExitCode::SUCCESS
     } else {

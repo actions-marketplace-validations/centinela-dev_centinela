@@ -1,9 +1,11 @@
+mod args;
 mod check_config;
 mod doctor;
 mod engine;
 mod external_tools;
 mod init;
 mod mcp;
+mod process;
 mod review;
 
 use centinela_ai::dispatch_ai;

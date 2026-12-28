@@ -440,3 +440,123 @@ fn mcp_server_serves_review_context_graph_check_config_and_doctor() {
     assert_eq!(responses[6]["result"]["isError"], false);
     assert!(responses[6]["result"]["structuredContent"]["checks"].is_array());
 }
+
+/// Runs one command in both engines and returns `(exit code, stdout, stderr)` for each.
+fn run_both(args: &[&str], cwd: &Path, env: &[(&str, &str)]) -> [(Option<i32>, String, String); 2] {
+    ["rust", "node"].map(|engine| {
+        let out = Command::new(bin_path())
+            .args(args)
+            .envs(env.iter().copied())
+            .env("CENTINELA_ENGINE", engine)
+            .env("CENTINELA_NODE_CLI", repo_root().join("src/cli.mjs"))
+            .current_dir(cwd)
+            .output()
+            .expect("run centinela");
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    })
+}
+
+#[test]
+fn flag_errors_match_node_engine() {
+    let dir = TempDir::new("flags");
+    for args in [
+        &["review", "--no-fail=false"][..],
+        &["review", "--base", "--staged"],
+        &["review", "--base"],
+        &["review", "extra"],
+        &["doctor", "--nope=1"],
+        &["init", "--maintainer", "--write"],
+        &["init", "--help=1"],
+    ] {
+        let [rust, node] = run_both(args, dir.path(), &[]);
+        assert_eq!(rust.0, Some(1), "{args:?} must be rejected");
+        assert_eq!(rust, node, "mismatch for {args:?}");
+    }
+}
+
+#[test]
+fn review_scans_untracked_latin1_files_like_node_engine() {
+    let dir = TempDir::new("latin1");
+    git_in(dir.path(), &["init", "-b", "main"]);
+    let key = format!("AKIA{}", "ABCDEFGHIJKLMNOP");
+    let mut source = b"// caf\xe9\n".to_vec();
+    source.extend_from_slice(format!("const k = \"{key}\";\n").as_bytes());
+    fs::write(dir.path().join("latin.ts"), source).unwrap();
+
+    let [rust, node] = run_both(&["review", "--format", "json"], dir.path(), &[]);
+    assert_eq!(rust.0, Some(1), "the secret must block: {}", rust.1);
+    assert_eq!(rust, node);
+}
+
+#[cfg(unix)]
+mod external_tools {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn script(dir: &Path, name: &str, body: &str) -> String {
+        let path = dir.join(name);
+        fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        path.to_str().unwrap().to_owned()
+    }
+
+    fn repo_with_rule(label: &str) -> TempDir {
+        let dir = TempDir::new(label);
+        git_in(dir.path(), &["init", "-b", "main"]);
+        fs::create_dir_all(dir.path().join(".github")).unwrap();
+        fs::write(
+            dir.path().join(".github/centinela.json"),
+            r#"{"rules":{"astGrep":[{"id":"no-foo","severity":"blocking","language":"typescript","pattern":"foo()","message":"No foo.","paths":[]}]}}"#,
+        )
+        .unwrap();
+        git_in(dir.path(), &["add", "."]);
+        git_in(dir.path(), &["commit", "-m", "chore: init"]);
+        fs::write(dir.path().join("a.ts"), "foo();\n").unwrap();
+        dir
+    }
+
+    #[test]
+    fn tool_results_and_failures_match_node_engine() {
+        let repo = repo_with_rule("tools");
+        let bin = TempDir::new("tools-bin");
+        let typos = script(
+            bin.path(),
+            "typos",
+            r#"echo '{"type":"typo","path":"./a.ts","typo":"teh","corrections":["the"]}'; exit 2"#,
+        );
+        let sg = script(
+            bin.path(),
+            "sg-ok",
+            r#"[ "$1" = --version ] && echo ast-grep 1 && exit; echo '{"file":"a.ts","range":{"start":{"line":0}}}'"#,
+        );
+        let [rust, node] = run_both(
+            &["review", "--format", "json"],
+            repo.path(),
+            &[("TYPOS_BIN", &typos), ("AST_GREP_BIN", &sg)],
+        );
+        assert!(rust.1.contains("no-foo"), "{}", rust.1);
+        assert_eq!(rust, node);
+
+        // An installed `ast-grep` that fails leaves its files visibly unchecked.
+        script(bin.path(), "ast-grep", "exit 7");
+        let path = format!("{}:{}", bin.path().display(), std::env::var("PATH").unwrap());
+        let [rust, node] = run_both(
+            &["review", "--format", "json"],
+            repo.path(),
+            &[("TYPOS_BIN", &typos), ("PATH", &path)],
+        );
+        assert!(rust.1.contains("ast-grep-unchecked"), "{}", rust.1);
+        assert_eq!(rust, node);
+
+        // A `typos` that crashes without output fails the review instead of passing it.
+        let crash = script(bin.path(), "typos-crash", "echo boom >&2; exit 3");
+        let [rust, node] = run_both(&["review"], repo.path(), &[("TYPOS_BIN", &crash)]);
+        assert_eq!((rust.0, node.0), (Some(1), Some(1)));
+        assert_eq!((rust.1.as_str(), node.1.as_str()), ("", ""));
+        assert!(rust.2.contains("boom"), "{}", rust.2);
+    }
+}
