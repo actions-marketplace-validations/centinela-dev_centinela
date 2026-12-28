@@ -1775,8 +1775,9 @@ test('adversarial review regressions: null quotas, env provider override, SSE st
     resolveProvider({ ANTHROPIC_API_KEY: 'sk-1', GEMINI_API_KEY: 'g-1', CENTINELA_AI_PROVIDER: 'gemini' }, defaults),
     'gemini'
   );
-  assert.equal(resolveModelForProvider('claude-sonnet-5-5', { provider: 'openai' }), 'gpt-4.1-mini');
-  assert.equal(resolveModelForProvider('gpt-5', { provider: 'gemini' }), 'gemini-2.5-pro');
+  assert.equal(resolveModelForProvider('claude-sonnet-5-5', { provider: 'openai' }), 'gpt-6-luna');
+  assert.equal(resolveModelForProvider('gpt-5', { provider: 'gemini' }), 'gemini-3.8-flash');
+  assert.equal(resolveModelForProvider('gpt-6-luna', { provider: 'gemini' }), 'gemini-3.5-flash-lite');
 
   // 3. Anthropic SSE stream parser assembles text and usage without SDK.
   const sseText = [
@@ -4767,4 +4768,115 @@ test('an untrusted file name never leaves its code span in a comment', () => {
     threadProgress: { ownOpen: [{ path: file, line: 3, url: 'https://github.com/o/r/pull/1#r1' }] },
   });
   assert.ok(status.includes('[``a.js  ![x](u) `@org/team`  b:3``](https://github.com/o/r/pull/1#r1)'), status);
+});
+
+const chatServer = (sent, answers = []) => async (url, init) => {
+  sent.push({ url, ...JSON.parse(init.body) });
+  const answer = answers.shift() ?? {
+    choices: [{ finish_reason: 'stop', message: { content: '{"summary":"ok","findings":[]}' } }],
+    usage: {
+      prompt_tokens: 100,
+      completion_tokens: 5,
+      prompt_tokens_details: { cached_tokens: 30, cache_write_tokens: 50 },
+    },
+  };
+  return { ok: true, json: async () => answer };
+};
+
+test('OpenAI defaults reserve output for reasoning, and compatible servers keep the lower limits', async () => {
+  const prompt = { system: 's', user: 'u' };
+  const review = async ({ baseUrl, ai, tier = 'deep' }) => {
+    const sent = [];
+    const model = createFetchProvider({
+      provider: 'openai',
+      env: { OPENAI_API_KEY: 'k', OPENAI_BASE_URL: baseUrl },
+      fetchImpl: chatServer(sent),
+    });
+    const config = resolveConfig({ ai: ai ?? {} });
+    const { usage } = await askClaude({ model, prompt, config, tier });
+    assert.equal(sent[0].max_tokens, undefined);
+    assert.equal(sent[0].temperature, undefined);
+    assert.equal(sent[0].reasoning_effort, undefined);
+    return { model: sent[0].model, limit: sent[0].max_completion_tokens, url: sent[0].url, usage };
+  };
+
+  const deep = await review({});
+  assert.deepEqual([deep.model, deep.limit], ['gpt-6.2-sol', 32_000]);
+  assert.equal(deep.url, 'https://api.openai.com/v1/chat/completions');
+  assert.deepEqual(deep.usage, { input: 20, output: 5, cacheRead: 30, cacheWrite: 50 });
+  const fast = await review({ tier: 'fast' });
+  assert.deepEqual([fast.model, fast.limit], ['gpt-6-luna', 25_000]);
+  assert.equal((await review({ baseUrl: 'https://eu.api.openai.com/v1' })).limit, 32_000);
+
+  for (const [baseUrl, model] of [
+    ['https://openrouter.ai/api/v1', 'openai/gpt-6.2-sol'],
+    ['http://localhost:11434/v1', 'qwen3-coder'],
+    ['https://api.openai.com.example.org/v1', 'gpt-6.2-sol'],
+    [undefined, 'gpt-4.1'],
+  ]) {
+    const kept = await review({ baseUrl, ai: { model } });
+    assert.deepEqual([kept.model, kept.limit], [model, 16_384]);
+  }
+});
+
+test('the OpenAI explorer turns reasoning off for gpt-6-luna and answers every tool call', async () => {
+  const explore = async fastModel => {
+    const sent = [];
+    const calls = Array.from({ length: 6 }, (_, i) => ({
+      id: `call-${i}`,
+      type: 'function',
+      function: { name: 'unknown_tool', arguments: '{}' },
+    }));
+    const model = createFetchProvider({
+      provider: 'openai',
+      env: { OPENAI_API_KEY: 'k' },
+      fetchImpl: chatServer(sent, [
+        { choices: [{ finish_reason: 'tool_calls', message: { content: null, tool_calls: calls } }] },
+      ]),
+    });
+    const { steps } = await exploreContext({
+      model,
+      prompt: { user: 'diff' },
+      client: {},
+      pr: { number: 1, base: { sha: 'a' }, head: { sha: 'b' } },
+      config: resolveConfig({ ai: fastModel ? { fastModel } : {} }),
+    });
+    return { sent, steps };
+  };
+
+  const { sent, steps } = await explore();
+  assert.equal(sent[0].model, 'gpt-6-luna');
+  assert.equal(sent[0].reasoning_effort, 'none');
+  assert.equal(sent[0].max_completion_tokens, 2_048);
+  assert.equal(steps, 4);
+  const results = sent[1].messages.filter(m => m.role === 'tool');
+  assert.deepEqual(results.map(m => m.tool_call_id), [0, 1, 2, 3, 4, 5].map(i => `call-${i}`));
+  assert.deepEqual(results.map(m => m.content.startsWith('Skipped')), [false, false, false, false, true, true]);
+
+  assert.equal((await explore('gpt-4.1-mini')).sent[0].reasoning_effort, undefined);
+});
+
+test('Gemini gets back the id of each call, and never an id it did not send', async () => {
+  for (const id of ['fc-7', undefined]) {
+    const sent = [];
+    const gemini = createFetchProvider({
+      provider: 'gemini',
+      env: { GEMINI_API_KEY: 'k' },
+      fetchImpl: async (_url, init) => {
+        sent.push(JSON.parse(init.body));
+        const functionCall = { ...(id ? { id } : {}), name: 'read_file', args: {} };
+        return { ok: true, json: async () => ({ candidates: [{ content: { parts: [{ functionCall }] } }] }) };
+      },
+    });
+    const ask = messages => gemini.messages.create({ model: 'gemini-3.5-flash-lite', messages });
+    const { content } = await ask([{ role: 'user', content: 'hi' }]);
+    await ask([
+      { role: 'assistant', content },
+      { role: 'user', content: [{ type: 'tool_result', tool_use_id: content[0].id, content: 'ok' }] },
+    ]);
+    const [call, result] = sent[1].contents.map(c => c.parts[0]);
+    assert.equal(call.functionCall.id, id);
+    assert.equal(result.functionResponse.id, id);
+    assert.equal(result.functionResponse.name, 'read_file');
+  }
 });

@@ -16,7 +16,7 @@ import {
   sumMonthlyCostUsd,
 } from '../src/lib/ai.mjs';
 import { resolveConfig } from '../src/lib/config.mjs';
-import { estimateCostUsd } from '../src/lib/providers.mjs';
+import { createFetchProvider, estimateCostUsd } from '../src/lib/providers.mjs';
 import { renderComment, tuCoverageGaps } from '../src/lib/render.mjs';
 import { MAX_COMMENT_CHARS } from '../src/lib/walkthrough.mjs';
 import { runAiReview, runLabeledAiReview, triagePullRequest } from '../src/centinela.mjs';
@@ -559,6 +559,18 @@ test('worst-case estimate adds the explorer, review and verifier calls', () => {
     provider: 'openai',
   });
   assert.equal(openai, estimateCostUsd({ model: 'gpt-5', usage: { input: 20_000, output: 16_384 } }).usd);
+  // GPT-5.6 and later: input at 1.25x the $2 rate, plus $10 output over the limit really sent.
+  const sol = (ai, reserveReasoning) =>
+    estimateMaxReviewCostUsd({
+      promptTokens: 100_000,
+      config: resolveConfig({ ai: { agentic: false, ...ai } }),
+      provider: 'openai',
+      reserveReasoning,
+    });
+  assert.equal(sol({ verify: false }, true), 0.57);
+  assert.equal(sol({ verify: false }, false), 0.41384);
+  // The gpt-6-luna verifier: 39,131 input tokens at $0.125 and 25,000 output at $0.50.
+  assert.equal(sol({ verify: true }, true), 0.587391);
   // Two explorer steps re-send the 30k prompt, and the second also carries the first one's output.
   assert.ok(estimate({ agentic: true, verify: false }) > review + (2 * 30_000 * 2 + 2 * 2_048 * 10) / 1e6);
 });
@@ -720,6 +732,65 @@ test('runAiReview keeps a paid review when the verifier fails, and prices each e
   );
   assert.equal(step, 3);
   assert.equal(readAiCost(explored).usd, 0.0195);
+});
+
+test('the per-review cap prices the output limit the OpenAI client really sends', async () => {
+  const run = async baseUrl => {
+    const sent = [];
+    await runAiReview({
+      options: {
+        client: makePrClient(),
+        config: resolveConfig({ ai: { agentic: false, verify: false, maxCostUsdPerReview: 0.25 } }),
+        number: 42,
+        repo: 'acme/repo',
+        version: 'abcdef12',
+        botLogin: 'github-actions[bot]',
+        env: {},
+        log: () => {},
+      },
+      tier: 'deep',
+      model: createFetchProvider({
+        provider: 'openai',
+        env: { OPENAI_API_KEY: 'k', OPENAI_BASE_URL: baseUrl },
+        fetchImpl: async (_url, init) => {
+          sent.push(JSON.parse(init.body).model);
+          const message = { content: '{"summary":"ok","findings":[]}' };
+          return { ok: true, json: async () => ({ choices: [{ finish_reason: 'stop', message }] }) };
+        },
+      }),
+    });
+    return sent;
+  };
+  // 32,000 output tokens at $10 pass the $0.25 cap; the 16,384 of a compatible server do not.
+  assert.deepEqual(await run(), ['gpt-6-luna']);
+  assert.deepEqual(await run('https://gateway.example.com/v1'), ['gpt-6.2-sol']);
+});
+
+test('OpenAI and Gemini models are priced at their list rates', () => {
+  const million = 1_000_000;
+  const usd = (model, usage) => estimateCostUsd({ model, usage }).usd;
+  // [model, input, cached input, output]; 200k tokens stay under every long-context threshold.
+  for (const [model, input, cached, output] of [
+    ['gpt-6.2-sol', 2, 0.1, 10],
+    ['gpt-6-luna', 0.1, 0.01, 0.5],
+    ['gpt-5.6-sol', 5, 0.5, 30],
+    ['gpt-5.5', 5, 0.5, 30],
+    ['gpt-4.1', 2, 0.5, 8],
+    ['gpt-4.1-mini', 0.4, 0.1, 1.6],
+    ['gemini-3.5-flash-lite', 0.3, 0.03, 2.5],
+    ['gemini-2.5-flash-lite', 0.1, 0.025, 0.4],
+    ['gpt-5', 2.5, 1.25, 10],
+  ]) {
+    const near = (usage, rate) => assert.ok(Math.abs(usd(model, usage) - rate / 5) < 1e-9, `${model} ${rate}`);
+    near({ input: million / 5 }, input);
+    near({ cacheRead: million / 5 }, cached);
+    near({ output: million / 5 }, output);
+  }
+  assert.equal(usd('gpt-5.6-sol', { cacheWrite: 100_000 }), 0.625);
+  // Long-context rates apply above 272K input tokens.
+  for (const [model, expected] of [['gpt-6.2-sol', 1.215], ['gpt-6-luna', 0.06075], ['gpt-5.5', 3.045]]) {
+    assert.ok(Math.abs(usd(model, { input: 300_000, output: 1_000 }) - expected) < 1e-9, model);
+  }
 });
 
 test('Gemini 3.8 Flash doubles on 2027-01-01, Gemini 4 Helium prices at $1.50/$7.50, and monthly cap enforces it', async () => {

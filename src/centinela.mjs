@@ -1689,6 +1689,7 @@ export async function runAiReview({
     tier: effectiveTier,
     agentic: effectiveAgentic,
     maxInputTokens: effectiveMaxTokens,
+    reserveReasoning: activeModel?.capabilities?.reserveReasoning === true,
     now: clock(),
   });
   if (capResult.downgraded) {

@@ -9,6 +9,12 @@ const OPENAI_API = 'https://api.openai.com/v1';
 const GITHUB_MODELS_API = 'https://models.github.ai/inference';
 const GEMINI_API = 'https://generativelanguage.googleapis.com/v1beta';
 const REQUEST_TIMEOUT_MS = 8 * 60_000;
+/** What OpenAI recommends reserving for a reasoning model, whose reasoning counts as output. */
+const REASONING_MIN_OUTPUT_TOKENS = 25_000;
+/** About what a model writes within REQUEST_TIMEOUT_MS, since answers are not streamed. */
+const REASONING_MAX_OUTPUT_TOKENS = 32_000;
+/** Synthetic id prefix for Gemini tool calls that arrive without one. */
+const GEMINI_CALL_PREFIX = 'gemini-call-';
 
 export const PROVIDER_CAPABILITIES = {
   'anthropic-wif': {
@@ -36,8 +42,8 @@ export const PROVIDER_CAPABILITIES = {
     supportsEffort: false,
     supportsTools: true,
     cacheReadMultiplier: 0.5,
-    defaultModel: 'gpt-5',
-    defaultFastModel: 'gpt-4.1-mini',
+    defaultModel: 'gpt-6.2-sol',
+    defaultFastModel: 'gpt-6-luna',
   },
   gemini: {
     maxInputTokens: 180_000,
@@ -46,8 +52,8 @@ export const PROVIDER_CAPABILITIES = {
     supportsEffort: false,
     supportsTools: true,
     cacheReadMultiplier: 0.25,
-    defaultModel: 'gemini-2.5-pro',
-    defaultFastModel: 'gemini-2.5-flash',
+    defaultModel: 'gemini-3.8-flash',
+    defaultFastModel: 'gemini-3.5-flash-lite',
   },
   'github-models': {
     maxInputTokens: 7_000,
@@ -77,8 +83,22 @@ const MODEL_PRICING = [
     { in: 0.1, out: 0.5, cacheRead: 0.1, long: { over: 100_000, in: 0.5, out: 2.5 } },
   ],
   [/haiku/i, { in: 1, out: 5, cacheRead: 0.1 }],
-  [/gpt-4\.1-mini|gpt-4o-mini/i, { in: 0.4, out: 1.6, cacheRead: 0.5 }],
-  [/gpt-5|gpt-4\.1|gpt-4o/i, { in: 2.5, out: 10, cacheRead: 0.5 }],
+  [
+    /gpt-6[-.]2-sol/i,
+    { in: 2, out: 10, cacheRead: 0.05, long: { over: 272_000, in: 4, out: 15 } },
+  ],
+  [
+    /gpt-6-luna/i,
+    { in: 0.1, out: 0.5, cacheRead: 0.1, long: { over: 272_000, in: 0.2, out: 0.75 } },
+  ],
+  [
+    /gpt-5[-.](?:5|6-sol)/i,
+    { in: 5, out: 30, cacheRead: 0.1, long: { over: 272_000, in: 10, out: 45 } },
+  ],
+  [/gpt-4\.1-mini/i, { in: 0.4, out: 1.6, cacheRead: 0.25 }],
+  [/gpt-4\.1/i, { in: 2, out: 8, cacheRead: 0.25 }],
+  [/gpt-4o-mini/i, { in: 0.4, out: 1.6, cacheRead: 0.5 }],
+  [/gpt-5|gpt-4o/i, { in: 2.5, out: 10, cacheRead: 0.5 }],
   [
     /gemini-3[-.]8-flash/i,
     {
@@ -90,6 +110,7 @@ const MODEL_PRICING = [
   ],
   // Gemini 4 cache-write billing starts 2027-01-12; revisit once final write rates publish.
   [/gemini-4[-.]helium/i, { in: 1.5, out: 7.5, cacheRead: 0.1 }],
+  [/gemini-3[-.]5-flash-lite/i, { in: 0.3, out: 2.5, cacheRead: 0.1 }],
   [/gemini.*flash-lite/i, { in: 0.1, out: 0.4, cacheRead: 0.25 }],
   [/gemini.*flash/i, { in: 0.3, out: 2.5, cacheRead: 0.25 }],
   [/gemini.*pro/i, { in: 1.25, out: 10, cacheRead: 0.25 }],
@@ -196,11 +217,37 @@ export function resolveModelForProvider(requested, { provider, tier = null } = {
   const caps = providerCapabilities(provider);
   const name = String(requested ?? '').trim();
   const inferredTier =
-    tier ?? (/sonnet|haiku|mini|flash|nano|lite/i.test(name) ? 'fast' : 'deep');
+    tier ?? (/sonnet|haiku|mini|flash|nano|lite|luna/i.test(name) ? 'fast' : 'deep');
   const fallback = inferredTier === 'fast' ? caps.defaultFastModel : caps.defaultModel;
   if (!name) return fallback;
   if (!provider) return name;
   return matchesProviderModel(name, provider) ? name : fallback;
+}
+
+/** GPT-5.6 and later reason and bill cache writes on their own. */
+export function isGpt56OrLater(model = '') {
+  const match = /gpt-(\d+)(?:\.(\d+))?/i.exec(String(model));
+  if (!match) return false;
+  const [major, minor] = [Number(match[1]), Number(match[2] ?? 0)];
+  return major > 5 || (major === 5 && minor >= 6);
+}
+
+/** The output limit sent for a call without tools that asks for `requested` tokens. */
+export function outputTokenLimit({ provider, model, requested, reserveReasoning = false }) {
+  if (reserveReasoning && isGpt56OrLater(model)) {
+    return Math.min(Math.max(requested, REASONING_MIN_OUTPUT_TOKENS), REASONING_MAX_OUTPUT_TOKENS);
+  }
+  return Math.min(requested, providerCapabilities(provider).maxOutputTokens ?? Infinity);
+}
+
+/** OpenAI itself, regional hosts included; compatible servers may have lower output limits. */
+function isOpenAiUrl(baseUrl) {
+  try {
+    const { protocol, hostname } = new URL(baseUrl);
+    return protocol === 'https:' && /(?:^|\.)api\.openai\.com$/.test(hostname);
+  } catch {
+    return false;
+  }
 }
 
 function flattenText(value) {
@@ -424,7 +471,10 @@ export function createOpenAiFetchModel({
   fetchImpl = fetch,
 }) {
   const endpoint = `${baseUrl.replace(/\/+$/, '')}/chat/completions`;
-  const caps = providerCapabilities(provider);
+  const caps = {
+    ...providerCapabilities(provider),
+    reserveReasoning: provider === 'openai' && isOpenAiUrl(baseUrl),
+  };
 
   function toOpenAiMessages(system, messages = []) {
     const out = [];
@@ -470,12 +520,20 @@ export function createOpenAiFetchModel({
 
   async function create(params) {
     const model = resolveModelForProvider(params.model, { provider });
+    const hasTools = Boolean(params.tools?.length && caps.supportsTools);
     const body = {
       model,
       messages: toOpenAiMessages(params.system, params.messages),
-      max_completion_tokens: Math.min(params.max_tokens ?? 4096, caps.maxOutputTokens),
+      max_completion_tokens: outputTokenLimit({
+        provider,
+        model,
+        requested: params.max_tokens ?? 4096,
+        reserveReasoning: caps.reserveReasoning && !hasTools,
+      }),
     };
-    if (params.tools?.length && caps.supportsTools) {
+    if (hasTools) {
+      // Over chat completions this model rejects tools at any other effort.
+      if (/^gpt-6-luna/i.test(model)) body.reasoning_effort = 'none';
       body.tools = params.tools.map(t => ({
         type: 'function',
         function: { name: t.name, description: t.description, parameters: t.input_schema },
@@ -534,15 +592,16 @@ export function createOpenAiFetchModel({
     };
     const promptTokens = data.usage?.prompt_tokens ?? 0;
     const cachedTokens = data.usage?.prompt_tokens_details?.cached_tokens ?? 0;
+    const writtenTokens = data.usage?.prompt_tokens_details?.cache_write_tokens ?? 0;
     return {
       model: data.model ?? model,
       stop_reason: hasRefusal ? 'refusal' : (stopMap[choice?.finish_reason] ?? 'end_turn'),
       content,
       usage: {
-        input_tokens: Math.max(0, promptTokens - cachedTokens),
+        input_tokens: Math.max(0, promptTokens - cachedTokens - writtenTokens),
         output_tokens: data.usage?.completion_tokens ?? 0,
         cache_read_input_tokens: cachedTokens,
-        cache_creation_input_tokens: 0,
+        cache_creation_input_tokens: writtenTokens,
       },
     };
   }
@@ -567,6 +626,9 @@ const GEMINI_REFUSAL_REASONS = new Set([
   'SPII',
 ]);
 
+/** The id Gemini gave a call, if any: it must come back with the call and its result. */
+const geminiCallId = id => (id && !String(id).startsWith(GEMINI_CALL_PREFIX) ? { id } : {});
+
 /** Zero-SDK Gemini REST adapter using `x-goog-api-key` header only (never URL query strings). */
 export function createGeminiFetchModel({ apiKey, baseUrl = GEMINI_API, fetchImpl = fetch }) {
   const caps = providerCapabilities('gemini');
@@ -587,12 +649,13 @@ export function createGeminiFetchModel({ apiKey, baseUrl = GEMINI_API, fetchImpl
         else if (block.type === 'tool_use') {
           if (block.id && block.name) toolNames.set(block.id, block.name);
           parts.push({
-            functionCall: { name: block.name, args: block.input ?? {} },
+            functionCall: { ...geminiCallId(block.id), name: block.name, args: block.input ?? {} },
             ...(block.thoughtSignature ? { thoughtSignature: block.thoughtSignature } : {}),
           });
         } else if (block.type === 'tool_result') {
           parts.push({
             functionResponse: {
+              ...geminiCallId(block.tool_use_id),
               name: block.name || toolNames.get(block.tool_use_id) || 'tool',
               response: {
                 output: typeof block.content === 'string' ? block.content : JSON.stringify(block.content ?? ''),
@@ -659,7 +722,7 @@ export function createGeminiFetchModel({ apiKey, baseUrl = GEMINI_API, fetchImpl
       } else if (part.functionCall) {
         content.push({
           type: 'tool_use',
-          id: `gemini-call-${++toolIdx}`,
+          id: part.functionCall.id || `${GEMINI_CALL_PREFIX}${++toolIdx}`,
           name: part.functionCall.name,
           input: part.functionCall.args ?? {},
           ...(part.thoughtSignature ? { thoughtSignature: part.thoughtSignature } : {}),

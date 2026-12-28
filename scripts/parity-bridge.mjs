@@ -285,6 +285,28 @@ export function buildParityCases() {
           now: at2027,
         }),
     },
+    ...[
+      'gpt-6.2-sol',
+      'gpt-6-luna',
+      'gpt-5.6-sol',
+      'gpt-5.5',
+      'gpt-5',
+      'gpt-4.1',
+      'gpt-4.1-mini',
+      'gpt-4o-mini',
+      'gemini-3.5-flash-lite',
+      'gemini-2.5-flash-lite',
+    ].flatMap(model =>
+      [10_000, 300_000].map(tokens => {
+        const usage = { input: tokens, output: 1_000, cacheRead: 2_000, cacheWrite: 3_000 };
+        return {
+          name: `estimate_cost_usd: ${model} at ${tokens} input tokens`,
+          op: 'estimate_cost_usd',
+          input: { model, usage, now: before2027 },
+          js: () => estimateCostUsd({ model, usage, now: before2027 }),
+        };
+      })
+    ),
     {
       name: 'estimate_cost_usd: unknown model fails closed to null usd',
       op: 'estimate_cost_usd',

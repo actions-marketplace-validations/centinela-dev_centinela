@@ -72,6 +72,26 @@ mod tests {
     }
 
     #[test]
+    fn older_openai_models_price_at_their_list_rates() {
+        for (model, input, cached, output) in [
+            ("gpt-5.6-sol", 5.0, 0.5, 30.0),
+            ("gpt-5.5", 5.0, 0.5, 30.0),
+            ("gpt-5", 2.5, 1.25, 10.0),
+            ("gpt-4.1", 2.0, 0.5, 8.0),
+            ("gpt-4.1-mini", 0.4, 0.1, 1.6),
+        ] {
+            let usage = RawUsage {
+                input: Some(100_000.0),
+                output: Some(100_000.0),
+                cache_read: Some(100_000.0),
+                ..Default::default()
+            };
+            let usd = estimate_cost_usd(model, Some(&usage), Some("openai"), 0).unwrap().usd.unwrap();
+            assert!((usd - (input + cached + output) / 10.0).abs() < 1e-9, "{model}: {usd}");
+        }
+    }
+
+    #[test]
     fn gemini_4_helium_prices_at_1_50_and_7_50() {
         let usage = RawUsage {
             input: Some(1_000_000.0),

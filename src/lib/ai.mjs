@@ -3,6 +3,8 @@ import { inlineCode, matcher, sanitizeProse, sha256 } from './core.mjs';
 import {
   createFetchProvider,
   estimateCostUsd,
+  isGpt56OrLater,
+  outputTokenLimit,
   providerCapabilities,
   resolveModelForProvider,
   resolveProvider,
@@ -670,8 +672,18 @@ export function estimateMaxReviewCostUsd({
   tier = 'deep',
   agentic = config.ai?.agentic !== false,
   maxInputTokens = config.ai?.maxInputTokens ?? 180_000,
+  reserveReasoning = false,
   now = Date.now(),
 } = {}) {
+  const costOf = (model, usage) => {
+    // GPT-5.6 and later can bill any input as a cache write, even without cache breakpoints.
+    const billed = isGpt56OrLater(model)
+      ? { ...usage, input: 0, cacheWrite: (usage.cacheWrite ?? 0) + (usage.input ?? 0) }
+      : usage;
+    return estimateCostUsd({ model, provider, usage: billed, now });
+  };
+  const outputLimit = (model, requested) =>
+    provider ? outputTokenLimit({ provider, model, requested, reserveReasoning }) : requested;
   const caps = provider ? providerCapabilities(provider) : null;
   const effectiveMaxInput = Math.min(maxInputTokens, caps?.maxInputTokens ?? maxInputTokens);
   const inputTokens = Math.max(0, Math.min(effectiveMaxInput, Number(promptTokens) || 0));
@@ -705,7 +717,7 @@ export function estimateMaxReviewCostUsd({
             input: Math.min(effectiveMaxInput, baseInput + deltaAccumulated),
             output: EXPLORE_STEP_MAX_OUTPUT_TOKENS,
           };
-      const cost = estimateCostUsd({ model: exploreModel, provider, usage: stepUsage, now });
+      const cost = costOf(exploreModel, stepUsage);
       if (!cost || cost.usd === null) return null;
       total += cost.usd;
       deltaAccumulated += stepGrowth;
@@ -720,20 +732,15 @@ export function estimateMaxReviewCostUsd({
     effectiveMaxInput,
     inputTokens + (runExplorer ? Math.ceil(EXPLORE_MAX_SUMMARY_CHARS / CHARS_PER_TOKEN) : 0)
   );
-  const mainOutput = Math.min(
-    tier === 'fast' ? FAST_MAX_OUTPUT_TOKENS : DEEP_MAX_OUTPUT_TOKENS,
-    caps?.maxOutputTokens ?? Infinity
+  const mainOutput = outputLimit(
+    mainModel,
+    tier === 'fast' ? FAST_MAX_OUTPUT_TOKENS : DEEP_MAX_OUTPUT_TOKENS
   );
   const cacheWrite = cachingEnabled ? Math.min(mainInput, Math.ceil(MAX_RULES_CHARS / CHARS_PER_TOKEN)) : 0;
-  const mainCost = estimateCostUsd({
-    model: mainModel,
-    provider,
-    usage: {
-      input: Math.max(0, mainInput - cacheWrite),
-      cacheWrite,
-      output: mainOutput,
-    },
-    now,
+  const mainCost = costOf(mainModel, {
+    input: Math.max(0, mainInput - cacheWrite),
+    cacheWrite,
+    output: mainOutput,
   });
   if (!mainCost || mainCost.usd === null) return null;
   total += mainCost.usd;
@@ -748,11 +755,9 @@ export function estimateMaxReviewCostUsd({
       Math.min(mainInput, Math.ceil(VERIFIER_MAX_EVIDENCE_CHARS / CHARS_PER_TOKEN)) +
         Math.ceil(VERIFIER_CANDIDATES_CHARS / CHARS_PER_TOKEN)
     );
-    const verifierCost = estimateCostUsd({
-      model: verifierModel,
-      provider,
-      usage: { input: verifierInput, output: VERIFIER_MAX_OUTPUT_TOKENS },
-      now,
+    const verifierCost = costOf(verifierModel, {
+      input: verifierInput,
+      output: outputLimit(verifierModel, VERIFIER_MAX_OUTPUT_TOKENS),
     });
     if (!verifierCost || verifierCost.usd === null) return null;
     total += verifierCost.usd;
@@ -1112,7 +1117,12 @@ export async function exploreContext({ model, prompt, client, pr, tracked = [], 
 
     messages.push({ role: 'assistant', content: response.content });
     const results = [];
-    for (const use of toolUses.slice(0, EXPLORE_MAX_TOOL_CALLS_PER_STEP)) {
+    for (const [i, use] of toolUses.entries()) {
+      // Providers reject a turn that leaves any call without a result.
+      if (i >= EXPLORE_MAX_TOOL_CALLS_PER_STEP) {
+        results.push({ type: 'tool_result', tool_use_id: use.id, content: 'Skipped: call limit for this step.' });
+        continue;
+      }
       steps++;
       const out = await executeReadOnlyTool({
         name: use.name,

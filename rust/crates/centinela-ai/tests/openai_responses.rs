@@ -623,9 +623,9 @@ fn the_worst_case_estimate_covers_cache_writes_and_reasoning() {
     let review = json!({ "verify": false });
     assert!((estimate(review.clone(), true) - (0.25 + 0.32)).abs() < 1e-9);
     assert!((estimate(review, false) - (0.25 + 0.16384)).abs() < 1e-9);
-    // gpt-4.1 writes no billed cache: $2.50 in, $10 out.
+    // gpt-4.1 writes no billed cache: $2 in, $8 out.
     let older = json!({ "verify": false, "model": "gpt-4.1" });
-    assert!((estimate(older, true) - (0.25 + 0.16384)).abs() < 1e-9);
+    assert!((estimate(older, true) - (0.2 + 0.131_072)).abs() < 1e-9);
 
     let verified = estimate(json!({}), true) - estimate(json!({ "verify": false }), true);
     let expected = ((60_000.0_f64 / 2.3).ceil() + (30_000.0_f64 / 2.3).ceil()) * 0.125 / 1e6
