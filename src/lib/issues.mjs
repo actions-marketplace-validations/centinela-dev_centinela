@@ -323,12 +323,12 @@ export function renderIssueAiComment({
   if (result.contributionBrief?.trim()) {
     out.push(es ? '**Guía si desea abrir una PR**' : '**Direction for a pull request**', '');
     out.push(escapeProse(result.contributionBrief, 1200));
-    if (result.relevantFiles?.length) {
-      const files = result.relevantFiles
-        .slice(0, 6)
-        .map(f => inlineCode(f))
-        .filter(Boolean)
-        .join(', ');
+    const files = (result.relevantFiles ?? [])
+      .slice(0, 6)
+      .map(f => inlineCode(f, Infinity))
+      .filter(Boolean)
+      .join(', ');
+    if (files) {
       out.push('', es ? `Archivos clave: ${files}` : `Key files: ${files}`);
     }
     out.push('');

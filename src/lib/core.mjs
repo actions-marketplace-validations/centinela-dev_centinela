@@ -553,8 +553,11 @@ export function detectLanguage(...texts) {
 
 const neutralize = text =>
   text
-    // GitHub decodes character references before it links mentions.
-    .replace(/&(?=(?:#\d+|#x[\da-f]+|[a-z][a-z\d]*);)/gi, '&amp;')
+    // GitHub decodes character references before it links mentions, so none may give `@` or a letter.
+    .replace(/&(#\d+|#x[\da-f]+|commat|fjlig);/gi, (reference, name) => {
+      const code = name[0] === '#' ? Number(name.slice(1).replace(/^x/i, '0x')) : 64;
+      return code < 128 && /[\w@]/.test(String.fromCharCode(code)) ? `&amp;${name};` : reference;
+    })
     .replace(/@(?=\w)/g, '@\u200b')
     // The whole run of `!`: removing only one would turn `!![` into a live image.
     .replace(/!+\[/g, '[')
@@ -584,7 +587,7 @@ const blankAt = (text, from) => {
   return at < 0 ? text.length : from + at;
 };
 
-/** Where a link target that starts after `](` ends, title included. */
+/** Where a link target that starts after `](` closes, title included, or -1 when it stays open. */
 function linkTargetEnd(text, start) {
   const skipBlanks = from => {
     while (text[from] === ' ' || text[from] === '\t') from++;
@@ -599,15 +602,20 @@ function linkTargetEnd(text, start) {
   }
   i = skipBlanks(blank);
   const quote = { '"': '"', "'": "'", '(': ')' }[text[i]];
-  let end = i;
-  for (let at = i; quote && (at = text.indexOf(quote, at + 1)) > 0; ) {
-    end = at + 1;
-    if (text[at - 1] !== '\\') break;
-  }
-  return end;
+  const close = quote ? text.indexOf(quote, i + 1) : -1;
+  if (close < 0 || text[close - 1] === '\\') return -1;
+  const end = skipBlanks(close + 1);
+  return text[end] === ')' ? end + 1 : -1;
 }
 
-/** Flattens model prose to one line and neutralizes mentions, images and HTML outside code spans. */
+// A definition such as `[x]: url` can make a later `][x]` a link, with any backtick in its label.
+const REFERENCE_DEFINITION =
+  /^((?:[ \t>]|[-+*][ \t]|\d{1,9}[.)][ \t])*)(?=\[(?:\\[\s\S]|[^\\\]])*\]:)/;
+
+/**
+ * Flattens model prose to one line and neutralizes mentions, images and HTML outside code spans.
+ * Nothing stays open at the end, so the text is also safe next to other text on the same line.
+ */
 export function sanitizeProse(text, max) {
   const flat = String(text ?? '')
     .slice(0, max)
@@ -621,8 +629,14 @@ export function sanitizeProse(text, max) {
   for (let match; (match = tokens.exec(flat)); ) {
     const token = match[0];
     const end = tokens.lastIndex;
-    if (token === '](') targetEnd = Math.max(targetEnd, linkTargetEnd(flat, end));
-    else if (/^\w/.test(token)) targetEnd = Math.max(targetEnd, blankAt(flat, end));
+    if (token === '](') {
+      const close = linkTargetEnd(flat, end);
+      if (close < 0) {
+        out += `${neutralize(flat.slice(from, match.index))}]\\(`;
+        from = end;
+      }
+      targetEnd = Math.max(targetEnd, close);
+    } else if (/^\w/.test(token)) targetEnd = Math.max(targetEnd, blankAt(flat, end));
     if (!token.startsWith('`')) continue;
     out += neutralize(flat.slice(from, match.index));
     from = end;
@@ -637,7 +651,8 @@ export function sanitizeProse(text, max) {
     out += from > end ? flat.slice(match.index, from) : token.replace(/`/g, '\\`');
     tokens.lastIndex = from;
   }
-  return (out + neutralize(flat.slice(from))).trim();
+  out = (out + neutralize(flat.slice(from))).trim().replace(REFERENCE_DEFINITION, '$1\\');
+  return /\\*$/.exec(out)[0].length % 2 ? `${out}\\` : out;
 }
 
 export function sha256(value) {

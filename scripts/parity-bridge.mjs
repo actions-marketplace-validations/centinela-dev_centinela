@@ -910,6 +910,12 @@ export function buildParityCases() {
       'a `x\r\r![a](u)` b \v`c`\f www.e.test/\f` ![b](u) `\0\u0085',
       '&#64;x &#X40;x &commat;x @&#111;x &bad &#; R&D `&amp;`',
       'See [d](https://e.test/a) (or `npm i @s/p`), [e](u "t") `<b>` and [f](g(h) \'`\') `<i>`',
+      '&lt;b> &#39;q&#39; &fjlig; &#0000064;x &#99999999999;x &#x1F6E1; [q](/?a=1&amp;b=2)',
+      'a\u00a0\nb \x01\n\u00a0c \u2003\r\nd',
+      '[l](/u "',
+      '[l](/u "a\\" b") and [m]( /u (t) ) and [n](a b',
+      '> - [`]: /u "`"',
+      'tail \\\\\\',
       '\uFEFF\u0085 text \u2028`![a](u)`\u0085',
     ].map(text => ({
       name: `sanitize_prose: ${JSON.stringify(text.slice(0, 40))}`,

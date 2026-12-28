@@ -2049,17 +2049,6 @@ pub async fn ask_claude(
     }
 }
 
-fn clean_text(text: &str, max: usize) -> String {
-    let clipped: String = text.chars().take(max).collect();
-    let collapsed = clipped
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ");
-    sanitize_prose(&collapsed, max).trim().to_owned()
-}
-
 fn code_ref(f: &AiFinding) -> String {
     if f.line > 0 {
         inline_code(&format!("{}:{}", f.file, f.line), usize::MAX)
@@ -2150,7 +2139,7 @@ pub fn valid_linked_issues(result: &Value, linked_issues: &[Value]) -> Vec<Linke
         out.push(LinkedIssueAssessment {
             number,
             status: status.to_owned(),
-            note: clean_text(item.get("note").and_then(Value::as_str).unwrap_or(""), 220),
+            note: sanitize_prose(item.get("note").and_then(Value::as_str).unwrap_or(""), 220),
         });
     }
     out
@@ -2280,10 +2269,10 @@ pub fn inline_comment(f: &AiFinding, language: &str, with_suggestion: bool) -> S
         format!(
             "**{}**{sev_tag} · {}",
             category_label(&f.category, language),
-            clean_text(&f.title, 140)
+            sanitize_prose(&f.title, 140)
         ),
         String::new(),
-        clean_text(&f.detail, 700),
+        sanitize_prose(&f.detail, 700),
     ];
     if with_suggestion && let Some(sugg) = suggestion_block(f) {
         parts.push(String::new());
@@ -2559,7 +2548,7 @@ pub fn render_ai_comment(input: &RenderAiCommentInput<'_>) -> String {
         if !summary.is_empty() {
             sections.push(BudgetSection {
                 key: "summary".to_owned(),
-                text: clean_text(summary, 1000),
+                text: sanitize_prose(summary, 1000),
                 optional: false,
                 keep_priority: 80,
             });
@@ -2623,12 +2612,12 @@ pub fn render_ai_comment(input: &RenderAiCommentInput<'_>) -> String {
                     "{} · {}: **{}**",
                     code_ref(f),
                     category_label(&f.category, input.language),
-                    clean_text(&f.title, 140)
+                    sanitize_prose(&f.title, 140)
                 );
                 if on_lines.contains(&finding_fingerprint(f)) {
                     lines.push(format!("- {label}"));
                 } else {
-                    lines.push(format!("- {label} {}", clean_text(&f.detail, 700)));
+                    lines.push(format!("- {label} {}", sanitize_prose(&f.detail, 700)));
                 }
             }
             sections.push(BudgetSection {
@@ -2651,12 +2640,12 @@ pub fn render_ai_comment(input: &RenderAiCommentInput<'_>) -> String {
                         "{} · {}: **{}**",
                         code_ref(f),
                         category_label(&f.category, input.language),
-                        clean_text(&f.title, 140)
+                        sanitize_prose(&f.title, 140)
                     );
                     if on_lines.contains(&finding_fingerprint(f)) {
                         format!("- {label}")
                     } else {
-                        format!("- {label} {}", clean_text(&f.detail, 700))
+                        format!("- {label} {}", sanitize_prose(&f.detail, 700))
                     }
                 })
                 .collect();

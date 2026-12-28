@@ -689,15 +689,15 @@ pub fn render_issue_ai_comment(
         });
         out.push(String::new());
         out.push(escape_prose(&result.contribution_brief, 1200));
-        if !result.relevant_files.is_empty() {
-            let files = result
-                .relevant_files
-                .iter()
-                .take(6)
-                .map(|f| inline_code(f, 200))
-                .filter(|f| !f.is_empty())
-                .collect::<Vec<_>>()
-                .join(", ");
+        let files = result
+            .relevant_files
+            .iter()
+            .take(6)
+            .map(|f| inline_code(f, usize::MAX))
+            .filter(|f| !f.is_empty())
+            .collect::<Vec<_>>()
+            .join(", ");
+        if !files.is_empty() {
             out.push(String::new());
             out.push(if es {
                 format!("Archivos clave: {files}")

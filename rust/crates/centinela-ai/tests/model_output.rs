@@ -281,20 +281,15 @@ fn provider_settings_ignore_variables_that_are_not_unicode() {
     assert!(status.success());
 }
 
-#[test]
-fn a_changed_file_name_stays_in_its_code_span() {
-    let file = "a.js\n\n![x](u) `@org`";
-    let rendered = render_ai_comment(&RenderAiCommentInput {
+fn review_comment(files: &[String], result: &Value) -> String {
+    render_ai_comment(&RenderAiCommentInput {
         head: "abcdef1",
         language: "en",
         model: "m",
         too_large: false,
         error: None,
-        result: Some(&json!({ "findings": [{
-            "file": file, "line": 3, "category": "memory", "severity": "suggestion",
-            "title": "t", "detail": "d"
-        }] })),
-        files: &[file.to_owned()],
+        result: Some(result),
+        files,
         blobs: None,
         run_timestamps: &[],
         tokens: 0,
@@ -307,9 +302,57 @@ fn a_changed_file_name_stays_in_its_code_span() {
         cost: None,
         cost_usd: None,
         show_cost: false,
-    });
+    })
+}
+
+#[test]
+fn a_changed_file_name_stays_in_its_code_span() {
+    let file = "a.js\n\n![x](u) `@org`";
+    let result = json!({ "findings": [{
+        "file": file, "line": 3, "category": "memory", "severity": "suggestion",
+        "title": "t", "detail": "d"
+    }] });
+    let rendered = review_comment(&[file.to_owned()], &result);
     assert!(
         rendered.contains("- ``a.js  ![x](u) `@org`:3`` "),
         "{rendered}"
     );
+}
+
+#[test]
+fn a_field_left_open_cannot_reach_the_next_one_and_whitespace_matches_node() {
+    for severity in ["maintainer", "suggestion"] {
+        let result = json!({ "summary": "a\u{a0}\nb \u{1}\nc", "findings": [{
+            "file": "a.ts", "line": 1, "category": "memory", "severity": severity,
+            "title": "[l](/u \"", "detail": "` \") ![x](u) @org <b> `"
+        }] });
+        let rendered = review_comment(&["a.ts".to_owned()], &result);
+        assert!(rendered.contains("\na\u{a0} b c\n"), "{rendered}");
+        assert!(
+            rendered.contains("**[l]\\(/u \"** ` \") ![x](u) @org <b> `\n"),
+            "{rendered}"
+        );
+    }
+}
+
+#[test]
+fn issue_comment_lists_whole_paths_and_no_empty_list() {
+    let comment = |files: Vec<String>| {
+        let issue = IssueTriageResult {
+            kind: "bug".to_owned(),
+            labels: Vec::new(),
+            duplicate_of: None,
+            fixed_by_pr: None,
+            close_if_fixed: false,
+            needs_clarification: false,
+            questions: Vec::new(),
+            relevant_files: files,
+            contribution_brief: "c".to_owned(),
+            summary: "s".to_owned(),
+        };
+        render_issue_ai_comment("t", "b", &issue, false, "en", "usted")
+    };
+    let long = format!("{}file.js", "d/".repeat(150));
+    assert!(comment(vec![long.clone()]).contains(&format!("Key files: `{long}`\n")));
+    assert!(!comment(vec![" ".to_owned(), "\n".to_owned()]).contains("Key files"));
 }

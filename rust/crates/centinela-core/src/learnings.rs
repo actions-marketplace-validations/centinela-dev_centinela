@@ -6,7 +6,7 @@ use crate::glob::{GlobMatcher, escape_glob};
 use crate::hash::sha256_hex;
 use crate::regex_risk::regex_risk;
 use crate::time_util::parse_iso8601_ms;
-use regex::Regex;
+use regex::{Captures, Regex};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -764,14 +764,29 @@ fn neutralize(text: &str) -> String {
     static REFERENCE_RE: OnceLock<Regex> = OnceLock::new();
     static MENTION_RE: OnceLock<Regex> = OnceLock::new();
     static IMAGE_RE: OnceLock<Regex> = OnceLock::new();
-    // GitHub decodes character references before it links mentions.
-    let reference_re = REFERENCE_RE.get_or_init(|| {
-        Regex::new(r"&((?:#[0-9]+|#[xX][0-9A-Fa-f]+|[A-Za-z][0-9A-Za-z]*);)").unwrap()
-    });
+    // GitHub decodes character references before it links mentions, so none may give `@` or a letter.
+    let reference_re = REFERENCE_RE
+        .get_or_init(|| Regex::new(r"(?i-u)&(#[0-9]+|#x[0-9a-f]+|commat|fjlig);").unwrap());
     let mention_re = MENTION_RE.get_or_init(|| Regex::new(r"@([0-9A-Za-z_])").unwrap());
     // The whole run of `!`: removing only one would turn `!![` into a live image.
     let image_re = IMAGE_RE.get_or_init(|| Regex::new(r"!+\[").unwrap());
-    let references = reference_re.replace_all(text, "&amp;$1");
+    let references = reference_re.replace_all(text, |found: &Captures<'_>| {
+        let name = &found[1];
+        let code = match name.strip_prefix('#') {
+            Some(hex) if hex.starts_with(['x', 'X']) => u32::from_str_radix(&hex[1..], 16),
+            Some(decimal) => decimal.parse(),
+            None => Ok(64),
+        };
+        let mention = code
+            .ok()
+            .and_then(char::from_u32)
+            .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == '@');
+        if mention {
+            format!("&amp;{name};")
+        } else {
+            found[0].to_owned()
+        }
+    });
     let mentions = mention_re.replace_all(&references, "@\u{200b}$1");
     image_re.replace_all(&mentions, "[").replace('<', "&lt;")
 }
@@ -785,8 +800,8 @@ fn blank_at(text: &str, from: usize) -> usize {
         .map_or(text.len(), |at| from + at)
 }
 
-/// Where a link target that starts after `](` ends, title included.
-fn link_target_end(text: &str, start: usize) -> usize {
+/// Where a link target that starts after `](` closes, title included, or `None` when it stays open.
+fn link_target_end(text: &str, start: usize) -> Option<usize> {
     let bytes = text.as_bytes();
     let skip_blanks = |mut from: usize| {
         while matches!(bytes.get(from), Some(b' ' | b'\t')) {
@@ -801,36 +816,35 @@ fn link_target_end(text: &str, start: usize) -> usize {
         match bytes[i] {
             b'\\' if i + 1 < blank => i += 1,
             b'(' => depth += 1,
-            b')' if depth == 0 => return i + 1,
+            b')' if depth == 0 => return Some(i + 1),
             b')' => depth -= 1,
             _ => {}
         }
         i += 1;
     }
     i = skip_blanks(blank);
-    let quote = match bytes.get(i) {
-        Some(b'(') => b')',
-        Some(&q @ (b'"' | b'\'')) => q,
-        _ => return i,
+    let quote = match bytes.get(i)? {
+        b'(' => ')',
+        b'"' => '"',
+        b'\'' => '\'',
+        _ => return None,
     };
-    let mut end = i;
-    for at in i + 1..bytes.len() {
-        if bytes[at] == quote {
-            end = at + 1;
-            if bytes[at - 1] != b'\\' {
-                break;
-            }
-        }
+    let close = i + 1 + text[i + 1..].find(quote)?;
+    if bytes[close - 1] == b'\\' {
+        return None;
     }
-    end
+    let end = skip_blanks(close + 1);
+    (bytes.get(end) == Some(&b')')).then_some(end + 1)
 }
 
 /// Flattens prose to one line and neutralizes mentions, images and HTML outside code spans.
+/// Nothing stays open at the end, so the text is also safe next to other text on the same line.
 pub fn sanitize_prose(text: &str, max: usize) -> String {
     static CTRL_RE: OnceLock<Regex> = OnceLock::new();
     static NL_WS: OnceLock<Regex> = OnceLock::new();
     static TOKEN_RE: OnceLock<Regex> = OnceLock::new();
     static TICKS_RE: OnceLock<Regex> = OnceLock::new();
+    static DEFINITION_RE: OnceLock<Regex> = OnceLock::new();
     let ctrl_re = CTRL_RE.get_or_init(|| Regex::new(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]").unwrap());
     let nl_ws = NL_WS.get_or_init(|| Regex::new(r"[ \t]*[\r\n][ \t\r\n]*").unwrap());
     let token_re = TOKEN_RE
@@ -848,7 +862,13 @@ pub fn sanitize_prose(text: &str, max: usize) -> String {
         let (token, end) = (found.as_str(), found.end());
         scan = end;
         if token == "](" {
-            target_end = target_end.max(link_target_end(&flat, end));
+            if let Some(close) = link_target_end(&flat, end) {
+                target_end = target_end.max(close);
+            } else {
+                out.push_str(&neutralize(&flat[from..found.start()]));
+                out.push_str(r"]\(");
+                from = end;
+            }
         } else if token.starts_with(|c: char| c.is_ascii_alphabetic()) {
             target_end = target_end.max(blank_at(&flat, end));
         }
@@ -873,7 +893,19 @@ pub fn sanitize_prose(text: &str, max: usize) -> String {
         from = scan;
     }
     out.push_str(&neutralize(&flat[from..]));
-    js_trim(&out).to_owned()
+    let mut out = js_trim(&out).to_owned();
+    // A definition such as `[x]: url` can make a later `][x]` a link, with any backtick in its label.
+    let definition_re = DEFINITION_RE.get_or_init(|| {
+        Regex::new(r"^((?:[ \t>]|[-+*][ \t]|[0-9]{1,9}[.)][ \t])*)\[(?:\\(?s:.)|[^\\\]])*\]:")
+            .unwrap()
+    });
+    if let Some(prefix) = definition_re.captures(&out).map(|found| found[1].len()) {
+        out.insert(prefix, '\\');
+    }
+    if out.bytes().rev().take_while(|&b| b == b'\\').count() % 2 == 1 {
+        out.push('\\');
+    }
+    out
 }
 
 /// Escapes model prose for a comment, code spans included, and keeps its line breaks.
@@ -2294,9 +2326,31 @@ mod tests {
             "See [docs](https://e.test/a_(b)) 'or `<b>`' and \"`@x`\".",
             "See [docs](https://e.test/a \"the title\") `<b>` and https://e.test/b (`@x`).",
             "R&D, a && b, `&lt;` and /?a=1&b=2.",
+            "See [q](https://e.test/?a=1&amp;b=2), &lt;b> and arr[0].",
         ] {
             assert_eq!(sanitize_prose(text, 400), text);
         }
+    }
+
+    #[test]
+    fn sanitize_prose_leaves_nothing_open_for_the_next_field() {
+        for (text, expected) in [
+            ("[l](/u \"", "[l]\\(/u \""),
+            ("[l](/u 'a\\' b", "[l]\\(/u 'a\\' b"),
+            ("[l](", "[l]\\("),
+            ("> [`]: /u \"`\"", "> \\[`]: /u \"`\""),
+            ("tail \\", "tail \\\\"),
+        ] {
+            assert_eq!(sanitize_prose(text, 400), expected);
+        }
+        let plan = json!({ "regressions": [{
+            "kind": "hotfix", "fixPr": { "number": 2, "title": "[l](/u \"" }, "paths": ["\") ![x](u) .js"]
+        }] });
+        let body = render_learning_pr_body(&plan, "o/r", "en", "usted");
+        assert!(
+            body.contains("PR #2: [l]\\(/u \" · paths: `\") ![x](u) .js`"),
+            "{body}"
+        );
     }
 
     #[test]

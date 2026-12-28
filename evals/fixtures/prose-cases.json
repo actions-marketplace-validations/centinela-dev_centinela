@@ -34,13 +34,13 @@
     }
   },
   {
-    "id": "prose-character-references-escaped",
+    "id": "prose-character-references-that-form-a-mention-escaped",
     "kind": "prose",
-    "text": "&#64;org &#x40;org &commat;org @&#111;rg `&lt;`",
+    "text": "&#64;org &#x40;org &commat;org @&#111;rg &lt;b> &amp; [q](https://e.test/?a=1&amp;b=2) `&amp; &#39;`",
     "expect": {
       "mustFind": [
-        "line:&amp;#64;org &amp;#x40;org &amp;commat;org @&amp;#111;rg `&lt;`",
-        "comment:&amp;#64;org &amp;#x40;org &amp;commat;org @&amp;#111;rg `&amp;lt;`"
+        "line:&amp;#64;org &amp;#x40;org &amp;commat;org @&amp;#111;rg &lt;b> &amp; [q](https://e.test/?a=1&amp;b=2) `&amp; &#39;`",
+        "comment:&amp;#64;org &amp;#x40;org &amp;commat;org @&amp;#111;rg &lt;b> &amp; [q](https://e.test/?a=1&amp;b=2) `&amp; &#39;`"
       ]
     }
   },
@@ -61,6 +61,26 @@
     "expect": {
       "mustFind": [
         "code:`` a.js  ![x](u) `@org` ``"
+      ]
+    }
+  },
+  {
+    "id": "prose-open-link-target-escaped",
+    "kind": "prose",
+    "text": "See [l](/u \"",
+    "expect": {
+      "mustFind": [
+        "line:See [l]\\(/u \""
+      ]
+    }
+  },
+  {
+    "id": "prose-reference-definition-escaped",
+    "kind": "prose",
+    "text": "[x]: /u \"t\"",
+    "expect": {
+      "mustFind": [
+        "line:\\[x]: /u \"t\""
       ]
     }
   }
