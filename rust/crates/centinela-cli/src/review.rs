@@ -710,14 +710,21 @@ pub fn review_local_repo_with_ai(
                     "",
                     &effective,
                 )
-                .await
-                .map_err(|e| format!("centinela review --ai: {e}"))?;
-                if let Some(err) = audit.error {
-                    eprintln!(
-                        "centinela review --ai: verifier answer was unusable ({err}), keeping every finding"
-                    );
+                .await;
+                match audit {
+                    // The review is already paid for: keep it.
+                    Err(err) => eprintln!(
+                        "centinela review --ai: verifier failed, keeping every finding: {err}"
+                    ),
+                    Ok(audit) => {
+                        if let Some(err) = audit.error {
+                            eprintln!(
+                                "centinela review --ai: verifier answer was unusable ({err}), keeping every finding"
+                            );
+                        }
+                        verified = audit.findings;
+                    }
                 }
-                verified = audit.findings;
             }
             Ok(verified)
         })?;

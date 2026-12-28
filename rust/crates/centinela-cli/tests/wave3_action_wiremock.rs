@@ -123,25 +123,28 @@ async fn native_review_ai_runs_against_wiremock_provider_and_verifier() {
     .unwrap();
     run_git(&["add", "src/app.js"]);
 
-    let out = Command::new(bin_path())
-        .args([
-            "review",
-            "--ai",
-            "--staged",
-            "--format",
-            "json",
-            "--dir",
-            dir.to_str().unwrap(),
-        ])
-        .env("CENTINELA_ENGINE", "rust")
-        .env("CENTINELA_AI_PROVIDER", "openai")
-        .env("OPENAI_API_KEY", "test-oai-key")
-        .env("OPENAI_BASE_URL", ai_srv.uri())
-        .env_remove("ANTHROPIC_API_KEY")
-        .env_remove("GEMINI_API_KEY")
-        .env_remove("GITHUB_MODELS_TOKEN")
-        .output()
-        .expect("run review --ai");
+    let review = |ai_url: String| {
+        Command::new(bin_path())
+            .args([
+                "review",
+                "--ai",
+                "--staged",
+                "--format",
+                "json",
+                "--dir",
+                dir.to_str().unwrap(),
+            ])
+            .env("CENTINELA_ENGINE", "rust")
+            .env("CENTINELA_AI_PROVIDER", "openai")
+            .env("OPENAI_API_KEY", "test-oai-key")
+            .env("OPENAI_BASE_URL", ai_url)
+            .env_remove("ANTHROPIC_API_KEY")
+            .env_remove("GEMINI_API_KEY")
+            .env_remove("GITHUB_MODELS_TOKEN")
+            .output()
+            .expect("run review --ai")
+    };
+    let out = review(ai_srv.uri());
     assert!(
         out.status.success(),
         "stderr={}",
@@ -152,6 +155,29 @@ async fn native_review_ai_runs_against_wiremock_provider_and_verifier() {
     assert_eq!(ai_findings.len(), 1);
     assert_eq!(ai_findings[0]["title"], "Unchecked division by zero");
     assert_eq!(ai_findings[0]["source"], "ai");
+
+    // A verifier that errors keeps the review already paid for.
+    let failing = MockServer::start().await;
+    let finding = json!({
+        "file": "src/app.js", "startLine": 0, "line": 2, "category": "correctness",
+        "severity": "maintainer", "title": "Kept", "detail": "Still shown.", "suggestion": ""
+    });
+    let answer = json!({ "summary": "One bug.", "findings": [finding] }).to_string();
+    Mock::given(method("POST"))
+        .respond_with(SeqResponder::new(
+            vec![ResponseTemplate::new(200).set_body_json(json!({
+                "choices": [{ "finish_reason": "stop", "message": { "content": answer } }]
+            }))],
+            ResponseTemplate::new(500),
+        ))
+        .mount(&failing)
+        .await;
+    let out = review(failing.uri());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    assert!(stderr.contains("verifier failed, keeping every finding"), "{stderr}");
+    let parsed: Value = serde_json::from_slice(&out.stdout).expect("valid JSON review output");
+    assert_eq!(parsed["aiFindings"][0]["title"], "Kept");
 
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -202,7 +202,7 @@ async fn responses_request_and_answer_follow_the_documented_shapes() {
             "store": false,
             "instructions": "Be brief.",
             "input": [{ "role": "user", "content": "review this" }],
-            "max_output_tokens": 64_000,
+            "max_output_tokens": 32_000,
             "reasoning": { "effort": "max" },
             "tools": [{
                 "type": "function",
@@ -340,10 +340,21 @@ async fn failed_responses_http_errors_and_timeouts_are_errors() {
     let (_srv, client) = openai_answering(ResponseTemplate::new(200).set_body_json(json!({
         "status": "failed",
         "error": { "code": "server_error", "message": "try later" },
-        "output": []
+        "output": [],
+        "usage": {
+            "input_tokens": 100, "input_tokens_details": { "cached_tokens": 40 }, "output_tokens": 7
+        }
     })))
     .await;
-    let err = client.create(&ask("x")).await.unwrap_err().to_string();
+    let err = client.create(&ask("x")).await.unwrap_err();
+    let usage = err.usage().unwrap();
+    assert_eq!((usage.input_tokens, usage.cache_read_input_tokens, usage.output_tokens), (60, 40, 7));
+    let (pr, config) = (pr(), resolve_config(&json!({})).unwrap());
+    let gh = GitHubClient::with_base_url("t", "o/r", "centinela", "http://localhost:1").unwrap();
+    let explored =
+        explore_context(&client, &prompt(&pr, &config), &gh, &pr, &[], &config, "deep").await;
+    assert_eq!(explored.usages.as_slice(), std::slice::from_ref(usage));
+    let err = err.to_string();
     assert!(err.contains("failed") && err.contains("server_error: try later"), "{err}");
 
     let (_srv, client) =
@@ -567,8 +578,8 @@ async fn older_models_and_compatible_servers_keep_the_lower_limits() {
         .mount(&srv)
         .await;
     for (model, responses_api, limit) in [
-        ("gpt-6.2-sol", true, 64_000),
-        ("gpt-5.6-terra", true, 64_000),
+        ("gpt-6.2-sol", true, 32_000),
+        ("gpt-5.6-terra", true, 32_000),
         ("gpt-5.5", true, 16_384),
         ("gpt-5-2025-08-07", true, 16_384),
         ("gpt-4.1", true, 16_384),
@@ -583,7 +594,7 @@ async fn older_models_and_compatible_servers_keep_the_lower_limits() {
         let sent = bodies(&srv).await.pop().unwrap();
         let field = if responses_api { "max_output_tokens" } else { "max_completion_tokens" };
         assert_eq!(sent[field], limit, "{model}");
-        assert_eq!(sent.get("reasoning").is_some(), limit == 64_000, "{model}");
+        assert_eq!(sent.get("reasoning").is_some(), limit == 32_000, "{model}");
         if !responses_api {
             assert_eq!(resp.usage.input_tokens, 20);
             assert_eq!(resp.usage.cache_read_input_tokens, 30);
@@ -610,7 +621,7 @@ fn the_worst_case_estimate_covers_cache_writes_and_reasoning() {
     };
     // Input at 1.25x the $2 rate, plus the $10 output rate over the limit really sent.
     let review = json!({ "verify": false });
-    assert!((estimate(review.clone(), true) - (0.25 + 0.64)).abs() < 1e-9);
+    assert!((estimate(review.clone(), true) - (0.25 + 0.32)).abs() < 1e-9);
     assert!((estimate(review, false) - (0.25 + 0.16384)).abs() < 1e-9);
     // gpt-4.1 writes no billed cache: $2.50 in, $10 out.
     let older = json!({ "verify": false, "model": "gpt-4.1" });

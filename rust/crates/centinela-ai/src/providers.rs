@@ -21,7 +21,8 @@ const OAUTH_BETA: &str = "oauth-2025-04-20";
 
 /// What OpenAI recommends reserving for a reasoning model, whose reasoning counts as output.
 const REASONING_MIN_OUTPUT_TOKENS: usize = 25_000;
-const REASONING_MAX_OUTPUT_TOKENS: usize = 128_000;
+/// About what a model writes within `REQUEST_TIMEOUT_SECS`, since answers are not streamed.
+const REASONING_MAX_OUTPUT_TOKENS: usize = 32_000;
 /// Synthetic id prefix for Gemini tool calls that arrive without one.
 const GEMINI_CALL_PREFIX: &str = "gemini-call-";
 /// Content block holding a Responses turn's raw output items, replayed verbatim on the next call.
@@ -43,6 +44,19 @@ pub enum AiError {
     Decode(String),
     #[error("centinela: Anthropic stream error: {0}")]
     Stream(String),
+    /// The provider gave up on a call it still reports usage for.
+    #[error("{message}")]
+    Failed { message: String, usage: TokenUsage },
+}
+
+impl AiError {
+    /// What the failed call cost, when the provider said so.
+    pub fn usage(&self) -> Option<&TokenUsage> {
+        match self {
+            Self::Failed { usage, .. } => Some(usage),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -821,14 +835,30 @@ fn responses_input(messages: &[Value]) -> Vec<Value> {
     input
 }
 
+fn responses_usage(data: &Value) -> TokenUsage {
+    let tokens = |path: &str| data.pointer(path).and_then(Value::as_u64).unwrap_or(0);
+    let cached = tokens("/usage/input_tokens_details/cached_tokens");
+    let written = tokens("/usage/input_tokens_details/cache_write_tokens");
+    TokenUsage {
+        // `input_tokens` counts cache reads and writes too.
+        input_tokens: tokens("/usage/input_tokens").saturating_sub(cached + written),
+        output_tokens: tokens("/usage/output_tokens"),
+        cache_read_input_tokens: cached,
+        cache_creation_input_tokens: written,
+    }
+}
+
 fn parse_openai_responses(data: &Value, requested_model: &str) -> Result<ModelResponse, AiError> {
     let status = data.get("status").and_then(Value::as_str).unwrap_or("");
     if !matches!(status, "completed" | "incomplete") {
         let code = data.pointer("/error/code").and_then(Value::as_str).unwrap_or("no code");
         let message = data.pointer("/error/message").and_then(Value::as_str).unwrap_or("no message");
-        return Err(AiError::Api(format!(
-            "centinela: openai response ended with status \"{status}\": {code}: {message}"
-        )));
+        return Err(AiError::Failed {
+            message: format!(
+                "centinela: openai response ended with status \"{status}\": {code}: {message}"
+            ),
+            usage: responses_usage(data),
+        });
     }
 
     let items = data
@@ -895,9 +925,6 @@ fn parse_openai_responses(data: &Value, requested_model: &str) -> Result<ModelRe
         content.push(json!({ "type": OPENAI_ITEMS, "items": items }));
     }
 
-    let tokens = |path: &str| data.pointer(path).and_then(Value::as_u64).unwrap_or(0);
-    let cached = tokens("/usage/input_tokens_details/cached_tokens");
-    let written = tokens("/usage/input_tokens_details/cache_write_tokens");
     Ok(ModelResponse {
         model: data
             .get("model")
@@ -906,13 +933,7 @@ fn parse_openai_responses(data: &Value, requested_model: &str) -> Result<ModelRe
             .to_owned(),
         stop_reason: stop_reason.to_owned(),
         content,
-        usage: TokenUsage {
-            // `input_tokens` counts cache reads and writes too.
-            input_tokens: tokens("/usage/input_tokens").saturating_sub(cached + written),
-            output_tokens: tokens("/usage/output_tokens"),
-            cache_read_input_tokens: cached,
-            cache_creation_input_tokens: written,
-        },
+        usage: responses_usage(data),
     })
 }
 

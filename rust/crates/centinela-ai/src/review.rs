@@ -1574,6 +1574,7 @@ pub async fn explore_context(
             Ok(resp) => resp,
             Err(err) => {
                 summary.clear();
+                usages.extend(err.usage().cloned());
                 error = Some(err.to_string());
                 break;
             }
@@ -2488,37 +2489,48 @@ pub struct RenderAiCommentInput<'a> {
     pub show_cost: bool,
 }
 
-pub fn render_ai_comment(input: &RenderAiCommentInput<'_>) -> String {
-    let is_es = input.language == "es";
-    let is_tu = is_es && input.formality == "tu";
-    let short_sha: String = input.head.chars().take(7).collect();
-
-    let mut header_lines = vec![ai_marker(input.head)];
-    let recent_runs: Vec<String> = input
-        .run_timestamps
+fn ledger_lines(run_timestamps: &[i64], cost: Option<&AiCost>) -> Vec<String> {
+    let mut lines = Vec::new();
+    let runs: Vec<i64> = run_timestamps.iter().copied().filter(|&ts| ts > 0).collect();
+    let recent: Vec<String> = runs[runs.len().saturating_sub(MAX_RUN_TIMESTAMPS)..]
         .iter()
-        .copied()
-        .filter(|&ts| ts > 0)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .take(MAX_RUN_TIMESTAMPS)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .map(|n| n.to_string())
+        .map(ToString::to_string)
         .collect();
-    if !recent_runs.is_empty() {
-        header_lines.push(format!("{AI_RUNS_MARKER}{} -->", recent_runs.join(",")));
+    if !recent.is_empty() {
+        lines.push(format!("{AI_RUNS_MARKER}{} -->", recent.join(",")));
     }
-    if let Some(cost) = input.cost {
-        header_lines.push(format!(
+    if let Some(cost) = cost {
+        lines.push(format!(
             "{AI_COSTS_MARKER}{}:{:.6}{} -->",
             cost.month,
             cost.usd,
             if cost.partial { "+" } else { "" }
         ));
     }
+    lines
+}
+
+/// Replaces the run and cost lines of an AI comment and keeps the review it holds.
+pub fn with_ai_ledger(body: &str, run_timestamps: &[i64], cost: Option<&AiCost>) -> String {
+    let (marker, mut rest) = body.split_once('\n').unwrap_or((body, ""));
+    while let Some((line, tail)) = rest.split_once('\n')
+        && (line.starts_with(AI_RUNS_MARKER) || line.starts_with(AI_COSTS_MARKER))
+    {
+        rest = tail;
+    }
+    let mut lines = vec![marker.trim_end().to_owned()];
+    lines.extend(ledger_lines(run_timestamps, cost));
+    lines.push(rest.to_owned());
+    lines.join("\n")
+}
+
+pub fn render_ai_comment(input: &RenderAiCommentInput<'_>) -> String {
+    let is_es = input.language == "es";
+    let is_tu = is_es && input.formality == "tu";
+    let short_sha: String = input.head.chars().take(7).collect();
+
+    let mut header_lines = vec![ai_marker(input.head)];
+    header_lines.extend(ledger_lines(input.run_timestamps, input.cost));
     if let Some(blobs) = input.blobs {
         header_lines.push(format!("{AI_BLOBS_MARKER}{blobs} -->"));
     }
@@ -2567,6 +2579,12 @@ pub fn render_ai_comment(input: &RenderAiCommentInput<'_>) -> String {
             (true, false, "truncated") => {
                 "La revisión se quedó sin espacio antes de terminar. Inténtelo de nuevo después de dividir la pull request."
             }
+            (true, true, "failed") => {
+                "La llamada al proveedor de IA falló antes de terminar la revisión. Pídela de nuevo con `/centinela review --again`."
+            }
+            (true, false, "failed") => {
+                "La llamada al proveedor de IA falló antes de terminar la revisión. Pídala de nuevo con `/centinela review --again`."
+            }
             (true, true, _) => {
                 "La revisión volvió con un formato inesperado. Pídela de nuevo con `/centinela review --again`."
             }
@@ -2578,6 +2596,9 @@ pub fn render_ai_comment(input: &RenderAiCommentInput<'_>) -> String {
             }
             (false, _, "truncated") => {
                 "The review ran out of room before finishing. Try again after splitting the pull request."
+            }
+            (false, _, "failed") => {
+                "The call to the AI provider failed before the review finished. Ask again with `/centinela review --again`."
             }
             (false, _, _) => {
                 "The review came back in an unexpected shape. Ask again with `/centinela review --again`."

@@ -5,9 +5,9 @@ use crate::external_tools::{ast_grep_targets, find_ast_grep_findings, find_typos
 use crate::process::unicode_env;
 use crate::rule_sources;
 use centinela_ai::budget::{
-    AI_MANUAL_MARKER, AI_MARKER, EstimateReviewCostInput, add_ai_cost, apply_review_cost_cap,
-    check_auto_review_quota, estimate_max_review_cost_usd, format_usage_telemetry, read_ai_cost,
-    sum_monthly_cost_usd,
+    AI_MANUAL_MARKER, AI_MARKER, AiCost, EstimateReviewCostInput, add_ai_cost,
+    apply_review_cost_cap, check_auto_review_quota, estimate_max_review_cost_usd,
+    format_usage_telemetry, read_ai_cost, sum_monthly_cost_usd,
 };
 use centinela_ai::conversation::{
     answer_thread, count_bot_replies, filter_threads_for_delta, is_awaiting_maintainer,
@@ -23,12 +23,13 @@ use centinela_ai::providers::{
     invalid_provider_setting, resolve_provider, retired_provider_setting,
 };
 use centinela_ai::review::{
-    BuildPromptInput, BuiltPrompt, PrContext, RenderAiCommentInput, ask_claude, build_prompt,
-    count_prompt_tokens, explore_context, finding_fingerprint, load_file_contents,
+    BuildPromptInput, BuiltPrompt, PrContext, RenderAiCommentInput, ai_marker, ask_claude,
+    build_prompt, count_prompt_tokens, explore_context, finding_fingerprint, load_file_contents,
     load_project_rules, load_related_files, plan_inline, posted_fingerprints, read_ai_blobs,
     read_ai_findings, read_ai_head, read_ai_run_timestamps, render_ai_comment, review_body,
     review_comment_payload, select_incremental_files, select_review_tier, serialize_blob_map,
     serialize_findings, tier_model, valid_findings, verifier_model, verify_findings,
+    with_ai_ledger,
 };
 use centinela_core::checks::{
     DependencyInfo, GlossaryEntry, LocaleGap, PrCommit, PrFile, PrTotals, PullRequestCheckInput,
@@ -2341,6 +2342,27 @@ fn record_usage(
     log(line);
 }
 
+/// The run timestamps and monthly cost an AI comment must carry after this run, and its own cost.
+fn review_ledger(
+    existing_body: Option<&str>,
+    calls: &[ModelCallUsage],
+    counted: bool,
+    now_ms: i64,
+) -> (Vec<i64>, Option<AiCost>, Option<f64>) {
+    let mut runs = existing_body.map(read_ai_run_timestamps).unwrap_or_default();
+    if counted {
+        runs.push(now_ms);
+    }
+    let run_usd = summarize_usage(calls, now_ms).and_then(|u| u.usd);
+    let previous = existing_body.and_then(read_ai_cost);
+    let cost = if calls.is_empty() {
+        previous
+    } else {
+        Some(add_ai_cost(previous.as_ref(), now_ms, run_usd))
+    };
+    (runs, cost, run_usd)
+}
+
 /// Best-effort: a missing or read-only summary file never fails the run.
 fn append_step_summary(env: &HashMap<String, String>, text: &str) {
     if let Some(path) = env.get("GITHUB_STEP_SUMMARY").filter(|p| !p.is_empty())
@@ -2632,7 +2654,8 @@ pub async fn run_ai_review(
         )
         .await;
         if let Some(err) = &explored.error {
-            log(format!("explorer stopped early, reviewing with the context it left: {err}"));
+            let left = if explored.context.is_empty() { "without its" } else { "with partial" };
+            log(format!("explorer stopped early, reviewing {left} context: {err}"));
         }
         let exp_model = tier_model(config, model.provider(), "fast");
         for u in &explored.usages {
@@ -2682,9 +2705,62 @@ pub async fn run_ai_review(
     let mut review_error: Option<String> = None;
     let mut used_model = tier_model(config, model.provider(), &effective_tier);
     if !prompt.too_large {
-        let ask = ask_claude(model, &prompt, config, &effective_tier)
-            .await
-            .map_err(|e| e.to_string())?;
+        let ask = match ask_claude(model, &prompt, config, &effective_tier).await {
+            Ok(ask) => ask,
+            Err(err) => {
+                if let Some(usage) = err.usage() {
+                    record_usage(
+                        options,
+                        &mut model_calls,
+                        "review",
+                        &used_model,
+                        model.provider(),
+                        usage,
+                        log,
+                    );
+                }
+                // The caps read this comment, so what was already paid must reach it.
+                if !model_calls.is_empty() {
+                    let (runs, cost, run_cost_usd) =
+                        review_ledger(existing_body, &model_calls, automatic, now_epoch_ms());
+                    let body = existing_body.map_or_else(
+                        || {
+                            let failed = render_ai_comment(&RenderAiCommentInput {
+                                head: head_sha,
+                                language,
+                                model: &used_model,
+                                too_large: false,
+                                error: Some("failed"),
+                                result: None,
+                                files: &[],
+                                blobs: None,
+                                run_timestamps: &runs,
+                                tokens: prompt.tokens,
+                                inline: &[],
+                                findings_marker: None,
+                                formality: config
+                                    .pointer("/language/formality")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("usted"),
+                                profile: "chill",
+                                linked_issues: &[],
+                                show_agent_prompt: false,
+                                cost: cost.as_ref(),
+                                cost_usd: run_cost_usd,
+                                show_cost: false,
+                            });
+                            // Without a head the next run still reviews this commit.
+                            failed.replacen(&ai_marker(head_sha), &ai_marker(""), 1)
+                        },
+                        |body| with_ai_ledger(body, &runs, cost.as_ref()),
+                    );
+                    if let Err(e) = client.upsert_comment(number, existing_id, &body).await {
+                        log(format!("could not record what the failed review cost: {e}"));
+                    }
+                }
+                return Err(err.to_string());
+            }
+        };
         used_model = ask.model;
         record_usage(
             options,
@@ -2716,7 +2792,20 @@ pub async fn run_ai_review(
             .await;
             match audit {
                 // The review is already paid for: keep it and its cost.
-                Err(err) => log(format!("verifier failed, keeping every finding: {err}")),
+                Err(err) => {
+                    log(format!("verifier failed, keeping every finding: {err}"));
+                    if let Some(usage) = err.usage() {
+                        record_usage(
+                            options,
+                            &mut model_calls,
+                            "verify",
+                            &verifier_model(config, model.provider()),
+                            model.provider(),
+                            usage,
+                            log,
+                        );
+                    }
+                }
                 Ok(verified) => {
                     if let Some(err) = verified.error {
                         log(format!("verifier answer was unusable ({err}), keeping every finding"));
@@ -2827,17 +2916,9 @@ pub async fn run_ai_review(
             },
         )
     });
-    let mut run_timestamps = existing_body.map(read_ai_run_timestamps).unwrap_or_default();
-    if automatic && (review_result.is_some() || review_error.is_some()) {
-        run_timestamps.push(finished_at);
-    }
-    let run_cost_usd = summarize_usage(&model_calls, finished_at).and_then(|u| u.usd);
-    let prev_cost = existing_body.and_then(read_ai_cost);
-    let cost = if !model_calls.is_empty() {
-        Some(add_ai_cost(prev_cost.as_ref(), finished_at, run_cost_usd))
-    } else {
-        prev_cost
-    };
+    let counted = automatic && (review_result.is_some() || review_error.is_some());
+    let (run_timestamps, cost, run_cost_usd) =
+        review_ledger(existing_body, &model_calls, counted, finished_at);
 
     let unchanged_names: Vec<String> = unchanged_files.iter().map(|f| f.filename.clone()).collect();
     let carried = if delta.incremental && review_result.is_some() {
