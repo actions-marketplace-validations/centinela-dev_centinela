@@ -8,6 +8,9 @@ use crate::config::{parse_config_with_warn, parse_remote_ref, resolve_config_wit
 use crate::core::{
     Finding, added_lines, compare_findings, marker_for, parse_marker, sections,
 };
+use crate::diff::{parse_unified_diff, unquote_git_path};
+use crate::enrich::{changed_dependencies, pinned_version};
+use crate::event_policy::{policy_covers_workflow, workflow_events};
 use crate::glob::{Glob, escape_glob};
 use crate::hash::{review_key, rules_version, sha256_hex};
 use crate::hygiene::{
@@ -983,6 +986,32 @@ pub fn dispatch_core(req: &BridgeRequest) -> Option<BridgeResponse> {
             Ok(res) => Some(BridgeResponse::ok(res)),
             Err(err) => Some(BridgeResponse::err(err)),
         },
+        "workflow_events" => {
+            let text = req.input.get("text").and_then(Value::as_str).unwrap_or("");
+            Some(BridgeResponse::ok(json!(workflow_events(text))))
+        }
+        "policy_covers_workflow" => {
+            let policy = req.input.get("policy").cloned().unwrap_or(Value::Null);
+            let rel = req.input.get("rel").and_then(Value::as_str).unwrap_or("");
+            Some(BridgeResponse::ok(json!(policy_covers_workflow(&policy, rel))))
+        }
+        "unquote_git_path" => {
+            let raw = req.input.get("raw").and_then(Value::as_str).unwrap_or("");
+            Some(BridgeResponse::ok(json!(unquote_git_path(raw))))
+        }
+        "parse_unified_diff" => {
+            let diff = req.input.get("diff").and_then(Value::as_str).unwrap_or("");
+            Some(BridgeResponse::ok(json!(parse_unified_diff(diff))))
+        }
+        "changed_dependencies" => {
+            let base = req.input.get("base").filter(|v| !v.is_null());
+            let head = req.input.get("head").filter(|v| !v.is_null());
+            Some(BridgeResponse::ok(json!(changed_dependencies(base, head))))
+        }
+        "pinned_version" => {
+            let spec = req.input.get("spec").and_then(Value::as_str).unwrap_or("");
+            Some(BridgeResponse::ok(json!(pinned_version(spec))))
+        }
         _ => None,
     }
 }

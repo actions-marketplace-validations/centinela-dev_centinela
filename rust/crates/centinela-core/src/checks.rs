@@ -223,7 +223,7 @@ pub struct DependencyInfo {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct TypoInfo {
     pub file: String,
-    pub line: usize,
+    pub line: Option<usize>,
     pub typo: String,
     #[serde(default)]
     pub corrections: Vec<String>,
@@ -620,12 +620,11 @@ pub fn check_language(
         let mut params = Map::new();
         params.insert("typo".into(), json!(typo.typo));
         params.insert("corrections".into(), json!(typo.corrections));
-        results.push(
-            Finding::new("typo", "suggestion")
-                .with_params(params)
-                .with_file(&typo.file)
-                .with_line(typo.line),
-        );
+        let mut finding = Finding::new("typo", "suggestion")
+            .with_params(params)
+            .with_file(&typo.file);
+        finding.line = typo.line;
+        results.push(finding);
     }
 
     results
@@ -883,10 +882,15 @@ pub fn check_dependencies(dependencies: &[DependencyInfo], config: &Value) -> Ve
     results
 }
 
-fn compile_custom_rules(config: &Value, warn: &mut dyn FnMut(String)) -> Vec<PackRule> {
+/// Compiled custom rules, then the ones whose JS-only regex syntax this engine cannot run.
+fn compile_custom_rules(
+    config: &Value,
+    warn: &mut dyn FnMut(String),
+) -> (Vec<PackRule>, Vec<PackRule>) {
     let mut out = Vec::new();
+    let mut unsupported = Vec::new();
     let Some(arr) = config.pointer("/rules/custom").and_then(Value::as_array) else {
-        return out;
+        return (out, unsupported);
     };
     for (idx, rule) in arr.iter().enumerate() {
         let Some(obj) = rule.as_object() else {
@@ -907,6 +911,7 @@ fn compile_custom_rules(config: &Value, warn: &mut dyn FnMut(String)) -> Vec<Pac
         });
         let exclude = string_vec(obj.get("exclude"));
         let flags = obj.get("flags").and_then(Value::as_str).unwrap_or("");
+        let mut supported = true;
         let pattern = match obj.get("pattern").and_then(Value::as_str).filter(|s| !s.is_empty()) {
             None => RuleMatcher::None,
             Some(pat) => match compile_js_regex(pat, flags) {
@@ -915,7 +920,8 @@ fn compile_custom_rules(config: &Value, warn: &mut dyn FnMut(String)) -> Vec<Pac
                     warn(format!(
                         "centinela: warning: rules.custom[{idx}].pattern is not supported by the Rust engine: {err}"
                     ));
-                    continue;
+                    supported = false;
+                    RuleMatcher::None
                 }
             },
         };
@@ -927,11 +933,17 @@ fn compile_custom_rules(config: &Value, warn: &mut dyn FnMut(String)) -> Vec<Pac
                     warn(format!(
                         "centinela: warning: rules.custom[{idx}].unless is not supported by the Rust engine: {err}"
                     ));
-                    continue;
+                    supported = false;
+                    None
                 }
             },
         };
-        out.push(PackRule {
+        let list = if supported {
+            &mut out
+        } else {
+            &mut unsupported
+        };
+        list.push(PackRule {
             id,
             severity,
             tests,
@@ -943,7 +955,7 @@ fn compile_custom_rules(config: &Value, warn: &mut dyn FnMut(String)) -> Vec<Pac
             is_custom: true,
         });
     }
-    out
+    (out, unsupported)
 }
 
 struct SkippedFileInfo {
@@ -953,6 +965,26 @@ struct SkippedFileInfo {
 }
 
 /// Runs stack pack rules and custom config rules over added lines.
+/// Whether a rule looks at a file, from its paths, excludes and test setting.
+fn rule_scope<'a>(rule: &'a PackRule, is_test: &'a GlobMatcher) -> impl Fn(&PrFile) -> bool + 'a {
+    let in_paths = rule.paths.as_ref().map(|p| GlobMatcher::new(p));
+    let excluded = GlobMatcher::new(&rule.exclude);
+    move |file| {
+        let name = &file.filename;
+        file.status.as_deref() != Some("removed")
+            && in_paths.as_ref().is_none_or(|m| m.is_match(name))
+            && !excluded.is_match(name)
+            && (rule.tests || !is_test.is_match(name))
+    }
+}
+
+/// Diagnostics for `rules.custom` patterns that are valid in Node but cannot run in this engine.
+pub fn unsupported_pattern_warnings(config: &Value) -> Vec<String> {
+    let mut warnings = Vec::new();
+    compile_custom_rules(config, &mut |w| warnings.push(w));
+    warnings
+}
+
 pub fn check_patterns_with_warn(
     files: &[PrFile],
     config: &Value,
@@ -961,13 +993,12 @@ pub fn check_patterns_with_warn(
 ) -> Vec<Finding> {
     let mut results = Vec::new();
     let is_test = GlobMatcher::new(&string_vec(config.pointer("/paths/tests")));
-    let custom = compile_custom_rules(config, warn);
+    let (custom, unsupported) = compile_custom_rules(config, warn);
     let mut skipped_order: Vec<String> = Vec::new();
     let mut skipped_by_file: BTreeMap<String, SkippedFileInfo> = BTreeMap::new();
 
     for rule in pack_rules.iter().chain(custom.iter()) {
-        let in_paths = rule.paths.as_ref().map(|p| GlobMatcher::new(p));
-        let excluded = GlobMatcher::new(&rule.exclude);
+        let applies = rule_scope(rule, &is_test);
         let mut params = Map::new();
         if let Some(ref msg) = rule.message {
             params.insert("message".into(), msg.clone());
@@ -976,18 +1007,7 @@ pub fn check_patterns_with_warn(
 
         for file in files {
             let name = &file.filename;
-            if file.status.as_deref() == Some("removed") {
-                continue;
-            }
-            if let Some(ref m) = in_paths
-                && !m.is_match(name)
-            {
-                continue;
-            }
-            if excluded.is_match(name) {
-                continue;
-            }
-            if !rule.tests && is_test.is_match(name) {
+            if !applies(file) {
                 continue;
             }
             if !rule.pattern.is_some() {
@@ -1036,6 +1056,22 @@ pub fn check_patterns_with_warn(
                     );
                 }
             }
+        }
+    }
+
+    for rule in &unsupported {
+        let applies = rule_scope(rule, &is_test);
+        if files
+            .iter()
+            .any(|f| applies(f) && !added_lines(f.patch.as_deref()).is_empty())
+        {
+            let id = &rule.id;
+            let mut params = Map::new();
+            params.insert("message".into(), json!({
+                "en": format!("Project rule `{id}` did not run: its pattern uses syntax the Rust engine does not support. Check by hand or run with CENTINELA_ENGINE=node."),
+                "es": format!("La regla del proyecto `{id}` no se ejecutó: su patrón usa sintaxis que el motor Rust no admite. Revise a mano o ejecute con CENTINELA_ENGINE=node.")
+            }));
+            results.push(Finding::new("pattern-unsupported", "maintainer").with_params(params));
         }
     }
 

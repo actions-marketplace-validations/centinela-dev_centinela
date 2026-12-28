@@ -1,5 +1,5 @@
 use std::env;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Command, ExitCode};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -21,7 +21,8 @@ pub fn resolve_engine_mode(raw: Option<&str>) -> Result<EngineMode, String> {
     }
 }
 
-/// Locates `src/cli.mjs` via `CENTINELA_NODE_CLI` or walking up from cwd / executable directory.
+/// Locates `src/cli.mjs` via `CENTINELA_NODE_CLI` or walking up from the executable's directory.
+/// Never searches the cwd: the repository under review must not supply code that runs with the user's keys.
 pub fn locate_node_cli() -> Option<PathBuf> {
     if let Ok(explicit) = env::var("CENTINELA_NODE_CLI") {
         let trimmed = explicit.trim();
@@ -30,23 +31,11 @@ pub fn locate_node_cli() -> Option<PathBuf> {
             return candidate.is_file().then_some(candidate);
         }
     }
-
-    let search_roots = [
-        env::current_dir().ok(),
-        env::current_exe()
-            .ok()
-            .and_then(|p| p.parent().map(Path::to_path_buf)),
-    ];
-
-    for root in search_roots.into_iter().flatten() {
-        for ancestor in root.ancestors() {
-            let candidate = ancestor.join("src").join("cli.mjs");
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
-    }
-    None
+    let exe = env::current_exe().ok()?;
+    exe.ancestors()
+        .skip(1)
+        .map(|dir| dir.join("src").join("cli.mjs"))
+        .find(|candidate| candidate.is_file())
 }
 
 /// Delegates CLI arguments verbatim to the legacy Node entrypoint before any side effects.
