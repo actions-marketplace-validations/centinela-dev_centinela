@@ -156,3 +156,95 @@ test('release.yml and action.v2.yml pass Centinela workflow security checks with
   ]);
   assert.deepEqual(findings, []);
 });
+
+test('pin-action-checksums --check verifies Homebrew formula and rejects missing CLI option values', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'centinela-pin-hb-'));
+  try {
+    const sumsPath = join(dir, 'SHA256SUMS.txt');
+    const formulaOut = join(dir, 'centinela.rb');
+    const templatePath = new URL('packaging/homebrew/centinela.rb.tmpl', ROOT).pathname;
+
+    writeFileSync(sumsPath, `${buildSampleChecksums('v2.0.0-rc-1')}\n`, 'utf8');
+
+    execFileSync(
+      process.execPath,
+      [
+        PINNER_SCRIPT,
+        '--checksums',
+        sumsPath,
+        '--homebrew-template',
+        templatePath,
+        '--homebrew-out',
+        formulaOut,
+      ],
+      { stdio: 'pipe' },
+    );
+
+    // --check passes on matching formula.
+    execFileSync(
+      process.execPath,
+      [
+        PINNER_SCRIPT,
+        '--checksums',
+        sumsPath,
+        '--homebrew-template',
+        templatePath,
+        '--homebrew-out',
+        formulaOut,
+        '--check',
+      ],
+      { stdio: 'pipe' },
+    );
+
+    // Tampering formula breaks --check.
+    const formula = readFileSync(formulaOut, 'utf8');
+    writeFileSync(formulaOut, formula.replace('1'.repeat(64), 'e'.repeat(64)), 'utf8');
+    assert.throws(
+      () =>
+        execFileSync(
+          process.execPath,
+          [
+            PINNER_SCRIPT,
+            '--checksums',
+            sumsPath,
+            '--homebrew-template',
+            templatePath,
+            '--homebrew-out',
+            formulaOut,
+            '--check',
+          ],
+          { stdio: 'pipe' },
+        ),
+      err => err.status !== 0 && /formula.*match|mismatch/i.test(String(err.stderr)),
+    );
+
+    // Missing value for --version fails cleanly instead of consuming --check.
+    assert.throws(
+      () =>
+        execFileSync(
+          process.execPath,
+          [PINNER_SCRIPT, '--checksums', sumsPath, '--version', '--check'],
+          { stdio: 'pipe' },
+        ),
+      err => err.status !== 0 && /missing value/i.test(String(err.stderr)),
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('release.yml enforces version regex consistency, Cargo.toml sync, no --clobber, and publish-gated attestations', () => {
+  const releaseYml = readFileSync(new URL('.github/workflows/release.yml', ROOT), 'utf8');
+  const actionV2Yml = readFileSync(new URL('action.v2.yml', ROOT), 'utf8');
+
+  const expectedRegex = '^v[0-9]+\\.[0-9]+\\.[0-9]+(-[0-9A-Za-z.-]+)?$';
+  assert.ok(releaseYml.includes(expectedRegex), 'release.yml must use unified SemVer regex');
+  assert.ok(actionV2Yml.includes(expectedRegex), 'action.v2.yml must use unified SemVer regex');
+  assert.ok(!releaseYml.includes('--clobber'), 'release.yml must not overwrite published assets with --clobber');
+  assert.ok(releaseYml.includes('rust/Cargo.toml'), 'release.yml must verify tag against rust/Cargo.toml version');
+  assert.match(
+    releaseYml,
+    /name:\s*Attest build provenance\s*\n\s*if:\s*\$\{\{\s*github\.event_name == 'push' \|\| inputs\.publish == true\s*\}\}/,
+    'dry-run workflow_dispatch must not publish attestations',
+  );
+});

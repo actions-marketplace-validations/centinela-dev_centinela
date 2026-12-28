@@ -16,10 +16,13 @@
       "default": "./src/index.mjs"
     },
     "./run-event": {
-      "types": "./src/index.d.ts",
+      "types": "./src/run-event.d.ts",
       "default": "./src/run-event.mjs"
     },
-    "./pricing": "./src/pricing.mjs",
+    "./pricing": {
+      "types": "./src/pricing.d.ts",
+      "default": "./src/pricing.mjs"
+    },
     "./schema/centinela.schema.json": "./schema/centinela.schema.json",
     "./schema/run-event.schema.json": "./schema/run-event.schema.json",
     "./package.json": "./package.json"

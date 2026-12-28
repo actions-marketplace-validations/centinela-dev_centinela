@@ -9,7 +9,7 @@
  */
 
 import { readFileSync, renameSync, writeFileSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 export const REQUIRED_TARGETS = Object.freeze([
@@ -194,9 +194,17 @@ export function renderHomebrewFormula(templateText, { version, checksums }) {
 }
 
 function writeFileAtomic(filePath, content) {
-  const tmpPath = join(dirname(filePath), `.${filePath.split('/').pop()}.tmp-${process.pid}`);
+  const tmpPath = join(dirname(filePath), `.${basename(filePath)}.tmp-${process.pid}`);
   writeFileSync(tmpPath, content, 'utf8');
   renameSync(tmpPath, filePath);
+}
+
+function requireOptionValue(argv, index, flag) {
+  const value = argv[index + 1];
+  if (value === undefined || value.startsWith('-')) {
+    throw new Error(`Missing value for ${flag}.`);
+  }
+  return value;
 }
 
 function parseArgs(argv) {
@@ -211,12 +219,17 @@ function parseArgs(argv) {
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
-    if (arg === '--checksums') opts.checksumsPath = argv[++i];
-    else if (arg === '--version') opts.version = argv[++i];
-    else if (arg === '--action') opts.actionPath = argv[++i];
-    else if (arg === '--homebrew-template') opts.homebrewTemplate = argv[++i];
-    else if (arg === '--homebrew-out') opts.homebrewOut = argv[++i];
-    else if (arg === '--check') opts.checkOnly = true;
+    if (arg === '--checksums') {
+      opts.checksumsPath = requireOptionValue(argv, i++, arg);
+    } else if (arg === '--version') {
+      opts.version = requireOptionValue(argv, i++, arg);
+    } else if (arg === '--action') {
+      opts.actionPath = requireOptionValue(argv, i++, arg);
+    } else if (arg === '--homebrew-template') {
+      opts.homebrewTemplate = requireOptionValue(argv, i++, arg);
+    } else if (arg === '--homebrew-out') {
+      opts.homebrewOut = requireOptionValue(argv, i++, arg);
+    } else if (arg === '--check') opts.checkOnly = true;
     else if (arg === '--help' || arg === '-h') opts.help = true;
     else throw new Error(`Unknown argument: ${arg}`);
   }
@@ -261,7 +274,12 @@ function main() {
   if (opts.homebrewTemplate && opts.homebrewOut) {
     const template = readFileSync(opts.homebrewTemplate, 'utf8');
     const rendered = renderHomebrewFormula(template, parsed);
-    if (!opts.checkOnly) {
+    if (opts.checkOnly) {
+      const currentFormula = readFileSync(opts.homebrewOut, 'utf8');
+      if (rendered !== currentFormula) {
+        throw new Error(`${opts.homebrewOut} Homebrew formula does not match ${opts.checksumsPath}.`);
+      }
+    } else {
       writeFileAtomic(opts.homebrewOut, rendered);
     }
   }

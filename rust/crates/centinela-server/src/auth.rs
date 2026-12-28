@@ -45,14 +45,16 @@ pub fn verify_bearer_token(expected: &str, auth_header: Option<&str>) -> bool {
     let Some(header) = auth_header.map(str::trim) else {
         return false;
     };
-    let Some(provided) = header
-        .strip_prefix("Bearer ")
-        .or_else(|| header.strip_prefix("bearer "))
-        .map(str::trim)
-        .filter(|t| !t.is_empty())
-    else {
+    let Some((scheme, rest)) = header.split_once(char::is_whitespace) else {
         return false;
     };
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return false;
+    }
+    let provided = rest.trim();
+    if provided.is_empty() {
+        return false;
+    }
 
     // Compare fixed-size HMAC digests so secret length is never leaked by timing.
     let mut expected_mac =

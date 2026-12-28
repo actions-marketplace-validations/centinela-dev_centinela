@@ -325,3 +325,135 @@ async fn github_webhook_fails_closed_on_missing_secret_or_bad_signature() {
     assert_eq!(status, StatusCode::ACCEPTED);
     assert_eq!(body["deduplicated"], true);
 }
+
+#[tokio::test]
+async fn validation_rejects_prose_timestamps_missing_required_keys_and_bad_idempotency_keys() {
+    let state = Arc::new(AppState::new(
+        Store::open_in_memory().unwrap(),
+        ServerConfig {
+            api_token: Some("Case-Test-Token".to_owned()),
+            webhook_secret: None,
+        },
+    ));
+    let app = build_router(state);
+
+    // Case-insensitive Bearer auth scheme (RFC 9110) must be accepted.
+    let valid = sample_run_event(50, "abcdef1234567", "triage");
+    let (status, _) = response_json(
+        app.clone()
+            .oneshot(
+                Request::post("/v1/events")
+                    .header("authorization", "BEARER Case-Test-Token")
+                    .header("content-type", "application/json")
+                    .body(Body::from(valid.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    // Arbitrary prose containing 'T' must be rejected in `at`.
+    let mut bad_at = sample_run_event(51, "abcdef1234567", "triage");
+    bad_at["at"] = json!("The login is alice@corp.com");
+    let (status, body) = response_json(
+        app.clone()
+            .oneshot(
+                Request::post("/v1/events")
+                    .header("authorization", "Bearer Case-Test-Token")
+                    .header("content-type", "application/json")
+                    .body(Body::from(bad_at.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"], "invalid-event");
+
+    // Missing schema-required nullable key (`language`) must be rejected.
+    let mut missing_lang = sample_run_event(52, "abcdef1234567", "triage");
+    missing_lang.as_object_mut().unwrap().remove("language");
+    let (status, body) = response_json(
+        app.clone()
+            .oneshot(
+                Request::post("/v1/events")
+                    .header("authorization", "Bearer Case-Test-Token")
+                    .header("content-type", "application/json")
+                    .body(Body::from(missing_lang.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"], "invalid-event");
+
+    // Oversized X-Idempotency-Key must be rejected with 400 rather than silently ignored.
+    let oversized_key = "k".repeat(129);
+    let ev53 = sample_run_event(53, "abcdef1234567", "triage");
+    let (status, body) = response_json(
+        app.oneshot(
+            Request::post("/v1/events")
+                .header("authorization", "Bearer Case-Test-Token")
+                .header("x-idempotency-key", oversized_key)
+                .header("content-type", "application/json")
+                .body(Body::from(ev53.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"], "invalid-idempotency-key");
+}
+
+#[tokio::test]
+async fn summary_survives_extreme_integers_without_overflow() {
+    let store = Store::open_in_memory().unwrap();
+    let state = Arc::new(AppState::new(store, ServerConfig::default()));
+    let app = build_router(state);
+
+    // Two events whose sum exceeds i64::MAX must not trigger SQLite integer overflow 500.
+    let mut ev1 = sample_run_event(100, "abcdef1234567", "ai-review");
+    ev1["durationMs"] = json!(i64::MAX);
+    ev1["usage"]["usd"] = json!(1e308_f64);
+    let mut ev2 = sample_run_event(101, "1234567abcdef", "ai-review");
+    ev2["durationMs"] = json!(10);
+    ev2["usage"]["usd"] = json!(1e308_f64);
+
+    for ev in [&ev1, &ev2] {
+        let (status, _) = response_json(
+            app.clone()
+                .oneshot(
+                    Request::post("/v1/events")
+                        .header("content-type", "application/json")
+                        .body(Body::from(ev.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+    }
+
+    let (status, summary) = response_json(
+        app.oneshot(
+            Request::get("/v1/events/summary?repository_id=1001")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(summary["totalRuns"], 2);
+    assert!(summary["totalDurationMs"].as_i64().unwrap() > 0);
+    assert!(summary["totalUsd"].as_f64().is_some());
+}

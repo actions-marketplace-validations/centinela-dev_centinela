@@ -2,10 +2,12 @@
 
 use crate::validate::ValidatedRunEvent;
 use centinela_core::hash::sha256_hex;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::types::Value as SqlValue;
+use rusqlite::{Connection, TransactionBehavior, params, params_from_iter};
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::time::Duration;
 
 #[derive(Debug, thiserror::Error)]
 pub enum StorageError {
@@ -123,6 +125,9 @@ CREATE TABLE IF NOT EXISTS run_findings (
 CREATE INDEX IF NOT EXISTS idx_run_findings_rule
     ON run_findings (rule_id);
 
+CREATE INDEX IF NOT EXISTS idx_run_findings_event_rule
+    ON run_findings (event_key, rule_id);
+
 CREATE TABLE IF NOT EXISTS webhook_deliveries (
     delivery_id TEXT PRIMARY KEY,
     event TEXT NOT NULL,
@@ -143,7 +148,9 @@ impl Store {
 
     pub fn open_file(path: impl AsRef<Path>) -> Result<Self, StorageError> {
         let conn = Connection::open(path)?;
+        conn.busy_timeout(Duration::from_secs(5))?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.execute_batch(SCHEMA_SQL)?;
         Ok(Self { conn })
     }
@@ -178,22 +185,13 @@ impl Store {
             )),
         };
 
-        let tx = self.conn.transaction()?;
-        let exists: Option<i64> = tx
-            .query_row(
-                "SELECT 1 FROM run_events WHERE event_key = ?1",
-                params![&event_key],
-                |row| row.get(0),
-            )
-            .optional()?;
-        if exists.is_some() {
-            return Ok((event_key, false));
-        }
-
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let status_csv = event.status.join(",");
-        tx.execute(
+        let inserted_rows = tx.execute(
             r#"
-            INSERT INTO run_events (
+            INSERT OR IGNORE INTO run_events (
                 event_key, phase, kind, at, duration_ms, repository_id, owner_id, number,
                 head_sha, default_branch, engine_version, engine_rules,
                 author_first_time, author_bot, author_maintainer,
@@ -249,6 +247,9 @@ impl Store {
                 &event.usage_provider,
             ],
         )?;
+        if inserted_rows == 0 {
+            return Ok((event_key, false));
+        }
 
         {
             let mut stmt = tx.prepare(
@@ -270,27 +271,30 @@ impl Store {
     }
 
     pub fn summarize_events(&self, filter: &SummaryFilter) -> Result<EventsSummary, StorageError> {
-        let mut stmt = self.conn.prepare(
+        let (where_clause, filter_params) = build_summary_where(filter, "");
+        let (join_where_clause, join_params) = build_summary_where(filter, "e.");
+
+        // Read all four aggregates in one transaction snapshot so totals stay mutually consistent.
+        let tx = self.conn.unchecked_transaction()?;
+
+        let totals_sql = format!(
             r#"
             SELECT
                 COUNT(*),
-                COALESCE(SUM(approved), 0),
-                COALESCE(SUM(duration_ms), 0),
-                COALESCE(SUM(usage_usd), 0.0),
-                COALESCE(SUM(usage_input), 0),
-                COALESCE(SUM(usage_output), 0),
-                COALESCE(SUM(blocking_count), 0),
-                COALESCE(SUM(maintainer_count), 0),
-                COALESCE(SUM(suggestion_count), 0),
-                COALESCE(SUM(new_count), 0),
-                COALESCE(SUM(resolved_count), 0)
+                TOTAL(approved),
+                TOTAL(duration_ms),
+                TOTAL(usage_usd),
+                TOTAL(usage_input),
+                TOTAL(usage_output),
+                TOTAL(blocking_count),
+                TOTAL(maintainer_count),
+                TOTAL(suggestion_count),
+                TOTAL(new_count),
+                TOTAL(resolved_count)
             FROM run_events
-            WHERE (?1 IS NULL OR repository_id = ?1)
-              AND (?2 IS NULL OR owner_id = ?2)
-              AND (?3 IS NULL OR phase = ?3)
-              AND (?4 IS NULL OR kind = ?4)
-            "#,
-        )?;
+            {where_clause}
+            "#
+        );
         let (
             total_runs,
             approved_runs,
@@ -303,51 +307,32 @@ impl Store {
             suggestion,
             new,
             resolved,
-        ): (i64, i64, i64, f64, i64, i64, i64, i64, i64, i64, i64) = stmt.query_row(
-            params![
-                filter.repository_id,
-                filter.owner_id,
-                filter.phase.as_deref(),
-                filter.kind.as_deref(),
-            ],
-            |row| {
+        ): (i64, i64, i64, f64, i64, i64, i64, i64, i64, i64, i64) = {
+            let mut stmt = tx.prepare(&totals_sql)?;
+            stmt.query_row(params_from_iter(filter_params.iter()), |row| {
                 Ok((
                     row.get(0)?,
-                    row.get(1)?,
-                    row.get(2)?,
+                    saturating_total_i64(row.get::<_, f64>(1)?),
+                    saturating_total_i64(row.get::<_, f64>(2)?),
                     row.get(3)?,
-                    row.get(4)?,
-                    row.get(5)?,
-                    row.get(6)?,
-                    row.get(7)?,
-                    row.get(8)?,
-                    row.get(9)?,
-                    row.get(10)?,
+                    saturating_total_i64(row.get::<_, f64>(4)?),
+                    saturating_total_i64(row.get::<_, f64>(5)?),
+                    saturating_total_i64(row.get::<_, f64>(6)?),
+                    saturating_total_i64(row.get::<_, f64>(7)?),
+                    saturating_total_i64(row.get::<_, f64>(8)?),
+                    saturating_total_i64(row.get::<_, f64>(9)?),
+                    saturating_total_i64(row.get::<_, f64>(10)?),
                 ))
-            },
-        )?;
+            })?
+        };
 
         let mut by_phase = BTreeMap::new();
         {
-            let mut ps = self.conn.prepare(
-                r#"
-                SELECT phase, COUNT(*) FROM run_events
-                WHERE (?1 IS NULL OR repository_id = ?1)
-                  AND (?2 IS NULL OR owner_id = ?2)
-                  AND (?3 IS NULL OR phase = ?3)
-                  AND (?4 IS NULL OR kind = ?4)
-                GROUP BY phase
-                "#,
-            )?;
-            let rows = ps.query_map(
-                params![
-                    filter.repository_id,
-                    filter.owner_id,
-                    filter.phase.as_deref(),
-                    filter.kind.as_deref(),
-                ],
-                |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
-            )?;
+            let sql = format!("SELECT phase, COUNT(*) FROM run_events {where_clause} GROUP BY phase");
+            let mut ps = tx.prepare(&sql)?;
+            let rows = ps.query_map(params_from_iter(filter_params.iter()), |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })?;
             for row in rows {
                 let (k, v) = row?;
                 by_phase.insert(k, v);
@@ -356,25 +341,13 @@ impl Store {
 
         let mut by_outcome = BTreeMap::new();
         {
-            let mut os = self.conn.prepare(
-                r#"
-                SELECT outcome, COUNT(*) FROM run_events
-                WHERE (?1 IS NULL OR repository_id = ?1)
-                  AND (?2 IS NULL OR owner_id = ?2)
-                  AND (?3 IS NULL OR phase = ?3)
-                  AND (?4 IS NULL OR kind = ?4)
-                GROUP BY outcome
-                "#,
-            )?;
-            let rows = os.query_map(
-                params![
-                    filter.repository_id,
-                    filter.owner_id,
-                    filter.phase.as_deref(),
-                    filter.kind.as_deref(),
-                ],
-                |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
-            )?;
+            let sql = format!(
+                "SELECT outcome, COUNT(*) FROM run_events {where_clause} GROUP BY outcome"
+            );
+            let mut os = tx.prepare(&sql)?;
+            let rows = os.query_map(params_from_iter(filter_params.iter()), |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })?;
             for row in rows {
                 let (k, v) = row?;
                 by_outcome.insert(k, v);
@@ -383,40 +356,32 @@ impl Store {
 
         let mut top_rules = Vec::new();
         {
-            let mut rs = self.conn.prepare(
+            let sql = format!(
                 r#"
                 SELECT f.rule_id, COUNT(*) AS cnt
-                FROM run_findings f
-                JOIN run_events e ON e.event_key = f.event_key
-                WHERE (?1 IS NULL OR e.repository_id = ?1)
-                  AND (?2 IS NULL OR e.owner_id = ?2)
-                  AND (?3 IS NULL OR e.phase = ?3)
-                  AND (?4 IS NULL OR e.kind = ?4)
+                FROM run_events e
+                JOIN run_findings f ON f.event_key = e.event_key
+                {join_where_clause}
                 GROUP BY f.rule_id
                 ORDER BY cnt DESC, f.rule_id ASC
                 LIMIT 20
-                "#,
-            )?;
-            let rows = rs.query_map(
-                params![
-                    filter.repository_id,
-                    filter.owner_id,
-                    filter.phase.as_deref(),
-                    filter.kind.as_deref(),
-                ],
-                |row| {
-                    Ok(RuleCount {
-                        id: row.get(0)?,
-                        count: row.get(1)?,
-                    })
-                },
-            )?;
+                "#
+            );
+            let mut rs = tx.prepare(&sql)?;
+            let rows = rs.query_map(params_from_iter(join_params.iter()), |row| {
+                Ok(RuleCount {
+                    id: row.get(0)?,
+                    count: row.get(1)?,
+                })
+            })?;
             for row in rows {
                 top_rules.push(row?);
             }
         }
 
-        let total_usd = format!("{raw_usd:.6}").parse::<f64>().unwrap_or(raw_usd);
+        tx.commit()?;
+
+        let total_usd = sanitize_total_usd(raw_usd);
 
         Ok(EventsSummary {
             total_runs,
@@ -456,5 +421,106 @@ impl Store {
             ],
         )?;
         Ok(changed > 0)
+    }
+}
+
+fn build_summary_where(filter: &SummaryFilter, alias: &str) -> (String, Vec<SqlValue>) {
+    let mut clauses = Vec::new();
+    let mut values = Vec::new();
+
+    if let Some(repo_id) = filter.repository_id {
+        values.push(SqlValue::Integer(repo_id));
+        clauses.push(format!("{alias}repository_id = ?{}", values.len()));
+    }
+    if let Some(owner_id) = filter.owner_id {
+        values.push(SqlValue::Integer(owner_id));
+        clauses.push(format!("{alias}owner_id = ?{}", values.len()));
+    }
+    if let Some(ref phase) = filter.phase {
+        values.push(SqlValue::Text(phase.clone()));
+        clauses.push(format!("{alias}phase = ?{}", values.len()));
+    }
+    if let Some(ref kind) = filter.kind {
+        values.push(SqlValue::Text(kind.clone()));
+        clauses.push(format!("{alias}kind = ?{}", values.len()));
+    }
+
+    if clauses.is_empty() {
+        (String::new(), values)
+    } else {
+        (format!("WHERE {}", clauses.join(" AND ")), values)
+    }
+}
+
+fn saturating_total_i64(value: f64) -> i64 {
+    if !value.is_finite() || value <= 0.0 {
+        if value.is_sign_positive() && value.is_infinite() {
+            return i64::MAX;
+        }
+        return 0;
+    }
+    if value >= i64::MAX as f64 {
+        i64::MAX
+    } else {
+        value.round() as i64
+    }
+}
+
+fn sanitize_total_usd(raw: f64) -> f64 {
+    if !raw.is_finite() {
+        return if raw.is_sign_positive() { f64::MAX } else { 0.0 };
+    }
+    if raw < 1e15 {
+        format!("{raw:.6}").parse::<f64>().unwrap_or(raw)
+    } else {
+        raw
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn summary_queries_use_repo_and_findings_indexes() {
+        let store = Store::open_in_memory().unwrap();
+        let filter = SummaryFilter {
+            repository_id: Some(1001),
+            ..Default::default()
+        };
+        let (where_clause, params) = build_summary_where(&filter, "");
+        let (join_where, join_params) = build_summary_where(&filter, "e.");
+
+        let explain = |sql: &str, vals: &[SqlValue]| -> Vec<String> {
+            let mut stmt = store.conn.prepare(sql).unwrap();
+            stmt.query_map(params_from_iter(vals.iter()), |row| row.get::<_, String>(3))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+        };
+
+        let events_plan = explain(
+            &format!("EXPLAIN QUERY PLAN SELECT COUNT(*) FROM run_events {where_clause}"),
+            &params,
+        );
+        assert!(
+            events_plan
+                .iter()
+                .any(|line| line.contains("idx_run_events_repo_phase")),
+            "expected idx_run_events_repo_phase in plan: {events_plan:?}"
+        );
+
+        let rules_plan = explain(
+            &format!(
+                "EXPLAIN QUERY PLAN SELECT f.rule_id, COUNT(*) FROM run_events e JOIN run_findings f ON f.event_key = e.event_key {join_where} GROUP BY f.rule_id"
+            ),
+            &join_params,
+        );
+        assert!(
+            rules_plan
+                .iter()
+                .any(|line| line.contains("idx_run_findings_event_rule")),
+            "expected idx_run_findings_event_rule in plan: {rules_plan:?}"
+        );
     }
 }

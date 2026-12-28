@@ -24,6 +24,14 @@ const MODEL_PRICING = [
     { in: 0.1, out: 0.5, cacheRead: 0.1, long: { over: 100_000, in: 0.5, out: 2.5 } },
   ],
   [/haiku/i, { in: 1, out: 5, cacheRead: 0.1 }],
+  [
+    /gpt-6[-.]2-sol/i,
+    { in: 2, out: 10, cacheRead: 0.05, long: { over: 272_000, in: 4, out: 15 } },
+  ],
+  [
+    /gpt-6-luna/i,
+    { in: 0.1, out: 0.5, cacheRead: 0.1, long: { over: 272_000, in: 0.2, out: 0.75 } },
+  ],
   [/gpt-4\.1-mini|gpt-4o-mini/i, { in: 0.4, out: 1.6, cacheRead: 0.5 }],
   [/gpt-5|gpt-4\.1|gpt-4o/i, { in: 2.5, out: 10, cacheRead: 0.5 }],
   [
@@ -36,6 +44,7 @@ const MODEL_PRICING = [
     },
   ],
   [/gemini-4[-.]helium/i, { in: 1.5, out: 7.5, cacheRead: 0.1 }],
+  [/gemini-3[-.]5-flash-lite/i, { in: 0.3, out: 2.5, cacheRead: 0.1 }],
   [/gemini.*flash-lite/i, { in: 0.1, out: 0.4, cacheRead: 0.25 }],
   [/gemini.*flash/i, { in: 0.3, out: 2.5, cacheRead: 0.25 }],
   [/gemini.*pro/i, { in: 1.25, out: 10, cacheRead: 0.25 }],

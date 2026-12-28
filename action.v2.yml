@@ -101,7 +101,7 @@ runs:
         CENTINELA_SHA256_X86_64_PC_WINDOWS_MSVC: UNPINNED # pin:sha256:x86_64-pc-windows-msvc
       run: |
         set -euo pipefail
-        if [[ ! "$CENTINELA_RELEASE_VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$ ]]; then
+        if [[ ! "$CENTINELA_RELEASE_VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
           echo "::error::Centinela release version is not pinned (got: $CENTINELA_RELEASE_VERSION)."
           exit 1
         fi
@@ -147,13 +147,14 @@ runs:
           echo "::error::Missing pinned SHA-256 digest for ${target}; refusing unverified download."
           exit 1
         fi
-        archive="$RUNNER_TEMP/centinela-${target}.${ext}"
+        archive_name="centinela-${target}.${ext}"
+        archive="$RUNNER_TEMP/${archive_name}"
         url="https://github.com/centinela-dev/centinela/releases/download/${CENTINELA_RELEASE_VERSION}/centinela-${CENTINELA_RELEASE_VERSION}-${target}.${ext}"
         curl -fsSL -o "$archive" "$url"
         if command -v sha256sum >/dev/null 2>&1; then
-          echo "${expected}  $archive" | sha256sum --check --strict
+          (cd "$RUNNER_TEMP" && echo "${expected}  ${archive_name}" | sha256sum --check --strict)
         elif command -v shasum >/dev/null 2>&1; then
-          echo "${expected}  $archive" | shasum -a 256 -c
+          (cd "$RUNNER_TEMP" && echo "${expected}  ${archive_name}" | shasum -a 256 -c)
         else
           echo "::error::Neither sha256sum nor shasum is available to verify Centinela binary."
           exit 1

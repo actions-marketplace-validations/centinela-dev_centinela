@@ -71,32 +71,102 @@ fn check_api_auth(headers: &HeaderMap, config: &ServerConfig) -> Result<(), Resp
     }
 }
 
-async fn healthz(State(state): State<Arc<AppState>>) -> Response {
-    let store = match state.store.lock() {
-        Ok(guard) => guard,
-        Err(_) => {
-            return error_response(
+async fn run_store_blocking<T, F>(state: Arc<AppState>, f: F) -> Result<T, Response>
+where
+    T: Send + 'static,
+    F: FnOnce(&mut Store) -> Result<T, crate::storage::StorageError> + Send + 'static,
+{
+    let joined = tokio::task::spawn_blocking(move || {
+        let mut store = state.store.lock().map_err(|_| {
+            eprintln!("centinela-server: storage lock poisoned");
+            error_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "storage-error",
-                "storage lock poisoned",
-            );
+                "internal storage error",
+            )
+        })?;
+        f(&mut store).map_err(|err| {
+            eprintln!("centinela-server: storage error: {err}");
+            error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "storage-error",
+                "internal storage error",
+            )
+        })
+    })
+    .await;
+
+    match joined {
+        Ok(res) => res,
+        Err(err) => {
+            eprintln!("centinela-server: storage task join error: {err}");
+            Err(error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "storage-error",
+                "internal storage error",
+            ))
         }
-    };
-    if let Err(err) = store.ping() {
-        return error_response(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "storage-error",
-            &err.to_string(),
-        );
     }
-    (
-        StatusCode::OK,
-        Json(json!({
-            "status": "ok",
-            "version": env!("CARGO_PKG_VERSION"),
-        })),
-    )
-        .into_response()
+}
+
+async fn healthz(State(state): State<Arc<AppState>>) -> Response {
+    let ping = tokio::task::spawn_blocking(move || {
+        let store = state.store.lock().map_err(|_| "lock poisoned".to_owned())?;
+        store.ping().map_err(|err| err.to_string())
+    })
+    .await;
+
+    match ping {
+        Ok(Ok(())) => (
+            StatusCode::OK,
+            Json(json!({
+                "status": "ok",
+                "version": env!("CARGO_PKG_VERSION"),
+            })),
+        )
+            .into_response(),
+        Ok(Err(err)) => {
+            eprintln!("centinela-server: healthz storage check failed: {err}");
+            error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "storage-error",
+                "storage unavailable",
+            )
+        }
+        Err(err) => {
+            eprintln!("centinela-server: healthz task join failed: {err}");
+            error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "storage-error",
+                "storage unavailable",
+            )
+        }
+    }
+}
+
+fn parse_idempotency_key(headers: &HeaderMap) -> Result<Option<String>, Response> {
+    let Some(raw) = headers.get("x-idempotency-key") else {
+        return Ok(None);
+    };
+    let Ok(text) = raw.to_str() else {
+        return Err(error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid-idempotency-key",
+            "X-Idempotency-Key must be valid UTF-8",
+        ));
+    };
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.len() > 128 {
+        return Err(error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid-idempotency-key",
+            "X-Idempotency-Key must be at most 128 bytes",
+        ));
+    }
+    Ok(Some(trimmed.to_owned()))
 }
 
 async fn ingest_event(
@@ -107,6 +177,11 @@ async fn ingest_event(
     if let Err(resp) = check_api_auth(&headers, &state.config) {
         return resp;
     }
+
+    let idem_key = match parse_idempotency_key(&headers) {
+        Ok(key) => key,
+        Err(resp) => return resp,
+    };
 
     let payload: Value = match serde_json::from_slice(&body) {
         Ok(v) => v,
@@ -126,22 +201,11 @@ async fn ingest_event(
         }
     };
 
-    let idem_key = headers
-        .get("x-idempotency-key")
-        .and_then(|v| v.to_str().ok());
-
-    let mut store = match state.store.lock() {
-        Ok(guard) => guard,
-        Err(_) => {
-            return error_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "storage-error",
-                "storage lock poisoned",
-            );
-        }
-    };
-
-    match store.insert_run_event(&validated, idem_key) {
+    match run_store_blocking(state, move |store| {
+        store.insert_run_event(&validated, idem_key.as_deref())
+    })
+    .await
+    {
         Ok((event_key, inserted)) => {
             let status = if inserted {
                 StatusCode::CREATED
@@ -158,11 +222,7 @@ async fn ingest_event(
             )
                 .into_response()
         }
-        Err(err) => error_response(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "storage-error",
-            &err.to_string(),
-        ),
+        Err(resp) => resp,
     }
 }
 
@@ -190,24 +250,9 @@ async fn events_summary(
         kind: query.kind,
     };
 
-    let store = match state.store.lock() {
-        Ok(guard) => guard,
-        Err(_) => {
-            return error_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "storage-error",
-                "storage lock poisoned",
-            );
-        }
-    };
-
-    match store.summarize_events(&filter) {
+    match run_store_blocking(state, move |store| store.summarize_events(&filter)).await {
         Ok(summary) => (StatusCode::OK, Json(summary)).into_response(),
-        Err(err) => error_response(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "storage-error",
-            &err.to_string(),
-        ),
+        Err(resp) => resp,
     }
 }
 
@@ -326,18 +371,7 @@ async fn github_webhook(
         item_number,
     };
 
-    let store = match state.store.lock() {
-        Ok(guard) => guard,
-        Err(_) => {
-            return error_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "storage-error",
-                "storage lock poisoned",
-            );
-        }
-    };
-
-    match store.record_webhook_delivery(&delivery) {
+    match run_store_blocking(state, move |store| store.record_webhook_delivery(&delivery)).await {
         Ok(inserted) => (
             StatusCode::ACCEPTED,
             Json(json!({
@@ -349,11 +383,7 @@ async fn github_webhook(
             })),
         )
             .into_response(),
-        Err(err) => error_response(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "storage-error",
-            &err.to_string(),
-        ),
+        Err(resp) => resp,
     }
 }
 

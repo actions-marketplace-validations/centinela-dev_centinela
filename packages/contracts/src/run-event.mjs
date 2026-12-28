@@ -19,6 +19,8 @@ const MAX_FINDINGS = 200;
 const MAX_ID = 80;
 const SHA_RE = /^[a-f0-9]{7,64}$/;
 const FINGERPRINT_RE = /^[a-f0-9]{8,64}$/;
+const RFC3339_RE =
+  /^\d{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])[Tt](?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d{1,9})?(?:[Zz]|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/;
 const ALLOWED_TOP_KEYS = new Set([
   'schema',
   'phase',
@@ -43,6 +45,22 @@ const ALLOWED_TOP_KEYS = new Set([
   'size',
   'usage',
 ]);
+const ALLOWED_REPO_KEYS = new Set(['id', 'ownerId']);
+const ALLOWED_ENGINE_KEYS = new Set(['version', 'rules']);
+const ALLOWED_AUTHOR_KEYS = new Set(['firstTime', 'bot', 'maintainer']);
+const ALLOWED_COUNTS_KEYS = new Set(['blocking', 'maintainer', 'suggestion', 'new', 'resolved']);
+const ALLOWED_FINDING_KEYS = new Set(['id', 'severity', 'fingerprint', 'new']);
+const ALLOWED_SIZE_KEYS = new Set(['label', 'lines']);
+const ALLOWED_USAGE_KEYS = new Set([
+  'input',
+  'output',
+  'cacheRead',
+  'cacheWrite',
+  'usd',
+  'models',
+  'provider',
+]);
+const ALLOWED_STATES = new Set(['success', 'failure', 'pending']);
 
 const sha256 = value => createHash('sha256').update(value).digest('hex');
 const isFirstTimer = association => FIRST_TIMERS.has(association);
@@ -202,54 +220,138 @@ export function buildRunEvent({
   };
 }
 
+function isPlainObject(value) {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+function checkAllowedKeys(obj, allowed, scope, errors) {
+  for (const key of Object.keys(obj)) {
+    if (!allowed.has(key)) {
+      errors.push(scope ? `unexpected property in ${scope}: ${key}` : `unexpected property: ${key}`);
+    }
+  }
+}
+
+function checkRequiredNullableString(obj, key, maxLen, scope, errors) {
+  const label = scope ? `${scope}.${key}` : key;
+  if (!Object.hasOwn(obj, key)) {
+    errors.push(`${label} is required`);
+    return;
+  }
+  const value = obj[key];
+  if (value !== null && (typeof value !== 'string' || value.length > maxLen)) {
+    errors.push(`${label} must be null or a string of at most ${maxLen} chars`);
+  }
+}
+
+function isValidRfc3339(value) {
+  if (typeof value !== 'string' || !RFC3339_RE.test(value)) return false;
+  const year = Number(value.slice(0, 4));
+  const month = Number(value.slice(5, 7));
+  const day = Number(value.slice(8, 10));
+  const maxDay = new Date(Date.UTC(year, month, 0)).getUTCDate();
+  return day <= maxDay && !Number.isNaN(Date.parse(value));
+}
+
 /** Validates an already-serialized run event against schema/run-event.schema.json invariants. */
 export function validateRunEvent(event) {
   const errors = [];
-  if (!event || typeof event !== 'object' || Array.isArray(event)) {
+  if (!isPlainObject(event)) {
     return { valid: false, errors: ['event must be a JSON object'] };
   }
-  for (const key of Object.keys(event)) {
-    if (!ALLOWED_TOP_KEYS.has(key)) errors.push(`unexpected property: ${key}`);
-  }
+  checkAllowedKeys(event, ALLOWED_TOP_KEYS, '', errors);
   if (event.schema !== RUN_EVENT_SCHEMA) errors.push('schema must be 1');
   if (!RUN_EVENT_PHASES.includes(event.phase)) errors.push('invalid phase');
   if (!RUN_EVENT_KINDS.includes(event.kind)) errors.push('invalid kind');
-  if (typeof event.at !== 'string' || Number.isNaN(Date.parse(event.at))) errors.push('invalid at timestamp');
+  if (!isValidRfc3339(event.at)) errors.push('invalid at timestamp');
   if (!nonNegInt(event.durationMs)) errors.push('durationMs must be a non-negative integer');
-  if (event.repository !== null) {
-    if (
-      !event.repository ||
-      typeof event.repository !== 'object' ||
-      !positiveInt(event.repository.id) ||
-      !positiveInt(event.repository.ownerId)
-    ) {
+  if (!Object.hasOwn(event, 'repository')) {
+    errors.push('repository is required');
+  } else if (event.repository !== null) {
+    if (!isPlainObject(event.repository)) {
       errors.push('repository must be null or { id, ownerId } positive integers');
+    } else {
+      checkAllowedKeys(event.repository, ALLOWED_REPO_KEYS, 'repository', errors);
+      if (!positiveInt(event.repository.id) || !positiveInt(event.repository.ownerId)) {
+        errors.push('repository must be null or { id, ownerId } positive integers');
+      }
     }
   }
   if (!positiveInt(event.number)) errors.push('number must be a positive integer');
-  if (event.headSha !== null && (typeof event.headSha !== 'string' || !SHA_RE.test(event.headSha))) {
+  if (!Object.hasOwn(event, 'headSha')) {
+    errors.push('headSha is required');
+  } else if (event.headSha !== null && (typeof event.headSha !== 'string' || !SHA_RE.test(event.headSha))) {
     errors.push('headSha must be null or 7-64 lowercase hex chars');
+  }
+  if (
+    Object.hasOwn(event, 'defaultBranch') &&
+    event.defaultBranch !== null &&
+    typeof event.defaultBranch !== 'boolean'
+  ) {
+    errors.push('defaultBranch must be null or boolean');
+  }
+  if (!isPlainObject(event.engine)) {
+    errors.push('engine must be an object');
+  } else {
+    checkAllowedKeys(event.engine, ALLOWED_ENGINE_KEYS, 'engine', errors);
+    checkRequiredNullableString(event.engine, 'version', MAX_ID, 'engine', errors);
+    checkRequiredNullableString(event.engine, 'rules', MAX_ID, 'engine', errors);
+  }
+  if (!isPlainObject(event.author)) {
+    errors.push('author must be an object');
+  } else {
+    checkAllowedKeys(event.author, ALLOWED_AUTHOR_KEYS, 'author', errors);
+    for (const field of ['firstTime', 'bot', 'maintainer']) {
+      if (typeof event.author[field] !== 'boolean') {
+        errors.push(`author.${field} must be boolean`);
+      }
+    }
+  }
+  checkRequiredNullableString(event, 'language', MAX_ID, '', errors);
+  checkRequiredNullableString(event, 'mode', MAX_ID, '', errors);
+  checkRequiredNullableString(event, 'profile', MAX_ID, '', errors);
+  if (!Object.hasOwn(event, 'state')) {
+    errors.push('state is required');
+  } else if (event.state !== null && !ALLOWED_STATES.has(event.state)) {
+    errors.push('state must be success, failure, pending, or null');
   }
   if (!RUN_EVENT_OUTCOMES.includes(event.outcome)) errors.push('invalid outcome');
   if (typeof event.approved !== 'boolean') errors.push('approved must be boolean');
-  if (!Array.isArray(event.status) || event.status.some(s => !RUN_EVENT_STATUSES.includes(s))) {
+  if (!Array.isArray(event.status)) {
     errors.push('invalid status array');
+  } else {
+    const seenStatus = new Set();
+    for (const s of event.status) {
+      if (!RUN_EVENT_STATUSES.includes(s)) {
+        errors.push('invalid status array');
+        break;
+      }
+      if (seenStatus.has(s)) {
+        errors.push(`duplicate status value: ${s}`);
+        break;
+      }
+      seenStatus.add(s);
+    }
   }
-  if (
-    !event.counts ||
-    typeof event.counts !== 'object' ||
-    !['blocking', 'maintainer', 'suggestion', 'new', 'resolved'].every(k => nonNegInt(event.counts[k]))
-  ) {
+  if (!isPlainObject(event.counts)) {
     errors.push('invalid counts object');
+  } else {
+    checkAllowedKeys(event.counts, ALLOWED_COUNTS_KEYS, 'counts', errors);
+    if (!['blocking', 'maintainer', 'suggestion', 'new', 'resolved'].every(k => nonNegInt(event.counts[k]))) {
+      errors.push('invalid counts object');
+    }
   }
   if (!Array.isArray(event.findings) || event.findings.length > MAX_FINDINGS) {
     errors.push('findings must be an array of at most 200 items');
   } else {
     for (let i = 0; i < event.findings.length; i++) {
       const f = event.findings[i];
+      if (!isPlainObject(f)) {
+        errors.push(`invalid finding at index ${i}`);
+        continue;
+      }
+      checkAllowedKeys(f, ALLOWED_FINDING_KEYS, `findings[${i}]`, errors);
       if (
-        !f ||
-        typeof f !== 'object' ||
         typeof f.id !== 'string' ||
         !f.id ||
         f.id.length > MAX_ID ||
@@ -260,6 +362,45 @@ export function validateRunEvent(event) {
       ) {
         errors.push(`invalid finding at index ${i}`);
       }
+    }
+  }
+  if (!Object.hasOwn(event, 'size')) {
+    errors.push('size is required');
+  } else if (event.size !== null) {
+    if (!isPlainObject(event.size)) {
+      errors.push('size must be null or { label, lines }');
+    } else {
+      checkAllowedKeys(event.size, ALLOWED_SIZE_KEYS, 'size', errors);
+      if (typeof event.size.label !== 'string' || event.size.label.length > 8 || !nonNegInt(event.size.lines)) {
+        errors.push('invalid size object');
+      }
+    }
+  }
+  if (!Object.hasOwn(event, 'usage')) {
+    errors.push('usage is required');
+  } else if (event.usage !== null) {
+    if (!isPlainObject(event.usage)) {
+      errors.push('usage must be null or an object');
+    } else {
+      checkAllowedKeys(event.usage, ALLOWED_USAGE_KEYS, 'usage', errors);
+      for (const field of ['input', 'output', 'cacheRead', 'cacheWrite']) {
+        if (!nonNegInt(event.usage[field])) errors.push(`usage.${field} must be a non-negative integer`);
+      }
+      if (!Object.hasOwn(event.usage, 'usd')) {
+        errors.push('usage.usd is required');
+      } else if (
+        event.usage.usd !== null &&
+        (typeof event.usage.usd !== 'number' || !Number.isFinite(event.usage.usd) || event.usage.usd < 0)
+      ) {
+        errors.push('usage.usd must be null or a non-negative finite number');
+      }
+      if (
+        !Array.isArray(event.usage.models) ||
+        event.usage.models.some(m => typeof m !== 'string' || m.length > MAX_ID)
+      ) {
+        errors.push(`usage.models must be an array of strings of at most ${MAX_ID} chars`);
+      }
+      checkRequiredNullableString(event.usage, 'provider', MAX_ID, 'usage', errors);
     }
   }
   return { valid: errors.length === 0, errors };

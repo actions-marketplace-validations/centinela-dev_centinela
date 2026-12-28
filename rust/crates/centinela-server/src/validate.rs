@@ -93,12 +93,59 @@ fn check_allowed_keys(obj: &Map<String, Value>, allowed: &[&str], scope: &str) -
     Ok(())
 }
 
-fn opt_short_string(obj: &Map<String, Value>, key: &str, max_len: usize) -> Result<Option<String>, String> {
+fn req_nullable_short_string(
+    obj: &Map<String, Value>,
+    key: &str,
+    max_len: usize,
+) -> Result<Option<String>, String> {
     match obj.get(key) {
-        None | Some(Value::Null) => Ok(None),
+        Some(Value::Null) => Ok(None),
         Some(Value::String(s)) if s.chars().count() <= max_len => Ok(Some(s.clone())),
+        None => Err(format!("{key} is required")),
         Some(_) => Err(format!("{key} must be null or a string of at most {max_len} chars")),
     }
+}
+
+fn is_valid_rfc3339(input: &str) -> bool {
+    static RFC3339_RE: OnceLock<Regex> = OnceLock::new();
+    let re = RFC3339_RE.get_or_init(|| {
+        Regex::new(
+            r"^(\d{4})-(\d{2})-(\d{2})[Tt](\d{2}):(\d{2}):(\d{2})(?:\.\d{1,9})?(?:[Zz]|([+-])(\d{2}):(\d{2}))$",
+        )
+        .unwrap()
+    });
+    let Some(caps) = re.captures(input) else {
+        return false;
+    };
+    let year: u32 = caps[1].parse().unwrap_or(0);
+    let month: u32 = caps[2].parse().unwrap_or(0);
+    let day: u32 = caps[3].parse().unwrap_or(0);
+    let hour: u32 = caps[4].parse().unwrap_or(99);
+    let minute: u32 = caps[5].parse().unwrap_or(99);
+    let second: u32 = caps[6].parse().unwrap_or(99);
+
+    if !(1..=12).contains(&month) || hour > 23 || minute > 59 || second > 60 {
+        return false;
+    }
+    let is_leap = (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400);
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if is_leap => 29,
+        2 => 28,
+        _ => return false,
+    };
+    if !(1..=max_day).contains(&day) {
+        return false;
+    }
+    if let (Some(tz_h), Some(tz_m)) = (caps.get(8), caps.get(9)) {
+        let th: u32 = tz_h.as_str().parse().unwrap_or(99);
+        let tm: u32 = tz_m.as_str().parse().unwrap_or(99);
+        if th > 23 || tm > 59 {
+            return false;
+        }
+    }
+    true
 }
 
 fn req_non_neg_i64(obj: &Map<String, Value>, key: &str) -> Result<i64, String> {
@@ -158,7 +205,7 @@ pub fn validate_run_event(value: &Value) -> Result<ValidatedRunEvent, String> {
     let at = obj
         .get("at")
         .and_then(Value::as_str)
-        .filter(|s| s.len() >= 10 && s.len() <= 64 && s.contains('T'))
+        .filter(|s| s.len() <= 64 && is_valid_rfc3339(s))
         .ok_or_else(|| "invalid at timestamp".to_owned())?
         .to_owned();
 
@@ -191,8 +238,8 @@ pub fn validate_run_event(value: &Value) -> Result<ValidatedRunEvent, String> {
         .and_then(Value::as_object)
         .ok_or_else(|| "engine must be an object".to_owned())?;
     check_allowed_keys(engine, &["version", "rules"], "engine")?;
-    let engine_version = opt_short_string(engine, "version", MAX_ID)?;
-    let engine_rules = opt_short_string(engine, "rules", MAX_ID)?;
+    let engine_version = req_nullable_short_string(engine, "version", MAX_ID)?;
+    let engine_rules = req_nullable_short_string(engine, "rules", MAX_ID)?;
 
     let author = obj
         .get("author")
@@ -203,9 +250,9 @@ pub fn validate_run_event(value: &Value) -> Result<ValidatedRunEvent, String> {
     let author_bot = req_bool(author, "bot")?;
     let author_maintainer = req_bool(author, "maintainer")?;
 
-    let language = opt_short_string(obj, "language", MAX_ID)?;
-    let mode = opt_short_string(obj, "mode", MAX_ID)?;
-    let profile = opt_short_string(obj, "profile", MAX_ID)?;
+    let language = req_nullable_short_string(obj, "language", MAX_ID)?;
+    let mode = req_nullable_short_string(obj, "mode", MAX_ID)?;
+    let profile = req_nullable_short_string(obj, "profile", MAX_ID)?;
 
     let state = match obj.get("state") {
         Some(Value::Null) => None,
@@ -358,7 +405,7 @@ pub fn validate_run_event(value: &Value) -> Result<ValidatedRunEvent, String> {
                         return Err("usage.models items must be strings up to 80 chars".to_owned());
                     }
                 }
-                let provider = opt_short_string(u, "provider", MAX_ID)?;
+                let provider = req_nullable_short_string(u, "provider", MAX_ID)?;
                 (
                     Some(input),
                     Some(output),
