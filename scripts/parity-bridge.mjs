@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * Cross-runtime JSON parity harness comparing Node (`src/lib/*`) against Rust (`centinela bridge`).
- * Verifies all 27 deterministic eval fixtures (100% precision/recall) and pure core contracts.
+ * Verifies all 29 deterministic eval fixtures (100% precision/recall) and pure core contracts.
  * Fails closed when the Rust binary is missing, when zero cases run, or on any output divergence.
  */
 import assert from 'node:assert/strict';
@@ -26,6 +26,7 @@ import {
   parseMarker,
   regexRisk,
   reviewKey,
+  sanitizeProse,
   sections,
   sha256,
 } from '../src/lib/core.mjs';
@@ -74,6 +75,7 @@ const EVAL_FIXTURE_FILES = [
   'evals/fixtures/regression-learning-cases.json',
   'evals/fixtures/glob-cases.json',
   'evals/fixtures/regex-safety-cases.json',
+  'evals/fixtures/prose-cases.json',
 ];
 
 function resolveRustBin() {
@@ -897,6 +899,20 @@ export function buildParityCases() {
           }
         ),
     },
+    ...[
+      '!![a](u) !!![b](u) ![c](u)',
+      '`` ` ``![a](u)` and `kept ![b](u) <td> @x`',
+      '\\`![a](u)` and \\\\`kept ![b](u)`',
+      'www.e.test/` ![a](u) ` and [l](/`) ![b](u) `',
+      '[l](/u "`") ![a](u) `',
+      `${'`'.repeat(81)}![a](u)${'`'.repeat(81)}`,
+      'lone ` tick <b> @x\n  next line',
+    ].map(text => ({
+      name: `sanitize_prose: ${JSON.stringify(text.slice(0, 40))}`,
+      op: 'sanitize_prose',
+      input: { text, max: 400 },
+      js: () => sanitizeProse(text, 400),
+    })),
     {
       name: 'sanitize_shared_candidate: replaces private repo name and workspace prefix',
       op: 'sanitize_shared_candidate',

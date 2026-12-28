@@ -1,5 +1,5 @@
 import path from 'node:path';
-import { matcher, sha256 } from './core.mjs';
+import { matcher, sanitizeProse, sha256 } from './core.mjs';
 import {
   createFetchProvider,
   estimateCostUsd,
@@ -1400,21 +1400,7 @@ export async function askClaude({ model, prompt, config, tier = 'deep' }) {
 
 // Model output is shown to everyone on the pull request: no mentions, images or raw HTML.
 // Code spans stay literal, since GitHub never renders HTML inside them.
-const clean = (text = '', max = 700) =>
-  String(text)
-    .slice(0, max)
-    .replace(/\s*\n\s*/g, ' ')
-    .split(/(`[^`]*`)/)
-    .map(part =>
-      part.startsWith('`') && part.endsWith('`') && part.length > 1
-        ? part
-        : part
-            .replace(/@(?=\w)/g, '@\u200b')
-            .replace(/!\[/g, '[')
-            .replace(/</g, '&lt;')
-    )
-    .join('')
-    .trim();
+const clean = (text, max = 700) => sanitizeProse(text, max);
 
 const codeRef = f => `\`${f.file.replace(/`/g, "'")}${f.line > 0 ? `:${f.line}` : ''}\``;
 

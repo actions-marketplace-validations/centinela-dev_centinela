@@ -1,0 +1,26 @@
+[
+  {
+    "id": "prose-image-neutralized-outside-code",
+    "kind": "prose",
+    "text": "!![x](https://e.test/a.png) and `` ` ``![x](https://e.test/a.png)` for @org/team",
+    "expect": {
+      "mustFind": [
+        "line:[x](https://e.test/a.png) and `` ` ``[x](https://e.test/a.png)\\` for @\u200borg/team",
+        "comment:[x](https://e.test/a.png) and `` ` ``[x](https://e.test/a.png)` for @\u200borg/team"
+      ]
+    }
+  },
+  {
+    "id": "prose-code-span-kept",
+    "kind": "prose",
+    "text": "Use `![x](https://e.test/a.png)` or ``<td> ` @x``.",
+    "expect": {
+      "mustFind": [
+        "line:Use `![x](https://e.test/a.png)` or ``<td> ` @x``."
+      ],
+      "mustNotFind": [
+        "comment:Use `![x](https://e.test/a.png)` or ``<td> ` @x``."
+      ]
+    }
+  }
+]

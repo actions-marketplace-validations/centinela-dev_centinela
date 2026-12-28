@@ -4619,3 +4619,65 @@ test('tracked files point at the centinela-dev org and never at the unrelated ce
   }
   assert.deepEqual(hits, []);
 });
+
+test('model text never shows a live image in any comment, and real code spans keep their content', async () => {
+  const review = detail =>
+    renderAiComment({
+      head: 'abc1234',
+      language: 'en',
+      model: 'claude-opus-5-5',
+      files: ['a.ts'],
+      outcome: {
+        result: {
+          findings: [
+            { file: 'a.ts', line: 1, category: 'memory', severity: 'suggestion', title: 'a ` b', detail },
+          ],
+        },
+      },
+    });
+  const learning = rule =>
+    renderLearningPrBody({ addedLocal: [{ id: 'x', category: 'memory', rule }] }, { repo: 'o/r' });
+  const thread = async reason => {
+    const { resolved } = await verifyOpenThreads({
+      model: {
+        messages: {
+          create: async () => ({
+            content: [
+              { type: 'text', text: JSON.stringify({ decisions: [{ threadId: 'T1', status: 'addressed', reason }] }) },
+            ],
+          }),
+        },
+      },
+      pr: { number: 1, title: 't', head: { sha: 'abc1234' } },
+      threads: [{ id: 'T1', path: 'a.ts', line: 1, body: 'Bug', replies: [] }],
+      files: [{ filename: 'a.ts', status: 'modified', patch: '@@ -1 +1 @@\n+a' }],
+      fileAt: async () => 'a',
+      language: 'en',
+      config: defaults,
+    });
+    return resolved[0].reason;
+  };
+  const long = '`'.repeat(81);
+  for (const text of [
+    '!![x](u)',
+    '`` ` ``![x](u)`',
+    '\\` ![x](u) `',
+    'www.e.test/` ![x](u) `',
+    '[l](/`) ![x](u) `',
+    '[l](/u "`") ![x](u) `',
+    `${long}![x](u)${long}`,
+  ]) {
+    const issue = renderIssueAiComment({
+      issue: { title: 't', body: 'b' },
+      result: { summary: text, needsClarification: true, questions: [text], contributionBrief: text },
+    });
+    const reply = renderThreadReply({ result: { reply: text, outcome: 'clarified' } });
+    for (const out of [review(text), learning(text), issue, reply, await thread(text)]) {
+      assert.ok(!out.includes('!['), out);
+    }
+  }
+  const code = 'Use `![x](u)` or `` a`b <td> @x ``.';
+  assert.ok(learning(code).includes(code));
+  assert.ok(review(code).includes(code));
+  assert.ok(review(code).includes('**a \\` b**'), 'an unpaired backtick cannot pair with the next field');
+});

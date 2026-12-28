@@ -4,6 +4,9 @@ All notable changes to Centinela are documented in this file.
 
 ## [Unreleased]
 
+### Security
+- **Images, HTML and mentions in model text (`src/lib/core.mjs`, `src/lib/ai.mjs`, `src/lib/conversation.mjs`, `src/lib/issues.mjs`, `src/lib/learnings.mjs`):** the text a model writes in a comment can no longer show an image when it repeats the `!` or mixes backticks. Code spans are now found the way GitHub finds them, and a backtick without a pair is escaped. The native engine gets the same fix.
+
 ## [1.16.3] - 2026-12-28
 
 ### Fixed

@@ -551,6 +551,55 @@ export function detectLanguage(...texts) {
   return es > en ? 'es' : 'en';
 }
 
+// The whole run of `!`: removing only one would turn `!![` into a live image.
+const neutralize = text =>
+  text
+    .replace(/@(?=\w)/g, '@\u200b')
+    .replace(/!+\[/g, '[')
+    .replace(/</g, '&lt;');
+
+/** Escapes model prose for a comment, code spans included, and keeps its line breaks. */
+export const escapeProse = (text, max) => neutralize(String(text ?? '').slice(0, max)).trim();
+
+// GitHub reads a backtick after a backslash, in a bare URL or in a link target as text, not code.
+const BACKTICKS_OR_TEXT =
+  /`+|\\[\\`]|(?:(?:https?:\/\/|ftp:\/\/|www\.)[^ \t-\r]*)?\]\([ \t-\r]*[^ \t-\r]*(?:[ \t-\r]+["'(][\s\S]*)?|(?:https?:\/\/|ftp:\/\/|www\.)[^ \t-\r]*/gi;
+const MAX_BACKTICK_RUN = 80; // GitHub never opens a code span with a longer run.
+
+/** Flattens model prose to one line and neutralizes mentions, images and HTML outside code spans. */
+export function sanitizeProse(text, max) {
+  const flat = String(text ?? '')
+    .slice(0, max)
+    .replace(/\s*\n\s*/g, ' ');
+  let out = '';
+  let from = 0;
+  while (from < flat.length) {
+    BACKTICKS_OR_TEXT.lastIndex = from;
+    const match = BACKTICKS_OR_TEXT.exec(flat);
+    if (!match) break;
+    const token = match[0];
+    const end = match.index + token.length;
+    out += neutralize(flat.slice(from, match.index));
+    from = end;
+    if (token.startsWith('\\')) {
+      out += token;
+      continue;
+    }
+    const close =
+      token.startsWith('`') && token.length <= MAX_BACKTICK_RUN
+        ? [...flat.slice(end).matchAll(/`+/g)].find(run => run[0].length === token.length)
+        : null;
+    if (close) {
+      from = end + close.index + token.length;
+      out += flat.slice(match.index, from);
+    } else {
+      // Escaped, so it cannot pair with a backtick in the text rendered next to it.
+      out += neutralize(token).replace(/\\*`/g, '\\`');
+    }
+  }
+  return (out + neutralize(flat.slice(from))).trim();
+}
+
 export function sha256(value) {
   return createHash('sha256').update(value).digest('hex');
 }

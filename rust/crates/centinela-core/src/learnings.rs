@@ -754,61 +754,71 @@ pub fn sanitize_shared_candidate(
     out
 }
 
-/// Neutralizes `@mentions`, `![images]`, and `<html` in rendered prose outside backtick code spans (lookaround-free).
-pub fn sanitize_prose(text: &str, max: usize) -> String {
-    static NL_WS: OnceLock<Regex> = OnceLock::new();
-    let nl_ws = NL_WS.get_or_init(|| Regex::new(r"\s*\n\s*").unwrap());
-
-    let capped = slice_utf16(text, max);
-    let flat = nl_ws.replace_all(capped, " ");
-    let mut out = String::with_capacity(flat.len());
-    let chars: Vec<char> = flat.chars().collect();
-    let mut i = 0usize;
-
-    while i < chars.len() {
-        if chars[i] == '`'
-            && let Some(rel_close) = chars[i + 1..].iter().position(|&c| c == '`')
-        {
-            let close = i + 1 + rel_close;
-            for &c in &chars[i..=close] {
-                out.push(c);
-            }
-            i = close + 1;
-            continue;
-        }
-        let ch = chars[i];
-        if ch == '@'
-            && chars
-                .get(i + 1)
-                .is_some_and(|&n| n.is_ascii_alphanumeric() || n == '_')
-        {
-            out.push('@');
-            out.push('\u{200b}');
-        } else if ch == '!' && chars.get(i + 1) == Some(&'[') {
-            out.push('[');
-            i += 2;
-            continue;
-        } else if ch == '<' {
-            out.push_str("&lt;");
-        } else {
-            out.push(ch);
-        }
-        i += 1;
-    }
-    out.trim().to_owned()
-}
-
-/// Escapes model prose for a comment, code spans included, and keeps its line breaks.
-pub fn escape_prose(text: &str, max: usize) -> String {
+/// Neutralizes mentions, images and raw HTML, code spans included.
+fn neutralize(text: &str) -> String {
     static MENTION_RE: OnceLock<Regex> = OnceLock::new();
     static IMAGE_RE: OnceLock<Regex> = OnceLock::new();
     let mention_re = MENTION_RE.get_or_init(|| Regex::new(r"@([0-9A-Za-z_])").unwrap());
     // The whole run of `!`: removing only one would turn `!![` into a live image.
     let image_re = IMAGE_RE.get_or_init(|| Regex::new(r"!+\[").unwrap());
-    let clipped = slice_utf16(text, max);
-    let mentions = mention_re.replace_all(clipped, "@\u{200b}$1");
-    let images = image_re.replace_all(&mentions, "[");
-    images.replace('<', "&lt;").trim().to_owned()
+    let mentions = mention_re.replace_all(text, "@\u{200b}$1");
+    image_re.replace_all(&mentions, "[").replace('<', "&lt;")
+}
+
+/// GitHub never opens a code span with a longer run.
+const MAX_BACKTICK_RUN: usize = 80;
+
+/// Flattens prose to one line and neutralizes mentions, images and HTML outside code spans.
+pub fn sanitize_prose(text: &str, max: usize) -> String {
+    static NL_WS: OnceLock<Regex> = OnceLock::new();
+    static TOKEN_RE: OnceLock<Regex> = OnceLock::new();
+    static TICKS_RE: OnceLock<Regex> = OnceLock::new();
+    static ESCAPED_TICK_RE: OnceLock<Regex> = OnceLock::new();
+    let nl_ws = NL_WS.get_or_init(|| Regex::new(r"\s*\n\s*").unwrap());
+    // GitHub reads a backtick after a backslash, in a bare URL or in a link target as text, not code.
+    let token_re = TOKEN_RE.get_or_init(|| {
+        const URL: &str = r"(?i-u:https?://|ftp://|www\.)[^ \t-\r]*";
+        Regex::new(&format!(
+            r#"`+|\\[\\`]|(?:{URL})?\]\([ \t-\r]*[^ \t-\r]*(?:[ \t-\r]+["'(](?s:.*))?|{URL}"#
+        ))
+        .unwrap()
+    });
+    let ticks_re = TICKS_RE.get_or_init(|| Regex::new("`+").unwrap());
+    let escaped_tick_re = ESCAPED_TICK_RE.get_or_init(|| Regex::new(r"\\*`").unwrap());
+
+    let flat = nl_ws.replace_all(slice_utf16(text, max), " ");
+    let mut out = String::with_capacity(flat.len());
+    let mut from = 0usize;
+    while let Some(found) = token_re.find_at(&flat, from) {
+        let token = found.as_str();
+        out.push_str(&neutralize(&flat[from..found.start()]));
+        from = found.end();
+        if token.starts_with('\\') {
+            out.push_str(token);
+            continue;
+        }
+        let close = (token.starts_with('`') && token.len() <= MAX_BACKTICK_RUN)
+            .then(|| {
+                ticks_re
+                    .find_iter(&flat[found.end()..])
+                    .find(|run| run.len() == token.len())
+            })
+            .flatten();
+        if let Some(run) = close {
+            from = found.end() + run.end();
+            out.push_str(&flat[found.start()..from]);
+        } else {
+            // Escaped, so it cannot pair with a backtick in the text rendered next to it.
+            out.push_str(&escaped_tick_re.replace_all(&neutralize(token), r"\`"));
+        }
+    }
+    out.push_str(&neutralize(&flat[from..]));
+    out.trim().to_owned()
+}
+
+/// Escapes model prose for a comment, code spans included, and keeps its line breaks.
+pub fn escape_prose(text: &str, max: usize) -> String {
+    neutralize(slice_utf16(text, max)).trim().to_owned()
 }
 
 pub fn sanitize_xml_text(value: &str, max: usize) -> String {
@@ -2186,5 +2196,27 @@ mod tests {
     fn sanitize_prose_neutralizes_mentions_images_and_html_outside_code() {
         let out = sanitize_prose("Hi @alice `keep @bob <tag>` ![img](x) <script>", 400);
         assert_eq!(out, "Hi @\u{200b}alice `keep @bob <tag>` [img](x) &lt;script>");
+    }
+
+    #[test]
+    fn sanitize_prose_leaves_no_live_image_and_keeps_real_code() {
+        let long = "`".repeat(81);
+        for text in [
+            "!!![x](u)".to_owned(),
+            "`` ` ``![x](u)`".to_owned(),
+            "\\` ![x](u) `".to_owned(),
+            "www.e.test/` ![x](u) `".to_owned(),
+            "[l](/`) ![x](u) `".to_owned(),
+            "[l](/u \"`\") ![x](u) `".to_owned(),
+            format!("{long}![x](u){long}"),
+        ] {
+            let out = sanitize_prose(&text, 400);
+            assert!(!out.contains("!["), "{out}");
+        }
+        for code in ["`![x](u)`", "`` a`b ![x](u) <td> ``", "\\\\`![x](u)`"] {
+            assert_eq!(sanitize_prose(code, 400), code);
+        }
+        // An unpaired backtick must not pair with one in the next field.
+        assert_eq!(sanitize_prose("a ` b", 400), "a \\` b");
     }
 }

@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { askClaude, buildPrompt, createModel, validFindings } from '../src/lib/ai.mjs';
 import { checkIssue, checkPullRequest } from '../src/lib/checks.mjs';
 import { parseConfig, resolveConfig } from '../src/lib/config.mjs';
+import { escapeProse, sanitizeProse } from '../src/lib/core.mjs';
 import { checkBranchState, checkCiFailures, checkMigrationCollisions, checkPrOverlap } from '../src/lib/hygiene.mjs';
 import { applySuppressions, detectRegressionPulls, planLearningUpdates } from '../src/lib/learnings.mjs';
 import { applyStack } from '../src/lib/packs.mjs';
@@ -87,6 +88,11 @@ export function evaluateCase(entry) {
       labels: entry.labels ?? [],
       config,
     });
+  } else if (entry.kind === 'prose') {
+    actual = [
+      { id: `line:${sanitizeProse(entry.text, 700)}` },
+      { id: `comment:${escapeProse(entry.text, 700)}` },
+    ];
   } else {
     const raw = [
       ...checkPullRequest({
@@ -140,6 +146,7 @@ const DEFAULT_FIXTURES = [
   path.join(here, 'fixtures/regression-learning-cases.json'),
   path.join(here, 'fixtures/glob-cases.json'),
   path.join(here, 'fixtures/regex-safety-cases.json'),
+  path.join(here, 'fixtures/prose-cases.json'),
 ];
 
 export function runSuite(fixturePath = DEFAULT_FIXTURES) {
