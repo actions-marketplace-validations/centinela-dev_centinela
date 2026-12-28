@@ -21,7 +21,7 @@ use centinela_github::client::GitHubClient;
 use serde_json::json;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Mutex;
-use wiremock::matchers::{header, method, path, query_param};
+use wiremock::matchers::{body_json, header, method, path, query_param};
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
 struct SeqResponder {
@@ -145,7 +145,7 @@ async fn multi_provider_http_adapters_use_header_auth_sse_and_strict_schemas() {
     let err_sse = "data: {\"type\":\"error\",\"error\":{\"message\":\"overloaded\"}}\n\n";
     assert!(parse_anthropic_sse_str(err_sse).unwrap_err().to_string().contains("overloaded"));
 
-    // 2. Native Anthropic WIF mints fresh OIDC JWT and sends federation headers.
+    // 2. Native Anthropic WIF exchanges the OIDC JWT for an access token, as the SDK does.
     let wif_srv = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path("/oidc"))
@@ -155,10 +155,22 @@ async fn multi_provider_http_adapters_use_header_auth_sse_and_strict_schemas() {
         .mount(&wif_srv)
         .await;
     Mock::given(method("POST"))
-        .and(path("/messages"))
-        .and(header("authorization", "Bearer wif-jwt-1"))
-        .and(header("anthropic-organization-id", "org-1"))
-        .and(header("anthropic-federation-rule-id", "rule-1"))
+        .and(path("/v1/oauth/token"))
+        .and(body_json(json!({
+            "grant_type": "urn:ietf:params:oauth:grant-type:jwt-bearer",
+            "assertion": "wif-jwt-1",
+            "federation_rule_id": "rule-1",
+            "organization_id": "org-1",
+            "workspace_id": "ws-1"
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "access_token": "wif-access-1", "token_type": "Bearer", "expires_in": 600
+        })))
+        .mount(&wif_srv)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .and(header("authorization", "Bearer wif-access-1"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "model": "claude-sonnet-5-5",
             "stop_reason": "end_turn",
@@ -171,6 +183,7 @@ async fn multi_provider_http_adapters_use_header_auth_sse_and_strict_schemas() {
     let mut wif_map = HashMap::new();
     wif_map.insert("ANTHROPIC_FEDERATION_RULE_ID".to_owned(), "rule-1".to_owned());
     wif_map.insert("ANTHROPIC_ORGANIZATION_ID".to_owned(), "org-1".to_owned());
+    wif_map.insert("ANTHROPIC_WORKSPACE_ID".to_owned(), "ws-1".to_owned());
     wif_map.insert("ACTIONS_ID_TOKEN_REQUEST_URL".to_owned(), format!("{}/oidc?v=1", wif_srv.uri()));
     wif_map.insert("ACTIONS_ID_TOKEN_REQUEST_TOKEN".to_owned(), "gh-req-tok".to_owned());
     wif_map.insert("ANTHROPIC_BASE_URL".to_owned(), wif_srv.uri());

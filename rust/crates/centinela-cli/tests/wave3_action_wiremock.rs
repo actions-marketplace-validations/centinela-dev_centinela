@@ -729,7 +729,7 @@ async fn action_command_pause_and_lifecycle_reminder_work_over_wiremock() {
         .await;
     Mock::given(method("GET"))
         .and(path("/repos/o/r/issues"))
-        .and(query_param("labels", "status: needs-info"))
+        .and(query_param("labels", "needs-info"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
         .mount(&life_srv)
         .await;
@@ -744,6 +744,13 @@ async fn action_command_pause_and_lifecycle_reminder_work_over_wiremock() {
         .mount(&life_srv)
         .await;
 
+    Mock::given(method("GET"))
+        .and(path("/repos/o/r/issues"))
+        .and(query_param("sort", "created"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .mount(&life_srv)
+        .await;
+
     let life_out = Command::new(bin_path())
         .args(["action", "--lifecycle"])
         .env("CENTINELA_ENGINE", "rust")
@@ -752,7 +759,11 @@ async fn action_command_pause_and_lifecycle_reminder_work_over_wiremock() {
         .env("GITHUB_API_URL", life_srv.uri())
         .output()
         .expect("run --lifecycle");
-    assert!(life_out.status.success());
+    assert!(
+        life_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&life_out.stderr)
+    );
     let life_reqs = life_srv.received_requests().await.unwrap();
     let reminder_req = life_reqs
         .iter()

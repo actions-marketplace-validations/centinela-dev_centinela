@@ -4,6 +4,7 @@ pub mod client;
 pub mod cloud;
 pub mod event_policy;
 pub mod oidc;
+pub mod registry;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;

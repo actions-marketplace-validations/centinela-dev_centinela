@@ -17,6 +17,7 @@ pub const OPENAI_API: &str = "https://api.openai.com/v1";
 pub const GITHUB_MODELS_API: &str = "https://models.github.ai/inference";
 pub const GEMINI_API: &str = "https://generativelanguage.googleapis.com/v1beta";
 pub const REQUEST_TIMEOUT_SECS: u64 = 8 * 60;
+const OAUTH_BETA: &str = "oauth-2025-04-20";
 
 pub const AI_PROVIDERS: &[&str] = &["auto", "anthropic", "openai", "gemini", "github-models"];
 
@@ -133,6 +134,8 @@ pub struct ProviderEnv {
     pub anthropic_base_url: Option<String>,
     pub anthropic_federation_rule_id: Option<String>,
     pub anthropic_organization_id: Option<String>,
+    pub anthropic_service_account_id: Option<String>,
+    pub anthropic_workspace_id: Option<String>,
     pub anthropic_identity_token: Option<String>,
     pub anthropic_identity_token_file: Option<String>,
     pub actions_id_token_request_url: Option<String>,
@@ -154,6 +157,8 @@ impl ProviderEnv {
             anthropic_base_url: get("ANTHROPIC_BASE_URL"),
             anthropic_federation_rule_id: get("ANTHROPIC_FEDERATION_RULE_ID"),
             anthropic_organization_id: get("ANTHROPIC_ORGANIZATION_ID"),
+            anthropic_service_account_id: get("ANTHROPIC_SERVICE_ACCOUNT_ID"),
+            anthropic_workspace_id: get("ANTHROPIC_WORKSPACE_ID"),
             anthropic_identity_token: get("ANTHROPIC_IDENTITY_TOKEN"),
             anthropic_identity_token_file: get("ANTHROPIC_IDENTITY_TOKEN_FILE"),
             actions_id_token_request_url: get("ACTIONS_ID_TOKEN_REQUEST_URL"),
@@ -723,11 +728,73 @@ fn parse_anthropic_json_response(data: Value) -> ModelResponse {
 #[derive(Debug, Clone)]
 pub enum ModelAuth {
     ApiKey(String),
-    AnthropicWif {
-        identity_token: String,
-        organization_id: String,
-        federation_rule_id: String,
-    },
+    AnthropicWif { access_token: String },
+}
+
+/// Exchanges an OIDC JWT for a short-lived Anthropic access token (RFC 7523 jwt-bearer grant).
+async fn exchange_identity_token(
+    http: &reqwest::Client,
+    root: &str,
+    env: &ProviderEnv,
+    jwt: &str,
+) -> Result<String, AiError> {
+    let url = reqwest::Url::parse(root)
+        .map_err(|_| AiError::Api("centinela: invalid ANTHROPIC_BASE_URL".to_owned()))?;
+    let local = matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
+    if url.scheme() != "https" && !(url.scheme() == "http" && local) {
+        return Err(AiError::Api(
+            "centinela: refusing to send an identity token over a non-https URL".to_owned(),
+        ));
+    }
+    let mut body = Map::new();
+    for (key, value) in [
+        (
+            "grant_type",
+            Some("urn:ietf:params:oauth:grant-type:jwt-bearer"),
+        ),
+        ("assertion", Some(jwt)),
+        (
+            "federation_rule_id",
+            env.anthropic_federation_rule_id.as_deref(),
+        ),
+        ("organization_id", env.anthropic_organization_id.as_deref()),
+        (
+            "service_account_id",
+            env.anthropic_service_account_id.as_deref(),
+        ),
+        ("workspace_id", env.anthropic_workspace_id.as_deref()),
+    ] {
+        if let Some(v) = value {
+            body.insert(key.to_owned(), json!(v));
+        }
+    }
+    let resp = http
+        .post(format!("{root}/v1/oauth/token"))
+        .header(
+            "anthropic-beta",
+            format!("{OAUTH_BETA},oidc-federation-2026-04-01"),
+        )
+        .timeout(Duration::from_secs(20))
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| AiError::Transport(e.to_string()))?;
+    let status = resp.status().as_u16();
+    let data: Value = resp.json().await.unwrap_or(Value::Null);
+    // Only the RFC 6749 error code is safe to log: the rest of the body may echo the assertion.
+    data.get("access_token")
+        .and_then(Value::as_str)
+        .filter(|t| (200..300).contains(&status) && !t.is_empty())
+        .map(ToOwned::to_owned)
+        .ok_or_else(|| {
+            let code = data
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("no access token");
+            AiError::Api(format!(
+                "centinela: Anthropic token exchange failed with {status}: {code}"
+            ))
+        })
 }
 
 #[derive(Debug, Clone)]
@@ -765,10 +832,12 @@ impl ModelClient {
                 ModelAuth::ApiKey(env.anthropic_api_key.clone().unwrap_or_default()),
             )),
             ProviderKind::AnthropicWif => {
+                // No redirects: neither the JWT nor the access token may reach another host.
                 let http = reqwest::Client::builder()
+                    .redirect(reqwest::redirect::Policy::none())
                     .build()
                     .map_err(|e| AiError::Transport(e.to_string()))?;
-                let token = if let Some(path) = env
+                let jwt = if let Some(path) = env
                     .anthropic_identity_token_file
                     .as_deref()
                     .filter(|s| !s.is_empty())
@@ -794,22 +863,15 @@ impl ModelClient {
                         .filter(|s| !s.is_empty())
                         .ok_or(AiError::NotConfigured)?
                 };
+                let base = env.anthropic_base_url.as_deref().unwrap_or(ANTHROPIC_API);
+                let base = base.trim_end_matches('/');
+                // Like the SDK, accept a base URL without `/v1`.
+                let root = base.strip_suffix("/v1").unwrap_or(base);
+                let access_token = exchange_identity_token(&http, root, env, &jwt).await?;
                 Ok(Self {
                     provider: ProviderKind::AnthropicWif,
-                    base_url: env
-                        .anthropic_base_url
-                        .as_deref()
-                        .unwrap_or(ANTHROPIC_API)
-                        .trim_end_matches('/')
-                        .to_owned(),
-                    auth: ModelAuth::AnthropicWif {
-                        identity_token: token,
-                        organization_id: env.anthropic_organization_id.clone().unwrap_or_default(),
-                        federation_rule_id: env
-                            .anthropic_federation_rule_id
-                            .clone()
-                            .unwrap_or_default(),
-                    },
+                    base_url: format!("{root}/v1"),
+                    auth: ModelAuth::AnthropicWif { access_token },
                     http,
                 })
             }
@@ -913,19 +975,14 @@ impl ModelClient {
             .header("content-type", "application/json")
             .timeout(Duration::from_secs(REQUEST_TIMEOUT_SECS));
 
+        let mut betas = betas.to_vec();
         match &self.auth {
             ModelAuth::ApiKey(key) => {
                 builder = builder.header("x-api-key", key);
             }
-            ModelAuth::AnthropicWif {
-                identity_token,
-                organization_id,
-                federation_rule_id,
-            } => {
-                builder = builder
-                    .header("authorization", format!("Bearer {identity_token}"))
-                    .header("anthropic-organization-id", organization_id)
-                    .header("anthropic-federation-rule-id", federation_rule_id);
+            ModelAuth::AnthropicWif { access_token } => {
+                builder = builder.header("authorization", format!("Bearer {access_token}"));
+                betas.push(OAUTH_BETA.to_owned());
             }
         }
         if !betas.is_empty() {
@@ -964,6 +1021,11 @@ impl ModelClient {
         }
         if stream {
             payload.insert("stream".to_owned(), Value::Bool(true));
+        }
+        if self.provider == ProviderKind::AnthropicWif
+            && let Some(fallbacks) = &req.fallbacks
+        {
+            payload.insert("fallbacks".to_owned(), json!(fallbacks));
         }
 
         let resp = self
@@ -1110,7 +1172,7 @@ impl ModelClient {
 
         let key = match &self.auth {
             ModelAuth::ApiKey(k) => k.as_str(),
-            ModelAuth::AnthropicWif { identity_token, .. } => identity_token.as_str(),
+            ModelAuth::AnthropicWif { access_token } => access_token.as_str(),
         };
         let resp = self
             .http
@@ -1342,7 +1404,7 @@ impl ModelClient {
 
         let key = match &self.auth {
             ModelAuth::ApiKey(k) => k.as_str(),
-            ModelAuth::AnthropicWif { identity_token, .. } => identity_token.as_str(),
+            ModelAuth::AnthropicWif { access_token } => access_token.as_str(),
         };
         let resp = self
             .http

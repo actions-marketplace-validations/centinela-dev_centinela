@@ -1,5 +1,6 @@
 //! Native GitHub Actions orchestrator (`centinela action`) matching `src/centinela.mjs`.
 
+use crate::engine::delegate_to_node;
 use crate::external_tools::{find_ast_grep_findings, find_typos};
 use centinela_ai::budget::{
     AI_MANUAL_MARKER, AI_MARKER, EstimateReviewCostInput, add_ai_cost, apply_review_cost_cap,
@@ -16,11 +17,11 @@ use centinela_ai::issues::{
     triage_issue_with_ai,
 };
 use centinela_ai::providers::{
-    AI_PROVIDERS, ModelClient, ProviderEnv, ai_configured, invalid_provider_setting,
-    resolve_model_for_provider, resolve_provider,
+    AI_PROVIDERS, ModelClient, ProviderEnv, ProviderKind, TokenUsage, ai_configured,
+    invalid_provider_setting, resolve_model_for_provider, resolve_provider,
 };
 use centinela_ai::review::{
-    BuildPromptInput, PrContext, RenderAiCommentInput, ask_claude, build_prompt,
+    BuildPromptInput, BuiltPrompt, PrContext, RenderAiCommentInput, ask_claude, build_prompt,
     count_prompt_tokens, explore_context, finding_fingerprint, load_file_contents,
     load_project_rules, load_related_files, plan_inline, posted_fingerprints, read_ai_blobs,
     read_ai_findings, read_ai_head, read_ai_run_timestamps, render_ai_comment, review_body,
@@ -28,7 +29,7 @@ use centinela_ai::review::{
     serialize_findings, valid_findings, verify_findings,
 };
 use centinela_core::checks::{
-    DependencyInfo, PrCommit, PrFile, PrTotals, PullRequestCheckInput, check_issue,
+    DependencyInfo, GlossaryEntry, PrCommit, PrFile, PrTotals, PullRequestCheckInput, check_issue,
     check_pull_request_with_warn, size_of,
 };
 use centinela_core::commands::{
@@ -42,11 +43,14 @@ use centinela_core::core::{
 use centinela_core::enrich::{changed_dependencies, locale_gaps_with_reader, pinned_version};
 use centinela_core::hash::{review_key, rules_version};
 use centinela_core::hygiene::{
-    BranchPrBase, BranchPrInfo, CheckRunInfo, CheckRunOutput, OpenPullInfo, check_branch_state,
-    check_ci_failures, check_migration_collisions, check_pr_overlap,
+    BranchPrInfo, CheckRunInfo, OpenPullInfo, check_branch_state, check_ci_failures,
+    check_migration_collisions, check_pr_overlap,
 };
 use centinela_core::language::detect_language;
-use centinela_core::learnings::{apply_suppressions, parse_learnings_doc};
+use centinela_core::learnings::{
+    apply_suppressions, learning_stacks_for, merge_learning_layers, parse_learnings_doc,
+    select_learnings_for_files,
+};
 use centinela_core::lifecycle::{
     DAY_MS, last_activity, lifecycle_action, lifecycle_comment, reminder_at,
 };
@@ -64,16 +68,21 @@ use centinela_core::workflows::{WorkflowFile, is_workflow_or_action};
 use centinela_github::client::GitHubClient;
 use centinela_github::cloud::CloudReporter;
 use centinela_github::oidc::OidcEnv;
+use centinela_github::registry::{NPM_REGISTRY, RegistryInfo, registry_info};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write as _;
 use std::path::Path;
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const CONFIG_PATH: &str = ".github/centinela.json";
 const MONTHLY_COMMENTS_LIMIT: usize = 3000;
+const MAX_DEPENDENCIES: usize = 10;
+const BACKFILL_LIMIT: usize = 10;
+const BACKFILL_SCAN: usize = 50;
 const CANONICAL_DEFAULTS: &str = include_str!("../../../../src/defaults.json");
 
 fn now_epoch_ms() -> i64 {
@@ -815,12 +824,50 @@ async fn is_verified_maintainer(
     if association == Some("OWNER") {
         return true;
     }
-    if let Ok(perm) = client.collaborator_permission(login.unwrap_or("")).await {
-        return perm
-            .as_deref()
-            .is_some_and(|p| WRITE_PERMISSIONS.contains(&p));
+    // Association alone also covers read-only collaborators, so a failed lookup fails closed.
+    client
+        .collaborator_permission(login.unwrap_or(""))
+        .await
+        .ok()
+        .flatten()
+        .is_some_and(|p| WRITE_PERMISSIONS.contains(&p.as_str()))
+}
+
+/// Whether this run needs the learning pass, which only the Node engine implements.
+fn needs_node_engine(target: &ActionTarget, config: &Value, now_ms: i64) -> bool {
+    // 1970-01-01 was a Thursday.
+    let monday = (now_ms.div_euclid(DAY_MS) + 4).rem_euclid(7) == 1;
+    let weekly = config
+        .pointer("/learnings/weeklyPr")
+        .and_then(Value::as_bool)
+        == Some(true);
+    target.kind == "learn"
+        || target.command.as_ref().is_some_and(|c| c.name == "learn")
+        || (target.kind == "lifecycle" && weekly && monday)
+        || is_labeled(target, config, "learn")
+}
+
+fn is_labeled(target: &ActionTarget, config: &Value, key: &str) -> bool {
+    target.action.as_deref() == Some("labeled")
+        && target.event_label.is_some()
+        && target.event_label.as_deref()
+            == config
+                .pointer(&format!("/labels/{key}/name"))
+                .and_then(Value::as_str)
+}
+
+fn model_call(model: &str, provider: ProviderKind, usage: &TokenUsage) -> ModelCallUsage {
+    ModelCallUsage {
+        model: Some(model.to_owned()),
+        provider: Some(provider.as_str().to_owned()),
+        usage: Some(RawUsage {
+            input: Some(usage.input_tokens as f64),
+            output: Some(usage.output_tokens as f64),
+            cache_read: Some(usage.cache_read_input_tokens as f64),
+            cache_write: Some(usage.cache_creation_input_tokens as f64),
+            ..Default::default()
+        }),
     }
-    association.is_some_and(|a| MAINTAINER_ASSOCIATIONS.contains(&a))
 }
 
 async fn sync_labels(
@@ -852,6 +899,7 @@ async fn sync_labels(
     Ok(())
 }
 
+#[derive(Clone)]
 pub struct RunOptions {
     pub client: GitHubClient,
     pub config: Value,
@@ -870,6 +918,10 @@ pub struct RunOptions {
     pub env: HashMap<String, String>,
     pub default_branch: Option<bool>,
     pub report_clean: bool,
+    /// Known when triage already verified the author, so the AI review does not ask again.
+    pub author_is_maintainer: Option<bool>,
+    /// Shared across a run, so an outage makes only the first event wait.
+    pub cloud: Option<Arc<CloudReporter>>,
 }
 
 impl RunOptions {
@@ -908,14 +960,8 @@ impl RunOptions {
             }
         }
         // 2. Centinela Cloud OIDC reporter (`CENTINELA_CLOUD_URL`), fail-open.
-        let oidc = OidcEnv::from_pairs(
-            self.env.get("ACTIONS_ID_TOKEN_REQUEST_URL").map(String::as_str),
-            self.env.get("ACTIONS_ID_TOKEN_REQUEST_TOKEN").map(String::as_str),
-        );
-        if let Some(reporter) = CloudReporter::from_env(
-            self.env.get("CENTINELA_CLOUD_URL").map(String::as_str),
-            oidc,
-        ) && let Err(err) = reporter.report(&event).await
+        if let Some(reporter) = &self.cloud
+            && let Err(err) = reporter.report(&event).await
         {
             log(format!("run event not reported: {err}"));
         }
@@ -1095,8 +1141,8 @@ async fn load_stack(
     client: &GitHubClient,
     base_sha: &str,
     config: &Value,
-) -> (Vec<String>, Vec<String>) {
-    let tracked = client.tree(base_sha).await.unwrap_or_default();
+) -> Result<(Vec<String>, Vec<String>), String> {
+    let tracked = client.tree(base_sha).await.map_err(|e| e.to_string())?;
     let mut packs = Vec::new();
     let mut seen = HashSet::new();
     let setting = config.get("stack");
@@ -1127,34 +1173,253 @@ async fn load_stack(
     {
         packs.push("electron".to_owned());
     }
-    (packs, tracked)
+    Ok((packs, tracked))
 }
 
-async fn load_local_learnings(
+#[derive(Default)]
+struct Learned {
+    learnings: Vec<Value>,
+    suppressions: Vec<Value>,
+    glossary: BTreeMap<String, Vec<GlossaryEntry>>,
+}
+
+/// Merges shared (global and per-stack) and repository learnings.
+async fn load_learnings(
     client: &GitHubClient,
     git_ref: &str,
     config: &Value,
-) -> (Vec<Value>, Vec<Value>) {
+    packs: &[String],
+    tracked: &[String],
+) -> Learned {
+    if config
+        .pointer("/learnings/enabled")
+        .and_then(Value::as_bool)
+        == Some(false)
+    {
+        return Learned::default();
+    }
+    let stacks = learning_stacks_for(packs, tracked);
+    let mut texts = Vec::new();
+    if let Some(shared) = config
+        .pointer("/learnings/shared")
+        .and_then(Value::as_str)
+        .and_then(parse_remote_ref)
+    {
+        let prefix = match shared.path.trim_end_matches('/') {
+            "" => "learnings",
+            path => path,
+        };
+        let mut files = vec![format!("{prefix}/global.json")];
+        files.extend(stacks.iter().map(|id| format!("{prefix}/stacks/{id}.json")));
+        for file in files {
+            let text = client.external_file_at(&shared.repo, &file, &shared.r#ref);
+            texts.extend(text.await.ok().flatten());
+        }
+    }
     let local_path = config
         .pointer("/learnings/localPath")
         .and_then(Value::as_str)
+        .filter(|p| !p.is_empty())
         .unwrap_or(".github/centinela/learnings.json");
-    let raw = client.file_at(local_path, git_ref).await.ok().flatten();
-    let parsed_val = raw
-        .as_deref()
-        .and_then(|s| serde_json::from_str::<Value>(s).ok());
-    let doc = parse_learnings_doc(parsed_val.as_ref());
-    let learnings = doc
-        .get("learnings")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let suppressions = doc
-        .get("suppressions")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    (learnings, suppressions)
+    texts.extend(client.file_at(local_path, git_ref).await.ok().flatten());
+
+    let layers: Vec<Value> = texts
+        .iter()
+        .map(|t| parse_learnings_doc(serde_json::from_str::<Value>(t).ok().as_ref()))
+        .collect();
+    let merged = merge_learning_layers(&layers, &stacks);
+    let list = |key: &str| {
+        merged
+            .get(key)
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+    };
+    Learned {
+        learnings: list("learnings"),
+        suppressions: list("suppressions"),
+        glossary: merged
+            .get("glossary")
+            .cloned()
+            .and_then(|g| serde_json::from_value(g).ok())
+            .unwrap_or_default(),
+    }
+}
+
+/// Changed npm dependencies with the license and age the registry reports.
+async fn dependency_changes(
+    client: &GitHubClient,
+    registry: &str,
+    files: &[PrFile],
+    base_sha: &str,
+    head_sha: &str,
+    now_ms: i64,
+) -> Result<Vec<DependencyInfo>, String> {
+    let mut found = Vec::new();
+    for f in files {
+        if !(f.filename == "package.json" || f.filename.ends_with("/package.json"))
+            || f.status.as_deref() == Some("removed")
+        {
+            continue;
+        }
+        let mut manifests = Vec::new();
+        for sha in [base_sha, head_sha] {
+            let text = client
+                .file_at(&f.filename, sha)
+                .await
+                .map_err(|e| e.to_string())?;
+            manifests.push(text.and_then(|t| serde_json::from_str::<Value>(&t).ok()));
+        }
+        for dep in changed_dependencies(manifests[0].as_ref(), manifests[1].as_ref()) {
+            if found.len() >= MAX_DEPENDENCIES {
+                return Ok(found);
+            }
+            let pinned = pinned_version(&dep.spec);
+            let info = match &pinned {
+                Some(v) => registry_info(client.http(), registry, &dep.name, v, now_ms).await,
+                None => RegistryInfo::default(),
+            };
+            found.push(DependencyInfo {
+                name: dep.name,
+                version: pinned.unwrap_or(dep.spec),
+                license: info.license,
+                age_days: info.age_days,
+            });
+        }
+    }
+    Ok(found)
+}
+
+/// Branch, migration, overlap and CI findings, matching `collectHygiene` in `src/lib/hygiene.mjs`.
+#[allow(clippy::too_many_arguments)]
+async fn collect_hygiene(
+    client: &GitHubClient,
+    pr: &Value,
+    number: u64,
+    files: &[PrFile],
+    commits: &[PrCommit],
+    tracked: &[String],
+    config: &Value,
+) -> Vec<Finding> {
+    let enabled = |key: &str| {
+        config
+            .pointer(&format!("/hygiene/{key}"))
+            .and_then(Value::as_bool)
+            != Some(false)
+    };
+    let head_sha = pr
+        .pointer("/head/sha")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let base_ref = pr
+        .pointer("/base/ref")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let info: BranchPrInfo = serde_json::from_value(json!({
+        "mergeable": pr.get("mergeable"),
+        "mergeable_state": pr.get("mergeable_state"),
+        "base": { "ref": base_ref },
+    }))
+    .unwrap_or_default();
+
+    let max_behind = config
+        .pointer("/hygiene/maxBehindCommits")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    // Against the branch tip: `base.sha` is where the pull request started, so it is never behind.
+    let behind_by = if max_behind > 0 && !base_ref.is_empty() {
+        client
+            .compare(base_ref, head_sha)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|c| c.get("behind_by").and_then(Value::as_i64))
+    } else {
+        None
+    };
+    let mut findings = check_branch_state(&info, behind_by, config);
+
+    let tip = if enabled("migrations")
+        && !base_ref.is_empty()
+        && files.iter().any(|f| f.status.as_deref() == Some("added"))
+    {
+        client.tree(base_ref).await.ok()
+    } else {
+        None
+    };
+    findings.extend(check_migration_collisions(
+        files,
+        tip.as_deref().unwrap_or(tracked),
+        config,
+    ));
+
+    if enabled("checkOverlap") {
+        let pulls: Vec<OpenPullInfo> = client
+            .open_pulls(20)
+            .await
+            .unwrap_or_default()
+            .iter()
+            .map(|p| OpenPullInfo {
+                number: p.get("number").and_then(Value::as_u64).unwrap_or(0),
+                title: p
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned(),
+                draft: p.get("draft").and_then(Value::as_bool) == Some(true),
+                commits: Vec::new(),
+            })
+            .collect();
+        findings.extend(check_pr_overlap(number, commits, &pulls, config));
+    }
+
+    if enabled("checkCi") {
+        let own = config
+            .get("statusContext")
+            .and_then(Value::as_str)
+            .unwrap_or("centinela")
+            .to_ascii_lowercase();
+        let mut runs = Vec::new();
+        let mut annotated = 0;
+        for raw in client.check_runs(head_sha).await.unwrap_or_default() {
+            let Ok(mut run) = serde_json::from_value::<CheckRunInfo>(raw.clone()) else {
+                continue;
+            };
+            let failed = run.status == "completed"
+                && matches!(
+                    run.conclusion.as_deref(),
+                    Some("failure" | "timed_out" | "action_required")
+                )
+                && !run.name.to_ascii_lowercase().contains(&own);
+            if let Some(id) = raw.get("id").and_then(Value::as_u64)
+                && failed
+                && annotated < 3
+            {
+                annotated += 1;
+                let notes = client
+                    .check_run_annotations(id, 10)
+                    .await
+                    .unwrap_or_default();
+                run.annotations = notes
+                    .into_iter()
+                    .filter_map(|a| serde_json::from_value(a).ok())
+                    .collect();
+            }
+            runs.push(run);
+        }
+        findings.extend(check_ci_failures(&runs, config));
+    }
+    findings
+}
+
+fn welcome_for(assoc: Option<&str>, config: &Value, tracked: &[String]) -> Option<WelcomeInfo> {
+    is_first_timer(assoc).then(|| WelcomeInfo {
+        link: config
+            .pointer("/links/contributing")
+            .filter(|v| !v.is_null())
+            .cloned()
+            .or_else(|| find_contributing(tracked).map(Value::String)),
+    })
 }
 
 /// Native pull-request triage matching `src/centinela.mjs:triagePullRequest`.
@@ -1238,9 +1503,10 @@ pub async fn triage_pull_request(
         });
     if is_automation && !options.force {
         if !options.dry_run {
-            let _ = client
-                .set_status(head_sha, "success", "Skipped: automation author")
-                .await;
+            let skipped = client.set_status(head_sha, "success", "Skipped: automation author");
+            if let Err(err) = skipped.await {
+                log(format!("could not set the skipped status: {err}"));
+            }
         }
         log(format!("#{number} skipped: automation author"));
         return Ok(None);
@@ -1267,9 +1533,10 @@ pub async fn triage_pull_request(
             } else {
                 format!("Skipped: {skip}")
             };
-            let _ = client
-                .set_status(head_sha, if awaiting { "pending" } else { "success" }, &desc)
-                .await;
+            let state = if awaiting { "pending" } else { "success" };
+            if let Err(err) = client.set_status(head_sha, state, &desc).await {
+                log(format!("could not set the skipped status: {err}"));
+            }
         }
         log(format!("#{number} skipped: {skip}"));
         return Ok(None);
@@ -1314,7 +1581,12 @@ pub async fn triage_pull_request(
             .as_ref()
             .is_some_and(|p| p.approved.is_some() && p.tree.is_some());
     let tree = if approved_sha.is_some() || carry {
-        client.commit_tree(head_sha).await.ok()
+        Some(
+            client
+                .commit_tree(head_sha)
+                .await
+                .map_err(|e| e.to_string())?,
+        )
     } else {
         None
     };
@@ -1322,7 +1594,10 @@ pub async fn triage_pull_request(
         && tree.is_some()
         && previous.as_ref().and_then(|p| p.tree.as_deref()) == tree.as_deref();
     if labeled && approved_sha.is_none() && !carrying && !options.dry_run {
-        let _ = client.remove_label(number, override_label).await;
+        client
+            .remove_label(number, override_label)
+            .await
+            .map_err(|e| e.to_string())?;
     }
 
     let opt_in = config
@@ -1365,7 +1640,7 @@ pub async fn triage_pull_request(
     let files: Vec<PrFile> = raw_files.iter().map(map_pr_file).collect();
     let commits: Vec<PrCommit> = raw_commits.iter().map(map_pr_commit).collect();
 
-    let (packs, tracked) = load_stack(client, base_sha, config).await;
+    let (packs, tracked) = load_stack(client, base_sha, config).await?;
     let applied = apply_stack(config, &packs, &tracked);
     let mut effective = applied.config;
     let rules = applied.rules;
@@ -1403,34 +1678,9 @@ pub async fn triage_pull_request(
         });
     }
 
-    // Read base/head contents for changed package.json dependencies & locale parity.
+    let dependencies =
+        dependency_changes(client, NPM_REGISTRY, &files, base_sha, head_sha, started_at).await?;
     let mut head_cache: HashMap<String, Option<String>> = HashMap::new();
-    let mut dependencies: Vec<DependencyInfo> = Vec::new();
-    for f in &files {
-        if f.filename == "package.json" || f.filename.ends_with("/package.json") {
-            let base_pkg = client.file_at(&f.filename, base_sha).await.ok().flatten();
-            let head_pkg = if f.status.as_deref() == Some("removed") {
-                None
-            } else {
-                client.file_at(&f.filename, head_sha).await.ok().flatten()
-            };
-            head_cache.insert(f.filename.clone(), head_pkg.clone());
-            let base_val = base_pkg
-                .as_deref()
-                .and_then(|s| serde_json::from_str::<Value>(s).ok());
-            let head_val = head_pkg
-                .as_deref()
-                .and_then(|s| serde_json::from_str::<Value>(s).ok());
-            for dep in changed_dependencies(base_val.as_ref(), head_val.as_ref()) {
-                dependencies.push(DependencyInfo {
-                    name: dep.name,
-                    version: pinned_version(&dep.spec).unwrap_or(dep.spec),
-                    license: None,
-                    age_days: None,
-                });
-            }
-        }
-    }
     // Pre-fetch locale parity sibling files if configured.
     if let Some(lp) = effective.pointer("/language/localeParity")
         && let Some(dir) = lp.get("dir").and_then(Value::as_str)
@@ -1495,7 +1745,10 @@ pub async fn triage_pull_request(
             None if req => {
                 return Err("centinela: typos binary is required (CENTINELA_REQUIRE_TYPOS=1) but was not found".to_owned());
             }
-            None => Vec::new(),
+            None => {
+                log("typos binary not found; spelling check skipped".to_owned());
+                Vec::new()
+            }
         }
     } else {
         Vec::new()
@@ -1523,80 +1776,18 @@ pub async fn triage_pull_request(
             None if req => {
                 return Err("centinela: ast-grep binary is required (CENTINELA_REQUIRE_AST_GREP=1) but was not found".to_owned());
             }
-            None => Vec::new(),
+            None => {
+                log("no usable ast-grep binary found; structural rules skipped".to_owned());
+                Vec::new()
+            }
         }
     } else {
         Vec::new()
     };
 
-    // Hygiene checks (branch mergeability, migration collisions, PR overlap, CI failures).
-    let mut hygiene_findings = Vec::new();
-    let branch_pr = BranchPrInfo {
-        mergeable: pr.get("mergeable").and_then(Value::as_bool),
-        mergeable_state: pr
-            .get("mergeable_state")
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned),
-        base: Some(BranchPrBase {
-            ref_name: Some(base_ref.to_owned()),
-        }),
-    };
-    let compare = client.compare(base_sha, head_sha).await.ok().flatten();
-    let behind_by = compare
-        .as_ref()
-        .and_then(|c| c.get("behind_by"))
-        .and_then(Value::as_i64);
-    hygiene_findings.extend(check_branch_state(&branch_pr, behind_by, &effective));
-    let other_open_raw = client.open_pulls(20).await.unwrap_or_default();
-    let mut other_pulls: Vec<OpenPullInfo> = Vec::new();
-    for p in other_open_raw {
-        let pnum = p.get("number").and_then(Value::as_u64).unwrap_or(0);
-        if pnum == number {
-            continue;
-        }
-        other_pulls.push(OpenPullInfo {
-            number: pnum,
-            title: p.get("title").and_then(Value::as_str).unwrap_or("").to_owned(),
-            draft: p.get("draft").and_then(Value::as_bool) == Some(true),
-            commits: Vec::new(),
-        });
-    }
-    hygiene_findings.extend(check_migration_collisions(&files, &tracked, &effective));
-    hygiene_findings.extend(check_pr_overlap(number, &commits, &other_pulls, &effective));
-    let raw_checks = client.check_runs(head_sha).await.unwrap_or_default();
-    let check_infos: Vec<CheckRunInfo> = raw_checks
-        .iter()
-        .map(|r| CheckRunInfo {
-            name: r.get("name").and_then(Value::as_str).unwrap_or("").to_owned(),
-            status: r
-                .get("status")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned(),
-            conclusion: r
-                .get("conclusion")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned),
-            html_url: r
-                .get("html_url")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned),
-            output: Some(CheckRunOutput {
-                title: r
-                    .pointer("/output/title")
-                    .and_then(Value::as_str)
-                    .map(ToOwned::to_owned),
-                summary: r
-                    .pointer("/output/summary")
-                    .and_then(Value::as_str)
-                    .map(ToOwned::to_owned),
-            }),
-            annotations: Vec::new(),
-        })
-        .collect();
-    hygiene_findings.extend(check_ci_failures(&check_infos, &effective));
-
-    let (_learnings, suppressions) = load_local_learnings(client, base_ref, &effective).await;
+    let hygiene_findings =
+        collect_hygiene(client, &pr, number, &files, &commits, &tracked, &effective).await;
+    let learned = load_learnings(client, base_ref, &effective, &packs, &tracked).await;
 
     let totals = PrTotals {
         files: pr
@@ -1605,7 +1796,6 @@ pub async fn triage_pull_request(
             .map(|n| n as usize),
         commits: pr.get("commits").and_then(Value::as_u64).map(|n| n as usize),
     };
-    let empty_glossary = BTreeMap::new();
     let check_input = PullRequestCheckInput {
         title,
         body: pr_body,
@@ -1620,14 +1810,14 @@ pub async fn triage_pull_request(
         locale_gaps: &gaps,
         dependencies: &dependencies,
         typos: &typos,
-        glossary: &empty_glossary,
+        glossary: &learned.glossary,
     };
     let mut raw_findings = check_pull_request_with_warn(&check_input, &mut |w| log(w.to_owned()));
     raw_findings.extend(ast_findings);
     raw_findings.extend(hygiene_findings);
 
     let relaxed = apply_team_relaxation(raw_findings, author_is_maintainer, &effective);
-    let filtered = apply_suppressions(&relaxed, &suppressions);
+    let filtered = apply_suppressions(&relaxed, &learned.suppressions);
     let compared = compare_findings(
         &filtered,
         previous.as_ref().and_then(|p| p.seen.as_deref()),
@@ -1638,20 +1828,14 @@ pub async fn triage_pull_request(
         if carry_approval(previous.as_ref(), tree.as_deref(), &findings) {
             approved_sha = Some(head_sha.to_owned());
         } else if !options.dry_run {
-            let _ = client.remove_label(number, override_label).await;
+            client
+                .remove_label(number, override_label)
+                .await
+                .map_err(|e| e.to_string())?;
         }
     }
 
-    let welcome = if is_first_timer(assoc) {
-        let link = config
-            .pointer("/links/contributing")
-            .filter(|v| !v.is_null())
-            .cloned()
-            .or_else(|| find_contributing(&tracked).map(Value::String));
-        Some(WelcomeInfo { link })
-    } else {
-        None
-    };
+    let welcome = welcome_for(assoc, config, &tracked);
 
     let approved = approved_sha.is_some();
     let result = outcome(&findings, approved);
@@ -1663,6 +1847,8 @@ pub async fn triage_pull_request(
     let mut thread_progress: Option<ThreadProgress> = None;
     let mut shared_model: Option<ModelClient> = None;
     let mut triage_calls: Vec<ModelCallUsage> = Vec::new();
+    // Only maintainer threads the author still has to fix keep waiting-on-author.
+    let mut author_owes_maintainer = false;
     let raw_threads = client.review_threads(number).await.unwrap_or_default();
     if !raw_threads.is_empty() {
         let (own_open, other_open) =
@@ -1720,7 +1906,10 @@ pub async fn triage_pull_request(
         let mut resolved_now: Vec<Value> = Vec::new();
         if !candidates.is_empty() && ai_configured(&prov_env, cfg_provider) {
             if shared_model.is_none() {
-                shared_model = ModelClient::from_env(&prov_env, cfg_provider).await.ok();
+                match ModelClient::from_env(&prov_env, cfg_provider).await {
+                    Ok(model) => shared_model = Some(model),
+                    Err(err) => log(format!("thread verification failed: {err}")),
+                }
             }
             if let Some(ref model) = shared_model {
                 let pr_ctx = PrContext {
@@ -1741,18 +1930,11 @@ pub async fn triage_pull_request(
                     &effective,
                 )
                 .await;
+                if let Some(err) = &check.error {
+                    log(format!("thread verification: {err}"));
+                }
                 for call in check.calls {
-                    triage_calls.push(ModelCallUsage {
-                        model: Some(call.model),
-                        provider: Some(model.provider().as_str().to_owned()),
-                        usage: Some(RawUsage {
-                            input: Some(call.usage.input_tokens as f64),
-                            output: Some(call.usage.output_tokens as f64),
-                            cache_read: Some(call.usage.cache_read_input_tokens as f64),
-                            cache_write: Some(call.usage.cache_creation_input_tokens as f64),
-                            ..Default::default()
-                        }),
-                    });
+                    triage_calls.push(model_call(&call.model, model.provider(), &call.usage));
                 }
                 let checked_ids: HashSet<&str> = candidates.iter().map(|t| t.id.as_str()).collect();
                 remaining_own.retain(|t| !checked_ids.contains(t.id.as_str()));
@@ -1808,6 +1990,9 @@ pub async fn triage_pull_request(
             }
         }
 
+        author_owes_maintainer = remaining_own
+            .iter()
+            .any(|t| t.severity == "maintainer" && !t.pending_maintainer);
         if !resolved_now.is_empty() || !remaining_own.is_empty() || !other_open.is_empty() {
             thread_progress = Some(ThreadProgress {
                 sha: head_sha.chars().take(7).collect(),
@@ -1874,7 +2059,14 @@ pub async fn triage_pull_request(
             now,
             &effective,
         );
-        if quota.allowed {
+        if !quota.allowed {
+            log(format!(
+                "#{number} auto AI review paused ({}: {}/hr, {} total); comment /centinela review when ready",
+                quota.reason.as_deref().unwrap_or("limit"),
+                quota.in_last_hour,
+                quota.total
+            ));
+        } else {
             let prov = shared_model
                 .as_ref()
                 .map(|m| m.provider())
@@ -1959,7 +2151,7 @@ pub async fn triage_pull_request(
         .pointer("/labels/readyForMaintainer/name")
         .and_then(Value::as_str);
 
-    if result.blocking {
+    if result.blocking || (!approved && author_owes_maintainer) {
         wanted.insert(waiting_name.to_owned());
     }
     if result.maintainer {
@@ -1968,6 +2160,7 @@ pub async fn triage_pull_request(
     let has_ci_fail = findings.iter().any(|f| f.id == "ci-failure");
     if result.state == "success"
         && !has_ci_fail
+        && (approved || !author_owes_maintainer)
         && let Some(ready) = ready_name
     {
         wanted.insert(ready.to_owned());
@@ -2044,10 +2237,68 @@ pub async fn triage_pull_request(
     options.report_event(&Value::Object(ev), log).await;
 
     if will_consider_auto_ai && auto_allowed {
-        let _ = run_ai_review(options, false, false, tier, true, log).await;
+        let auto_options = RunOptions {
+            config: effective.clone(),
+            author_is_maintainer: Some(author_is_maintainer),
+            ..options.clone()
+        };
+        if let Err(err) = run_ai_review(&auto_options, false, false, tier, true, log).await {
+            log(format!("auto AI review ({tier}) failed: {err}"));
+        }
     }
 
     Ok(Some((findings, result)))
+}
+
+/// Replaces an over-limit estimate with the provider's exact count when it has one.
+async fn check_prompt_limit(
+    model: &ModelClient,
+    prompt: &mut BuiltPrompt,
+    config: &Value,
+    tier: &str,
+    max_tokens: usize,
+) {
+    if prompt.too_large
+        && let Ok(Some(exact)) = count_prompt_tokens(model, prompt, config, tier).await
+    {
+        prompt.tokens = exact as usize;
+        prompt.too_large = prompt.tokens > max_tokens;
+    }
+}
+
+/// Keeps one paid model call for the cost total and reports it in the log and step summary.
+fn record_usage(
+    options: &RunOptions,
+    calls: &mut Vec<ModelCallUsage>,
+    phase: &str,
+    model: &str,
+    provider: ProviderKind,
+    usage: &TokenUsage,
+    log: &mut dyn FnMut(String),
+) {
+    if usage.input_tokens
+        + usage.output_tokens
+        + usage.cache_read_input_tokens
+        + usage.cache_creation_input_tokens
+        == 0
+    {
+        return;
+    }
+    let call = model_call(model, provider, usage);
+    let spent = format_usage_telemetry(model, call.usage.as_ref(), Some(provider), now_epoch_ms());
+    calls.push(call);
+    let line = format!("usage ({phase}, {model}): {spent}");
+    append_step_summary(&options.env, &format!("- PR #{} {line}\n", options.number));
+    log(line);
+}
+
+/// Best-effort: a missing or read-only summary file never fails the run.
+fn append_step_summary(env: &HashMap<String, String>, text: &str) {
+    if let Some(path) = env.get("GITHUB_STEP_SUMMARY").filter(|p| !p.is_empty())
+        && let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path)
+    {
+        let _ = file.write_all(text.as_bytes());
+    }
 }
 
 /// Native AI PR review matching `src/centinela.mjs:runAiReview`.
@@ -2127,7 +2378,7 @@ pub async fn run_ai_review(
         .map(|a| a.iter().filter_map(Value::as_str).map(ToOwned::to_owned).collect())
         .unwrap_or_default();
     let rules = load_project_rules(client, base_ref, &rule_paths).await;
-    let (packs, tracked) = load_stack(client, base_sha, config).await;
+    let (packs, tracked) = load_stack(client, base_sha, config).await?;
     let raw_review_comments = client.review_comments(number).await.unwrap_or_default();
     let raw_checks = client.check_runs(head_sha).await.unwrap_or_default();
     let linked_issues = load_linked_issues(client, title, pr_body, &options.repo, 3).await;
@@ -2158,7 +2409,15 @@ pub async fn run_ai_review(
         Vec::new()
     };
 
-    let (learnings, _suppressions) = load_local_learnings(client, base_ref, config).await;
+    let learned = load_learnings(client, base_ref, config, &packs, &tracked).await;
+    let review_names: Vec<String> = review_files.iter().map(|f| f.filename.clone()).collect();
+    let learnings =
+        select_learnings_for_files(&learned.learnings, &learned.suppressions, &review_names, 25);
+    let glossary: Vec<Value> = learned
+        .glossary
+        .get(language)
+        .map(|entries| entries.iter().map(|g| json!(g)).collect())
+        .unwrap_or_default();
     let existing_reviews: Vec<Value> = raw_review_comments
         .iter()
         .filter(|c| {
@@ -2249,7 +2508,7 @@ pub async fn run_ai_review(
         rules: &rules,
         path_instructions: &[],
         learnings: &learnings,
-        glossary: &[],
+        glossary: &glossary,
         existing_reviews: &existing_reviews,
         ci_failures: &ci_failures,
         linked_issues: &linked_issues,
@@ -2276,13 +2535,16 @@ pub async fn run_ai_review(
     };
 
     let mut effective_tier = tier.to_owned();
-    let mut effective_agentic = config.pointer("/ai/agentic").and_then(Value::as_bool) != Some(false);
-    if prompt.too_large
-        && let Ok(Some(exact)) = count_prompt_tokens(model, &prompt, config, &effective_tier).await
-    {
-        prompt.tokens = exact as usize;
-        prompt.too_large = (exact as usize) > effective_max_tokens;
-    }
+    let mut effective_agentic =
+        config.pointer("/ai/agentic").and_then(Value::as_bool) != Some(false);
+    check_prompt_limit(
+        model,
+        &mut prompt,
+        config,
+        &effective_tier,
+        effective_max_tokens,
+    )
+    .await;
 
     let cap = apply_review_cost_cap(&EstimateReviewCostInput {
         prompt_tokens: prompt.tokens,
@@ -2296,13 +2558,20 @@ pub async fn run_ai_review(
     if cap.downgraded {
         effective_tier = cap.tier;
         effective_agentic = cap.agentic;
+        log(format!(
+            "#{number} AI review downgraded for per-review budget: {tier} -> {effective_tier}, agentic={effective_agentic}"
+        ));
+    }
+    if cap.still_over_cap {
+        log(format!(
+            "#{number} AI review worst-case estimate still exceeds ai.maxCostUsdPerReview"
+        ));
     }
 
     let mut model_calls: Vec<ModelCallUsage> = Vec::new();
     let mut explored_summary = String::new();
-    if !prompt.too_large
-        && effective_agentic
-        && let Ok(explored) = explore_context(
+    if !prompt.too_large && effective_agentic {
+        let explored = explore_context(
             model,
             &prompt,
             client,
@@ -2312,7 +2581,7 @@ pub async fn run_ai_review(
             &effective_tier,
         )
         .await
-    {
+        .map_err(|e| e.to_string())?;
         let exp_model = resolve_model_for_provider(
             config
                 .pointer("/ai/fastModel")
@@ -2321,18 +2590,16 @@ pub async fn run_ai_review(
             Some(model.provider()),
             Some("fast"),
         );
-        for u in explored.usages {
-            model_calls.push(ModelCallUsage {
-                model: Some(exp_model.clone()),
-                provider: Some(model.provider().as_str().to_owned()),
-                usage: Some(RawUsage {
-                    input: Some(u.input_tokens as f64),
-                    output: Some(u.output_tokens as f64),
-                    cache_read: Some(u.cache_read_input_tokens as f64),
-                    cache_write: Some(u.cache_creation_input_tokens as f64),
-                    ..Default::default()
-                }),
-            });
+        for u in &explored.usages {
+            record_usage(
+                options,
+                &mut model_calls,
+                "explore",
+                &exp_model,
+                model.provider(),
+                u,
+                log,
+            );
         }
         if !explored.context.is_empty() {
             explored_summary = explored.context;
@@ -2343,7 +2610,7 @@ pub async fn run_ai_review(
                 rules: &rules,
                 path_instructions: &[],
                 learnings: &learnings,
-                glossary: &[],
+                glossary: &glossary,
                 existing_reviews: &existing_reviews,
                 ci_failures: &ci_failures,
                 linked_issues: &linked_issues,
@@ -2355,6 +2622,14 @@ pub async fn run_ai_review(
                 max_input_tokens: Some(effective_max_tokens),
                 config,
             });
+            check_prompt_limit(
+                model,
+                &mut prompt,
+                config,
+                &effective_tier,
+                effective_max_tokens,
+            )
+            .await;
         }
     }
 
@@ -2377,30 +2652,23 @@ pub async fn run_ai_review(
             .await
             .map_err(|e| e.to_string())?;
         used_model = ask.model;
-        let raw_u = RawUsage {
-            input: Some(ask.usage.input_tokens as f64),
-            output: Some(ask.usage.output_tokens as f64),
-            cache_read: Some(ask.usage.cache_read_input_tokens as f64),
-            cache_write: Some(ask.usage.cache_creation_input_tokens as f64),
-            ..Default::default()
-        };
-        let tel = format_usage_telemetry(&used_model, Some(&raw_u), Some(model.provider()), now_epoch_ms());
-        if !tel.is_empty() {
-            log(format!("usage (review, {used_model}): {tel}"));
-        }
-        model_calls.push(ModelCallUsage {
-            model: Some(used_model.clone()),
-            provider: Some(model.provider().as_str().to_owned()),
-            usage: Some(raw_u),
-        });
+        record_usage(
+            options,
+            &mut model_calls,
+            "review",
+            &used_model,
+            model.provider(),
+            &ask.usage,
+            log,
+        );
         review_error = ask.error;
         review_result = ask.result;
     }
 
     if let Some(ref mut res) = review_result {
         let candidates = valid_findings(res, &prompt.files);
-        if !candidates.is_empty()
-            && let Ok(verified) = verify_findings(
+        if !candidates.is_empty() {
+            let audit = verify_findings(
                 model,
                 &prompt,
                 &candidates,
@@ -2411,33 +2679,42 @@ pub async fn run_ai_review(
                 &explored_summary,
                 config,
             )
-            .await
-        {
-            let v_model = resolve_model_for_provider(
-                config
-                    .pointer("/ai/verifierModel")
-                    .and_then(Value::as_str)
-                    .or_else(|| config.pointer("/ai/fastModel").and_then(Value::as_str))
-                    .or_else(|| config.pointer("/ai/model").and_then(Value::as_str)),
-                Some(model.provider()),
-                Some("fast"),
-            );
-            model_calls.push(ModelCallUsage {
-                model: Some(v_model),
-                provider: Some(model.provider().as_str().to_owned()),
-                usage: Some(RawUsage {
-                    input: Some(verified.usage.input_tokens as f64),
-                    output: Some(verified.usage.output_tokens as f64),
-                    cache_read: Some(verified.usage.cache_read_input_tokens as f64),
-                    cache_write: Some(verified.usage.cache_creation_input_tokens as f64),
-                    ..Default::default()
-                }),
-            });
-            if let Some(obj) = res.as_object_mut() {
-                obj.insert(
-                    "findings".to_owned(),
-                    serde_json::to_value(&verified.findings).unwrap_or(json!([])),
-                );
+            .await;
+            match audit {
+                // The review is already paid for: keep it and its cost.
+                Err(err) => log(format!("verifier failed, keeping every finding: {err}")),
+                Ok(verified) => {
+                    if verified.dropped > 0 {
+                        log(format!(
+                            "verifier filtered {} low-signal finding(s)",
+                            verified.dropped
+                        ));
+                    }
+                    let v_model = resolve_model_for_provider(
+                        config
+                            .pointer("/ai/verifierModel")
+                            .and_then(Value::as_str)
+                            .or_else(|| config.pointer("/ai/fastModel").and_then(Value::as_str))
+                            .or_else(|| config.pointer("/ai/model").and_then(Value::as_str)),
+                        Some(model.provider()),
+                        Some("fast"),
+                    );
+                    record_usage(
+                        options,
+                        &mut model_calls,
+                        "verify",
+                        &v_model,
+                        model.provider(),
+                        &verified.usage,
+                        log,
+                    );
+                    if let Some(obj) = res.as_object_mut() {
+                        obj.insert(
+                            "findings".to_owned(),
+                            serde_json::to_value(&verified.findings).unwrap_or(json!([])),
+                        );
+                    }
+                }
             }
         }
     }
@@ -2474,7 +2751,7 @@ pub async fn run_ai_review(
             } else {
                 format!("{}\n\n{AI_MANUAL_MARKER}", review_body(line_inline.len(), language))
             };
-            if client
+            let posted = client
                 .create_review(
                     number,
                     json!({
@@ -2484,10 +2761,12 @@ pub async fn run_ai_review(
                         "comments": comments_payload,
                     }),
                 )
-                .await
-                .is_ok()
-            {
-                inline_posted.extend(line_inline);
+                .await;
+            match posted {
+                Ok(_) => inline_posted.extend(line_inline),
+                Err(err) => log(format!(
+                    "inline review failed, keeping line findings in the summary: {err}"
+                )),
             }
         }
         for f in file_inline {
@@ -2496,8 +2775,12 @@ pub async fn run_ai_review(
             if let Some(obj) = payload.as_object_mut() {
                 obj.insert("commit_id".to_owned(), json!(head_sha));
             }
-            if client.create_review_comment(number, payload).await.is_ok() {
-                inline_posted.push(f);
+            match client.create_review_comment(number, payload).await {
+                Ok(_) => inline_posted.push(f),
+                Err(err) => log(format!(
+                    "file-level review comment failed ({}), keeping in summary: {err}",
+                    f.file
+                )),
             }
         }
     }
@@ -2628,7 +2911,19 @@ pub async fn run_ai_review(
             })
         })
         .collect();
-    let mut ev = options.base_event_context(&pr, config, false);
+    let author_is_maintainer = match options.author_is_maintainer {
+        Some(known) => known,
+        None => {
+            is_verified_maintainer(
+                client,
+                pr.pointer("/user/login").and_then(Value::as_str),
+                pr.get("author_association").and_then(Value::as_str),
+                config,
+            )
+            .await
+        }
+    };
+    let mut ev = options.base_event_context(&pr, config, author_is_maintainer);
     ev.insert("phase".to_owned(), json!("ai-review"));
     ev.insert("kind".to_owned(), json!("pr"));
     ev.insert("headSha".to_owned(), json!(head_sha));
@@ -2654,12 +2949,25 @@ pub async fn run_ai_review(
     Ok(true)
 }
 
+/// The trusted ref to read from: the event's, else the default branch.
+async fn default_ref(client: &GitHubClient, git_ref: Option<&str>) -> String {
+    if let Some(r) = git_ref.filter(|r| !r.is_empty()) {
+        return r.to_owned();
+    }
+    let repo = client.repository().await.unwrap_or_default();
+    repo.get("default_branch")
+        .and_then(Value::as_str)
+        .unwrap_or("main")
+        .to_owned()
+}
+
 /// Native issue triage (deterministic + semantic AI with verified-merged close guard).
+/// `Ok(false)` means nothing was triaged, or that a requested AI triage gave no result.
 pub async fn triage_issue(
     options: &RunOptions,
     run_ai: bool,
     log: &mut dyn FnMut(String),
-) -> Result<Vec<Finding>, String> {
+) -> Result<bool, String> {
     let started_at = now_epoch_ms();
     let client = &options.client;
     let config = &options.config;
@@ -2668,11 +2976,11 @@ pub async fn triage_issue(
     let issue = client.issue(number).await.map_err(|e| e.to_string())?;
     if issue.get("pull_request").is_some_and(|v| !v.is_null()) {
         log(format!("#{number} is a pull request; skipped"));
-        return Ok(Vec::new());
+        return Ok(false);
     }
     if issue.get("state").and_then(Value::as_str) != Some("open") && !options.force {
         log(format!("#{number} is not open; nothing to do"));
-        return Ok(Vec::new());
+        return Ok(false);
     }
     let labels: Vec<String> = issue
         .get("labels")
@@ -2699,7 +3007,7 @@ pub async fn triage_issue(
         && !run_ai
     {
         log(format!("#{number} skipped: {skip}"));
-        return Ok(Vec::new());
+        return Ok(false);
     }
 
     let title = issue.get("title").and_then(Value::as_str).unwrap_or("");
@@ -2732,7 +3040,6 @@ pub async fn triage_issue(
         && !options.recheck;
 
     let language = resolve_ui_language(title, body, config);
-    let mut findings = Vec::new();
     if !unchanged {
         let raw = check_issue(title, body, &labels, config);
         let compared = compare_findings(
@@ -2742,7 +3049,13 @@ pub async fn triage_issue(
                 .and_then(|m| m.seen)
                 .as_deref(),
         );
-        findings = compared.findings;
+        let findings = compared.findings;
+        let mut welcome = welcome_for(assoc, config, &[]);
+        if let Some(info) = welcome.as_mut().filter(|w| w.link.is_none()) {
+            let tree_ref = default_ref(client, options.git_ref.as_deref()).await;
+            let tracked = client.tree(&tree_ref).await.unwrap_or_default();
+            info.link = find_contributing(&tracked).map(Value::String);
+        }
         let rendered = render_comment(&RenderCommentInput {
             kind: "issue".to_owned(),
             repo: options.repo.clone(),
@@ -2758,7 +3071,7 @@ pub async fn triage_issue(
             seen: compared.seen,
             resolved: compared.resolved,
             thread_progress: None,
-            welcome: None,
+            welcome,
             walkthrough: None,
             stack: Vec::new(),
             ai_budget_notice: None,
@@ -2873,29 +3186,21 @@ pub async fn triage_issue(
             && !run_ai
             && !options.force
         {
-            return Ok(findings);
+            return Ok(true);
         }
-        let base_ref = match options.git_ref.as_deref() {
-            Some(r) if !r.is_empty() => r.to_owned(),
-            _ => client
-                .repository()
-                .await
-                .ok()
-                .and_then(|r| {
-                    r.get("default_branch")
-                        .and_then(Value::as_str)
-                        .map(ToOwned::to_owned)
-                })
-                .unwrap_or_else(|| "main".to_owned()),
-        };
+        let base_ref = default_ref(client, options.git_ref.as_deref()).await;
         let rule_paths: Vec<String> = config
             .pointer("/ai/rules")
             .and_then(Value::as_array)
             .map(|a| a.iter().filter_map(Value::as_str).map(ToOwned::to_owned).collect())
             .unwrap_or_default();
         let rules = load_project_rules(client, &base_ref, &rule_paths).await;
-        let (_packs, tracked) = load_stack(client, &base_ref, config).await;
-        let (learnings, _) = load_local_learnings(client, &base_ref, config).await;
+        let (packs, tracked) = load_stack(client, &base_ref, config)
+            .await
+            .unwrap_or_default();
+        let learnings = load_learnings(client, &base_ref, config, &packs, &tracked)
+            .await
+            .learnings;
         let model = ModelClient::from_env(&prov_env, cfg_provider)
             .await
             .map_err(|e| e.to_string())?;
@@ -2912,17 +3217,7 @@ pub async fn triage_issue(
         )
         .await
         .map_err(|e| e.to_string())?;
-        let call = ModelCallUsage {
-            model: Some(ai_out.model.clone()),
-            provider: Some(model.provider().as_str().to_owned()),
-            usage: Some(RawUsage {
-                input: Some(ai_out.usage.input_tokens as f64),
-                output: Some(ai_out.usage.output_tokens as f64),
-                cache_read: Some(ai_out.usage.cache_read_input_tokens as f64),
-                cache_write: Some(ai_out.usage.cache_creation_input_tokens as f64),
-                ..Default::default()
-            }),
-        };
+        let call = model_call(&ai_out.model, model.provider(), &ai_out.usage);
 
         if let Some(err) = ai_out.error {
             log(format!("#{number} AI triage failed: {err}"));
@@ -2938,7 +3233,7 @@ pub async fn triage_issue(
                 ev.insert("endedAt".to_owned(), json!(now_epoch_ms().max(ai_started)));
                 options.report_event(&Value::Object(ev), log).await;
             }
-            return Ok(findings);
+            return Ok(!run_ai);
         }
 
         if let Some(res) = ai_out.result {
@@ -2996,11 +3291,20 @@ pub async fn triage_issue(
                         let _ = client.ensure_label(name, color).await;
                     }
                     if !to_add.is_empty() {
-                        let _ = client.add_labels(number, &to_add).await;
+                        client
+                            .add_labels(number, &to_add)
+                            .await
+                            .map_err(|e| e.to_string())?;
                     }
                 }
                 if should_close {
-                    let _ = client.close(number, false, "completed").await;
+                    client
+                        .close(number, false, "completed")
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    log(format!(
+                        "#{number} closed as completed (fixed by a merged PR)"
+                    ));
                 }
                 let ai_status = if config
                     .pointer("/issues/autoLabel")
@@ -3026,7 +3330,7 @@ pub async fn triage_issue(
         }
     }
 
-    Ok(findings)
+    Ok(true)
 }
 
 /// Native `/centinela` slash-command handler matching `src/centinela.mjs:runCommand`.
@@ -3111,9 +3415,15 @@ pub async fn run_command(
                 react("confused").await;
                 return Ok(());
             }
-            let ok = run_ai_review(options, command.again, command.full, "deep", false, log)
+            let ok = match run_ai_review(options, command.again, command.full, "deep", false, log)
                 .await
-                .unwrap_or(false);
+            {
+                Ok(done) => done,
+                Err(err) => {
+                    log(format!("AI review failed: {err}"));
+                    false
+                }
+            };
             react(if ok { "+1" } else { "confused" }).await;
         }
         "triage" => {
@@ -3121,7 +3431,13 @@ pub async fn run_command(
                 react("confused").await;
                 return Ok(());
             }
-            let ok = triage_issue(options, true, log).await.is_ok();
+            let ok = match triage_issue(options, true, log).await {
+                Ok(done) => done,
+                Err(err) => {
+                    log(format!("AI issue triage failed: {err}"));
+                    false
+                }
+            };
             react(if ok { "+1" } else { "confused" }).await;
         }
         "pause" => {
@@ -3138,10 +3454,14 @@ pub async fn run_command(
                 .and_then(Value::as_str)
                 .unwrap_or("94a3b8");
             if !options.dry_run {
-                let _ = client.ensure_label(paused_name, paused_color).await;
-                let _ = client
+                client
+                    .ensure_label(paused_name, paused_color)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                client
                     .add_labels(options.number, &[paused_name.to_owned()])
-                    .await;
+                    .await
+                    .map_err(|e| e.to_string())?;
             }
             let msg = if command.language == "es" {
                 if formality == "tu" {
@@ -3174,28 +3494,18 @@ pub async fn run_command(
                 .pointer("/labels/paused/name")
                 .and_then(Value::as_str)
                 .unwrap_or("centinela: paused");
-            if !options.dry_run && client.remove_label(options.number, paused_name).await.is_err() {
+            if !options.dry_run
+                && let Err(err) = client.remove_label(options.number, paused_name).await
+            {
+                log(format!(
+                    "could not remove paused label ({paused_name}): {err}"
+                ));
                 react("confused").await;
                 return Ok(());
             }
             let recheck_opts = RunOptions {
-                client: options.client.clone(),
-                config: options.config.clone(),
-                version: options.version.clone(),
-                engine_version: options.engine_version.clone(),
-                bot_login: options.bot_login.clone(),
-                number: options.number,
-                dry_run: options.dry_run,
-                force: options.force,
                 recheck: true,
-                action: options.action.clone(),
-                event_head_sha: options.event_head_sha.clone(),
-                event_label: options.event_label.clone(),
-                git_ref: options.git_ref.clone(),
-                repo: options.repo.clone(),
-                env: options.env.clone(),
-                default_branch: options.default_branch,
-                report_clean: options.report_clean,
+                ..options.clone()
             };
             triage_pull_request(&recheck_opts, log).await?;
             react("+1").await;
@@ -3285,23 +3595,8 @@ pub async fn run_command(
         }
         _ => {
             let recheck_opts = RunOptions {
-                client: options.client.clone(),
-                config: options.config.clone(),
-                version: options.version.clone(),
-                engine_version: options.engine_version.clone(),
-                bot_login: options.bot_login.clone(),
-                number: options.number,
-                dry_run: options.dry_run,
-                force: options.force,
                 recheck: true,
-                action: options.action.clone(),
-                event_head_sha: options.event_head_sha.clone(),
-                event_label: options.event_label.clone(),
-                git_ref: options.git_ref.clone(),
-                repo: options.repo.clone(),
-                env: options.env.clone(),
-                default_branch: options.default_branch,
-                report_clean: options.report_clean,
+                ..options.clone()
             };
             if kind == "pr" {
                 triage_pull_request(&recheck_opts, log).await?;
@@ -3433,18 +3728,19 @@ pub async fn run_conversation(
     } else {
         None
     };
-    let base_ref = item
-        .pointer("/base/ref")
-        .and_then(Value::as_str)
-        .map(ToOwned::to_owned)
-        .unwrap_or_else(|| "main".to_owned());
+    let base_ref = default_ref(client, item.pointer("/base/ref").and_then(Value::as_str)).await;
     let rule_paths: Vec<String> = config
         .pointer("/ai/rules")
         .and_then(Value::as_array)
         .map(|a| a.iter().filter_map(Value::as_str).map(ToOwned::to_owned).collect())
         .unwrap_or_default();
     let rules = load_project_rules(client, &base_ref, &rule_paths).await;
-    let (learnings, _) = load_local_learnings(client, &base_ref, config).await;
+    let (packs, tracked) = load_stack(client, &base_ref, config)
+        .await
+        .unwrap_or_default();
+    let learnings = load_learnings(client, &base_ref, config, &packs, &tracked)
+        .await
+        .learnings;
 
     let model = ModelClient::from_env(&prov_env, cfg_provider)
         .await
@@ -3512,16 +3808,20 @@ pub async fn run_conversation(
             .and_then(Value::as_u64)
             .or_else(|| comment.get("id").and_then(Value::as_u64))
             .unwrap_or(0);
-        let _ = client
+        client
             .reply_to_review_comment(options.number, target_id, &reply_text)
-            .await;
+            .await
+            .map_err(|e| e.to_string())?;
         if can_resolve && res.outcome == "dismissed" {
             let _ = client
                 .resolve_review_thread_for_comment(options.number, target_id)
                 .await;
         }
     } else {
-        let _ = client.comment(options.number, &reply_text).await;
+        client
+            .comment(options.number, &reply_text)
+            .await
+            .map_err(|e| e.to_string())?;
     }
     Ok(())
 }
@@ -3545,7 +3845,10 @@ pub async fn run_lifecycle(
                     .pointer(&format!("/labels/{key}/color"))
                     .and_then(Value::as_str),
             ) {
-                let _ = client.ensure_label(name, color).await;
+                client
+                    .ensure_label(name, color)
+                    .await
+                    .map_err(|e| e.to_string())?;
             }
         }
     }
@@ -3565,7 +3868,7 @@ pub async fn run_lifecycle(
     let mut waiting: BTreeMap<u64, Value> = BTreeMap::new();
     for ptr in ["/labels/waitingOnAuthor/name", "/labels/needsInfo/name"] {
         if let Some(label) = config.pointer(ptr).and_then(Value::as_str) {
-            for item in client.waiting_on(label).await.unwrap_or_default() {
+            for item in client.waiting_on(label).await.map_err(|e| e.to_string())? {
                 if let Some(num) = item.get("number").and_then(Value::as_u64) {
                     waiting.insert(num, item);
                 }
@@ -3607,7 +3910,8 @@ pub async fn run_lifecycle(
         if should_skip(author, assoc, &labels, draft, &external_cfg, None).is_some() {
             continue;
         }
-        let timeline = client.timeline(*num).await.unwrap_or_default();
+        // An unread timeline would hide earlier reminders and post another one.
+        let timeline = client.timeline(*num).await.map_err(|e| e.to_string())?;
         let created = item.get("created_at").and_then(Value::as_str).unwrap_or("");
         let activity = last_activity(created, author, &timeline);
         let reminded = reminder_at(&timeline, bot_login);
@@ -3634,10 +3938,16 @@ pub async fn run_lifecycle(
             log(format!("#{num} {action}\n{comment_body}"));
             continue;
         }
-        let _ = client.comment(*num, &comment_body).await;
+        client
+            .comment(*num, &comment_body)
+            .await
+            .map_err(|e| e.to_string())?;
         if action == "close" {
             let is_pr = item.get("pull_request").is_some_and(|v| !v.is_null());
-            let _ = client.close(*num, is_pr, "not_planned").await;
+            client
+                .close(*num, is_pr, "not_planned")
+                .await
+                .map_err(|e| e.to_string())?;
         }
         log(format!("#{num} {action}"));
     }
@@ -3647,6 +3957,74 @@ pub async fn run_lifecycle(
         actions.len()
     ));
     Ok(actions)
+}
+
+/// Reviews a few open items Centinela has not seen, such as those opened before it was installed.
+async fn run_backfill(options: &RunOptions, log: &mut dyn FnMut(String)) -> Result<(), String> {
+    let client = &options.client;
+    let mut reviewed = 0;
+    let items = client.open_items().await.map_err(|e| e.to_string())?;
+    for item in items.iter().take(BACKFILL_SCAN) {
+        if reviewed >= BACKFILL_LIMIT {
+            break;
+        }
+        let Some(number) = item.get("number").and_then(Value::as_u64) else {
+            continue;
+        };
+        let author = item.pointer("/user/login").and_then(Value::as_str);
+        let assoc = item.get("author_association").and_then(Value::as_str);
+        let labels: Vec<String> = item
+            .get("labels")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|l| l.get("name").and_then(Value::as_str).or_else(|| l.as_str()))
+            .map(ToOwned::to_owned)
+            .collect();
+        let draft = item.get("draft").and_then(Value::as_bool) == Some(true);
+        let login = author.unwrap_or("");
+        let skip = |maintainer| {
+            should_skip(
+                login,
+                assoc,
+                &labels,
+                draft,
+                &options.config,
+                Some(maintainer),
+            )
+            .is_some()
+        };
+        // Drafts and automation authors are skipped either way, so they cost no permission lookup.
+        if (skip(true) && skip(false))
+            || skip(is_verified_maintainer(client, author, assoc, &options.config).await)
+        {
+            continue;
+        }
+        let comments = client.comments(number).await.map_err(|e| e.to_string())?;
+        if own_comment(&comments, options.bot_login.as_deref()).is_some() {
+            continue;
+        }
+        // A clean issue keeps no marker, so reporting it would repeat on every pass.
+        let item_options = RunOptions {
+            number,
+            action: None,
+            report_clean: false,
+            ..options.clone()
+        };
+        let result = if item.get("pull_request").is_some_and(|v| !v.is_null()) {
+            triage_pull_request(&item_options, log).await.map(|_| ())
+        } else {
+            triage_issue(&item_options, false, log).await.map(|_| ())
+        };
+        if let Err(err) = result {
+            log(format!("#{number} backfill failed: {err}"));
+        }
+        reviewed += 1;
+    }
+    log(format!(
+        "backfill: {reviewed} item(s) reviewed for the first time"
+    ));
+    Ok(())
 }
 
 /// CLI entrypoint for `centinela action`.
@@ -3689,7 +4067,8 @@ pub fn run_action(args: &[String]) -> ExitCode {
         }
     };
 
-    let outcome = rt.block_on(async {
+    // `true` hands the whole run to Node, decided before anything is written.
+    let outcome: Result<bool, String> = rt.block_on(async {
         let init_client = GitHubClient::with_base_url(&token, &repo, "centinela", &api_base)
             .map_err(|e| e.to_string())?;
         let config = load_config(
@@ -3720,13 +4099,15 @@ pub fn run_action(args: &[String]) -> ExitCode {
             .unwrap_or("centinela");
         let client = GitHubClient::with_base_url(&token, &repo, status_ctx, api_base)
             .map_err(|e| e.to_string())?;
-        if target.kind != "lifecycle" && target.kind != "learn" && !relevant_event(&target, &config)
-        {
+        if needs_node_engine(&target, &config, now_epoch_ms()) {
+            return Ok(true);
+        }
+        if target.kind != "lifecycle" && !relevant_event(&target, &config) {
             println!(
                 "label {} does not affect the review",
                 target.event_label.as_deref().unwrap_or("")
             );
-            return Ok(());
+            return Ok(false);
         }
 
         let bot_login = env
@@ -3738,6 +4119,12 @@ pub fn run_action(args: &[String]) -> ExitCode {
                     .then(|| "github-actions[bot]".to_owned())
             });
         let version = rules_version(&[CANONICAL_DEFAULTS], &config).map_err(|e| e.to_string())?;
+        let oidc = OidcEnv::from_pairs(
+            env.get("ACTIONS_ID_TOKEN_REQUEST_URL").map(String::as_str),
+            env.get("ACTIONS_ID_TOKEN_REQUEST_TOKEN").map(String::as_str),
+        );
+        let cloud_url = env.get("CENTINELA_CLOUD_URL").map(String::as_str);
+        let cloud = CloudReporter::from_env(cloud_url, oidc).map(Arc::new);
         let options = RunOptions {
             client,
             config: config.clone(),
@@ -3760,8 +4147,15 @@ pub fn run_action(args: &[String]) -> ExitCode {
             ),
             env,
             report_clean: true,
+            author_is_maintainer: None,
+            cloud,
         };
-        let mut log = |msg: String| println!("{msg}");
+        let mut log = |msg: String| {
+            println!("{msg}");
+            if options.dry_run {
+                append_step_summary(&options.env, &format!("{msg}\n\n"));
+            }
+        };
 
         if target.kind == "lifecycle" {
             run_lifecycle(
@@ -3773,40 +4167,121 @@ pub fn run_action(args: &[String]) -> ExitCode {
                 &mut log,
             )
             .await?;
-            return Ok(());
+            run_backfill(&options, &mut log).await?;
+            return Ok(false);
         }
         if let Some(cmd) = target.command {
-            return run_command(&cmd, &options, &target.kind, &mut log).await;
+            run_command(&cmd, &options, &target.kind, &mut log).await?;
+            return Ok(false);
         }
         if let Some(conv) = target.conversation {
-            return run_conversation(&options, &conv, &mut log).await;
+            run_conversation(&options, &conv, &mut log).await?;
+            return Ok(false);
         }
-        if target.kind == "pr"
-            && target.action.as_deref() == Some("labeled")
-            && target.event_label.as_deref()
-                == config.pointer("/labels/aiReview/name").and_then(Value::as_str)
-        {
-            let _ = run_ai_review(&options, true, false, "deep", false, &mut log).await;
-            if !options.dry_run
-                && let Some(label) = config.pointer("/labels/aiReview/name").and_then(Value::as_str)
-            {
-                let _ = options.client.remove_label(options.number, label).await;
+        for (kind, key) in [("pr", "aiReview"), ("issue", "aiTriage")] {
+            if target.kind != kind || !is_labeled(&target, &config, key) {
+                continue;
             }
-            return Ok(());
+            let label = target.event_label.as_deref().unwrap_or("");
+            let result = if kind == "pr" {
+                run_ai_review(&options, true, false, "deep", false, &mut log).await
+            } else {
+                triage_issue(&options, true, &mut log).await
+            };
+            if let Err(err) = result {
+                log(format!("labeled action ({label}) failed: {err}"));
+            }
+            if !options.dry_run {
+                options
+                    .client
+                    .remove_label(options.number, label)
+                    .await
+                    .map_err(|e| e.to_string())?;
+            }
+            return Ok(false);
         }
         if target.kind == "pr" {
             triage_pull_request(&options, &mut log).await?;
         } else {
             triage_issue(&options, false, &mut log).await?;
         }
-        Ok(())
+        Ok(false)
     });
 
     match outcome {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(true) => {
+            let mut full = vec!["action".to_owned()];
+            full.extend(args.iter().cloned());
+            delegate_to_node(&full)
+        }
+        Ok(false) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("{err}");
             ExitCode::from(1)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wiremock::matchers::{method, path, query_param};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[tokio::test]
+    async fn new_dependencies_carry_the_registry_license_and_age() {
+        let srv = MockServer::start().await;
+        for (sha, manifest) in [
+            ("base1", json!({ "dependencies": {} })),
+            (
+                "head1",
+                json!({ "dependencies": { "@acme/kit": "^1.2.3" } }),
+            ),
+        ] {
+            Mock::given(method("GET"))
+                .and(path("/repos/o/r/contents/package.json"))
+                .and(query_param("ref", sha))
+                .respond_with(ResponseTemplate::new(200).set_body_json(manifest))
+                .mount(&srv)
+                .await;
+        }
+        Mock::given(method("GET"))
+            .and(path("/npm/%40acme%2Fkit"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "versions": { "1.2.3": { "license": "GPL-3.0" } },
+                "time": { "1.2.3": "2026-12-20T00:00:00Z" }
+            })))
+            .mount(&srv)
+            .await;
+        let client = GitHubClient::with_base_url("t", "o/r", "centinela", srv.uri()).unwrap();
+        let files = [PrFile {
+            filename: "package.json".to_owned(),
+            ..Default::default()
+        }];
+        let now = centinela_core::time_util::parse_iso8601_ms("2026-12-22T12:00:00Z").unwrap();
+        let registry = format!("{}/npm", srv.uri());
+        let found = dependency_changes(&client, &registry, &files, "base1", "head1", now)
+            .await
+            .unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].license.as_deref(), Some("GPL-3.0"));
+        assert_eq!(found[0].age_days, Some(2));
+        // The token must never leave for the registry.
+        let seen = srv.received_requests().await.unwrap();
+        let lookup = seen
+            .iter()
+            .find(|r| r.url.path().starts_with("/npm"))
+            .unwrap();
+        assert!(!lookup.headers.contains_key("authorization"));
+    }
+
+    #[test]
+    fn weekly_learning_moves_only_the_monday_lifecycle_run_to_node() {
+        let target = parse_target(&["--lifecycle".to_owned()], &HashMap::new()).unwrap();
+        let weekly = json!({ "learnings": { "weeklyPr": true } });
+        let monday = 1_798_416_000_000; // 2026-12-28
+        assert!(needs_node_engine(&target, &weekly, monday));
+        assert!(!needs_node_engine(&target, &weekly, monday + DAY_MS));
+        assert!(!needs_node_engine(&target, &json!({}), monday));
     }
 }

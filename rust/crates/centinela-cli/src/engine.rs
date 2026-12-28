@@ -38,13 +38,18 @@ pub fn locate_node_cli() -> Option<PathBuf> {
         .find(|candidate| candidate.is_file())
 }
 
-/// Delegates CLI arguments verbatim to the legacy Node entrypoint before any side effects.
+/// Delegates CLI arguments to the legacy Node entrypoint before any side effects.
+/// `action` is not a `cli.mjs` command: Node runs it from the sibling `centinela.mjs`.
 pub fn delegate_to_node(args: &[String]) -> ExitCode {
-    let Some(script) = locate_node_cli() else {
+    let Some(cli) = locate_node_cli() else {
         eprintln!(
             "centinela: unable to locate legacy Node CLI (src/cli.mjs); set CENTINELA_NODE_CLI"
         );
         return ExitCode::from(1);
+    };
+    let (script, args) = match args.split_first() {
+        Some((cmd, rest)) if cmd == "action" => (cli.with_file_name("centinela.mjs"), rest),
+        _ => (cli, args),
     };
 
     let node_bin = env::var("CENTINELA_NODE_BIN")

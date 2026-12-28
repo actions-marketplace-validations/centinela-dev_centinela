@@ -238,6 +238,8 @@ fn node_engine_kill_switch_and_native_ai_review_error_parity() {
     let ai_rust = Command::new(bin_path())
         .args(["review", "--ai", "--staged", "--dir", dir.to_str().unwrap()])
         .env("CENTINELA_ENGINE", "rust")
+        // Node prints the same error, so make it unavailable.
+        .env("CENTINELA_NODE_BIN", "centinela-no-such-node")
         .env_remove("ANTHROPIC_API_KEY")
         .env_remove("GEMINI_API_KEY")
         .env_remove("OPENAI_API_KEY")
