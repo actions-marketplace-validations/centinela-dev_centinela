@@ -5,7 +5,7 @@
 
 use crate::doctor::{diagnose_repo, is_valid_repo_arg};
 use crate::process::unicode_env;
-use crate::review::{GitLocalSource, format_review_output, git_root, review_local_repo};
+use crate::review::{ConfigInput, GitLocalSource, format_review_output, review_local_repo};
 use centinela_context::{ChangedFileLines, ContextGraph, LanguageId, TouchedLines};
 use centinela_core::config::parse_config_with_warn;
 use centinela_core::core::{added_lines, deletion_gaps};
@@ -36,7 +36,7 @@ fn tool_definitions() -> Value {
                     "dir": { "type": "string", "description": "Repository directory (defaults to current working directory)." },
                     "staged": { "type": "boolean", "description": "Review only staged index changes." },
                     "base": { "type": "string", "description": "Review changes against a base git ref (e.g. main)." },
-                    "config": { "type": "string", "description": "Optional path to a centinela.json config file." },
+                    "config": { "type": "string", "description": "Optional config file inside the git repository that contains dir, relative to dir, at most 256 KiB." },
                     "format": { "type": "string", "enum": ["json", "text", "prompt"], "description": "Output format (defaults to json)." }
                 },
                 "additionalProperties": false
@@ -82,7 +82,7 @@ fn tool_definitions() -> Value {
                 "type": "object",
                 "properties": {
                     "dir": { "type": "string", "description": "Repository directory (defaults to current working directory)." },
-                    "config": { "type": "string", "description": "Optional config file path." },
+                    "config": { "type": "string", "description": "Optional config file inside the git repository that contains dir, relative to dir, at most 256 KiB." },
                     "repo": { "type": "string", "description": "Optional owner/name override for event policy checks." },
                     "offline": { "type": "boolean", "description": "Skip GitHub API checks (defaults to true in MCP mode)." }
                 },
@@ -273,10 +273,19 @@ fn build_context_graph_for_repo(args: &Value) -> Result<Value, String> {
     Ok(report)
 }
 
-/// Reads a config file of at most `MAX_CONFIG_BYTES` inside the git repository that contains `dir`.
-/// Missing and outside paths get the same error, so callers cannot probe which files exist elsewhere.
-fn read_repo_config(dir: &str, path: Option<&str>) -> Result<String, String> {
-    let root = git_root(Path::new(dir))?.ok_or_else(|| {
+/// Nearest directory at or above `dir` with a `.git` entry. Git is not asked, because repository
+/// config and `GIT_DIR` can move the root it reports.
+fn repo_root_of(dir: &str) -> Option<PathBuf> {
+    let dir = fs::canonicalize(dir).ok()?;
+    let root = dir.ancestors().find(|at| at.join(".git").exists())?;
+    Some(root.to_path_buf())
+}
+
+/// Reads a config file of at most `MAX_CONFIG_BYTES` inside the git repository that contains `dir`,
+/// returning its real path and contents. Missing and outside paths get the same error, so callers
+/// cannot probe which files exist elsewhere.
+fn read_repo_config(dir: &str, path: Option<&str>) -> Result<(PathBuf, String), String> {
+    let root = repo_root_of(dir).ok_or_else(|| {
         format!("centinela: no git repository contains {dir}: pass dir with a directory inside one")
     })?;
     let target = match path {
@@ -298,7 +307,21 @@ fn read_repo_config(dir: &str, path: Option<&str>) -> Result<String, String> {
     if raw.len() as u64 > MAX_CONFIG_BYTES {
         return Err(format!("centinela: config file exceeds {MAX_CONFIG_BYTES} bytes: {path}"));
     }
-    String::from_utf8(raw).map_err(|e| format!("centinela: {e}"))
+    let text = String::from_utf8(raw).map_err(|e| format!("centinela: {e}"))?;
+    Ok((real, text))
+}
+
+/// The `config` argument of review and doctor, read here so nothing opens the path again.
+fn config_input(dir: &str, args: &Value) -> Result<ConfigInput<'static>, String> {
+    let path = args
+        .get("config")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+    match path {
+        Some(path) => read_repo_config(dir, Some(path))
+            .map(|(path, text)| ConfigInput::Read { path, text }),
+        None => Ok(ConfigInput::Path(None)),
+    }
 }
 
 /// Clients may show only the text, so warnings must be there too.
@@ -324,10 +347,7 @@ fn call_tool(name: &str, args: &Value) -> Result<Value, String> {
             if staged && base.is_some() {
                 return Err("pass either staged or base, not both".into());
             }
-            let config = args
-                .get("config")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty());
+            let config = config_input(dir_str, args)?;
             let format = args
                 .get("format")
                 .and_then(Value::as_str)
@@ -371,7 +391,7 @@ fn call_tool(name: &str, args: &Value) -> Result<Value, String> {
                 .get("path")
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty());
-            let raw = read_repo_config(dir, path)?;
+            let (_, raw) = read_repo_config(dir, path)?;
             let path = path.unwrap_or(DEFAULT_CONFIG_PATH);
             let mut warnings = Vec::new();
             let config = parse_config_with_warn(&raw, &mut |w| warnings.push(w))?;
@@ -393,10 +413,6 @@ fn call_tool(name: &str, args: &Value) -> Result<Value, String> {
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
                 .unwrap_or(".");
-            let config = args
-                .get("config")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty());
             let repo = args
                 .get("repo")
                 .and_then(Value::as_str)
@@ -407,6 +423,7 @@ fn call_tool(name: &str, args: &Value) -> Result<Value, String> {
                 return Err(format!(r#"invalid repo "{r}" (expected owner/name)"#));
             }
             let offline = args.get("offline").and_then(Value::as_bool).unwrap_or(true);
+            let config = config_input(dir, args)?;
             let report = diagnose_repo(dir, config, repo, offline, &unicode_env());
             let text = serde_json::to_string_pretty(&report).unwrap_or_default();
             Ok(json!({

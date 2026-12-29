@@ -4,6 +4,9 @@ All notable changes to Centinela are documented in this file.
 
 ## [Unreleased]
 
+### Security
+- **Config files in the MCP server (`rust/crates/centinela-cli`):** the `config` argument of `centinela_review` and `centinela_doctor` is now read like `centinela_check_config`: it must be inside the git repository that contains `dir`, a relative path starts at `dir`, and the limit is 256 KiB. A config outside the repository no longer works in these tools; `centinela review --config` and `centinela doctor --config` still accept any path. The repository root is now found from its `.git` entry, so repository config or `GIT_DIR` cannot widen it.
+
 ## [2.0.0] - 2026-12-29
 
 ### Added
