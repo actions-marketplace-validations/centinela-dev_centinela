@@ -48,7 +48,7 @@ use centinela_core::core::{
     Finding, ParsedMarker, compare_findings, is_first_timer, parse_marker, read_marker,
 };
 use centinela_core::enrich::{changed_dependencies, locale_gaps_with_reader, pinned_version};
-use centinela_core::hash::{review_key, sha256_hex};
+use centinela_core::hash::review_key;
 use centinela_core::hygiene::{
     BranchPrInfo, CheckRunInfo, OpenPullInfo, check_branch_state, check_ci_failures,
     check_migration_collisions, check_pr_overlap,
@@ -57,7 +57,7 @@ use centinela_core::language::detect_language;
 use centinela_core::learnings::{
     apply_suppressions, learning_stacks_for, merge_learning_layers, parse_learnings_doc,
     plan_learning_updates, render_learn_command_reply, render_learning_pr_body,
-    select_learnings_for_files,
+    select_learnings_for_files, shared_source_label,
 };
 use centinela_core::lifecycle::{
     DAY_MS, last_activity, lifecycle_action, lifecycle_comment, reminder_at,
@@ -4301,12 +4301,13 @@ pub async fn run_learn(
     let repo_info = client
         .repository()
         .await
-        .unwrap_or_else(|_| json!({ "default_branch": "main", "private": false }));
+        .map_err(|e| format!("could not read the repository: {e}"))?;
     let base_branch = repo_info
         .get("default_branch")
         .and_then(Value::as_str)
         .unwrap_or("main");
-    let is_private = repo_info.get("private").and_then(Value::as_bool) == Some(true);
+    // Unknown visibility counts as private, so nothing is shared by mistake.
+    let is_private = repo_info.get("private").and_then(Value::as_bool) != Some(false);
     let local_path = local_learnings_path(config);
 
     let (local_text, (packs, tracked)) = tokio::join!(
@@ -4561,16 +4562,7 @@ pub async fn run_learn(
         && let Some(shared_updates) = plan.get("sharedUpdates").and_then(Value::as_object)
         && !shared_updates.is_empty()
     {
-        let source_label = if is_private {
-            format!("private-{}", &sha256_hex(&options.repo)[..8])
-        } else {
-            options
-                .repo
-                .rsplit('/')
-                .next()
-                .unwrap_or(&options.repo)
-                .to_owned()
-        };
+        let source_label = shared_source_label(&options.repo, is_private);
         let shared_branch = format!("chore/centinela-learnings-{source_label}");
         let dir = shared_learnings_dir(sr);
         client
