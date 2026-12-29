@@ -1,0 +1,338 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/centinela-dev/centinela/v1/schema/centinela.schema.json",
+  "title": "Centinela Configuration",
+  "description": "Configuration schema for .github/centinela.json",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "$schema": { "type": "string" },
+    "extends": {
+      "type": ["string", "null"],
+      "description": "Remote base config reference, e.g. owner/centinela-memory/base.json@main"
+    },
+    "mode": {
+      "type": "string",
+      "enum": ["external", "team", "all"],
+      "default": "external",
+      "description": "Which pull requests and issues Centinela reviews automatically: external contributors only, internal team members only, or all contributors."
+    },
+    "maintainers": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "GitHub logins treated as maintainers for identity protection, approvals and commands."
+    },
+    "skipAuthors": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "Bot or automation logins always skipped by Centinela."
+    },
+    "optInLabel": { "type": "string", "default": "triage" },
+    "overrideLabel": { "type": "string", "default": "triage: approved" },
+    "statusContext": { "type": "string", "default": "centinela" },
+    "license": { "type": ["string", "null"] },
+    "labels": {
+      "type": "object",
+      "properties": {
+        "paused": {
+          "type": "object",
+          "properties": {
+            "name": { "type": "string", "minLength": 1 },
+            "color": { "type": "string" }
+          }
+        }
+      }
+    },
+    "size": {
+      "type": "object",
+      "properties": {
+        "justifyFrom": { "type": "string" },
+        "ignore": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "pullRequest": {
+      "type": "object",
+      "properties": {
+        "conventionalTitle": { "type": "boolean" },
+        "singleLineTitle": { "type": "string", "enum": ["blocking", "suggestion", "off"] },
+        "requireScreenshots": { "type": "string", "enum": ["blocking", "suggestion", "off"] },
+        "verifyMaintainerSignatures": { "type": "string", "enum": ["maintainer", "suggestion", "off"] },
+        "relaxForTeam": {
+          "type": "boolean",
+          "default": true,
+          "description": "Downgrade description and screenshot blockers to suggestions for verified write+ team members."
+        },
+        "walkthrough": {
+          "type": "boolean",
+          "default": true,
+          "description": "Include a collapsible layer-ordered walkthrough, effort score (1-5) and validated Mermaid diagram on non-trivial PRs."
+        },
+        "sections": {
+          "oneOf": [
+            { "const": "template" },
+            { "type": "array", "items": { "type": "object" } }
+          ]
+        }
+      }
+    },
+    "paths": {
+      "type": "object",
+      "properties": {
+        "ui": { "type": "array", "items": { "type": "string" } },
+        "source": { "type": "array", "items": { "type": "string" } },
+        "tests": { "type": "array", "items": { "type": "string" } },
+        "generated": { "type": "array", "items": { "type": "string" } },
+        "sensitive": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "language": {
+      "type": "object",
+      "properties": {
+        "typos": { "type": "boolean" },
+        "typosExclude": { "type": "array", "items": { "type": "string" } },
+        "typosIgnoreWords": { "type": "array", "items": { "type": "string" } },
+        "spanishRegister": {
+          "type": ["object", "null"],
+          "properties": {
+            "register": { "type": "string", "enum": ["usted", "tu"] },
+            "paths": { "type": "array", "items": { "type": "string" } }
+          }
+        },
+        "localeParity": {
+          "type": ["object", "null"],
+          "properties": {
+            "dir": { "type": "string" },
+            "languages": { "type": "array", "items": { "type": "string" } }
+          }
+        },
+        "output": {
+          "type": "string",
+          "enum": ["auto", "en", "es"],
+          "default": "auto",
+          "description": "UI comment language override (auto detects English or Spanish from PR/issue text)."
+        },
+        "formality": {
+          "type": "string",
+          "enum": ["usted", "tu"],
+          "default": "usted",
+          "description": "Spanish formality register used in Centinela comments and AI output."
+        },
+        "reviewLanguage": {
+          "oneOf": [
+            { "type": "null" },
+            { "type": "string", "minLength": 1, "maxLength": 60, "pattern": "[^\\s<>]" }
+          ],
+          "description": "Optional language override for AI review prose (e.g. Portuguese, French, English)."
+        }
+      }
+    },
+    "stack": {
+      "oneOf": [
+        { "const": "auto" },
+        { "type": "array", "items": { "type": "string" } }
+      ]
+    },
+    "rules": {
+      "type": "object",
+      "properties": {
+        "electron": { "type": "boolean" },
+        "workflows": { "type": "boolean" },
+        "ui": { "type": "boolean" },
+        "comments": { "type": "boolean" },
+        "custom": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["id", "severity", "message"],
+            "properties": {
+              "id": { "type": "string", "pattern": "^[a-z0-9][a-z0-9-]*$" },
+              "severity": { "type": "string", "enum": ["blocking", "maintainer", "suggestion"] },
+              "message": { "type": ["string", "object"] },
+              "pattern": { "type": "string" },
+              "flags": { "type": "string" },
+              "unless": { "type": "string" },
+              "paths": { "type": "array", "items": { "type": "string" } },
+              "exclude": { "type": "array", "items": { "type": "string" } },
+              "tests": { "type": "boolean" }
+            }
+          }
+        },
+        "astGrep": {
+          "type": "array",
+          "description": "Optional structural AST rules executed with ast-grep (sg) when installed.",
+          "items": {
+            "type": "object",
+            "required": ["id", "severity", "language", "pattern", "message"],
+            "additionalProperties": false,
+            "properties": {
+              "id": { "type": "string", "pattern": "^[a-z0-9][a-z0-9-]*$" },
+              "severity": { "type": "string", "enum": ["blocking", "maintainer", "suggestion"] },
+              "language": { "type": "string", "pattern": "^[a-zA-Z][a-zA-Z0-9_+-]{0,29}$" },
+              "pattern": { "type": "string", "minLength": 1, "maxLength": 2000, "pattern": "\\S" },
+              "message": { "type": ["string", "object"] },
+              "paths": { "type": "array", "items": { "type": "string", "minLength": 1, "pattern": "\\S" } },
+              "exclude": { "type": "array", "items": { "type": "string", "minLength": 1, "pattern": "\\S" } }
+            }
+          }
+        }
+      }
+    },
+    "hygiene": {
+      "type": "object",
+      "properties": {
+        "checkConflicts": { "type": "boolean" },
+        "maxBehindCommits": { "type": ["integer", "null"], "minimum": 1 },
+        "migrations": { "type": ["string", "boolean"] },
+        "checkOverlap": { "type": "boolean" },
+        "checkCi": { "type": "boolean" }
+      }
+    },
+    "deps": {
+      "type": "object",
+      "properties": {
+        "minAgeDays": { "type": "integer", "minimum": 0 },
+        "blockedLicenses": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "ai": {
+      "type": "object",
+      "properties": {
+        "provider": {
+          "type": "string",
+          "enum": ["auto", "anthropic", "openai", "gemini", "github-models"],
+          "default": "auto"
+        },
+        "model": { "type": "string" },
+        "effort": { "type": "string", "enum": ["low", "medium", "high", "xhigh", "max"] },
+        "fastModel": { "type": "string" },
+        "fastEffort": { "type": "string", "enum": ["low", "medium", "high", "xhigh", "max"] },
+        "verifierModel": { "type": "string" },
+        "autoReview": { "type": "string", "enum": ["off", "tiered", "always"] },
+        "deepFromSize": { "type": "string" },
+        "deepPaths": { "type": "array", "items": { "type": "string" } },
+        "agentic": { "type": "boolean" },
+        "maxToolSteps": { "type": "integer", "minimum": 0 },
+        "verify": { "type": "boolean" },
+        "promptCaching": { "type": "boolean" },
+        "incremental": { "type": "boolean" },
+        "maxAutoReviewsPerHour": { "type": ["integer", "null"], "minimum": 0 },
+        "maxAutoReviewsPerPr": { "type": ["integer", "null"], "minimum": 0 },
+        "maxCostUsdPerReview": {
+          "type": ["number", "null"],
+          "minimum": 0,
+          "description": "Worst-case USD threshold (based on input tokens and max_tokens) that downgrades a review from deep to fast and disables exploration without hard-aborting."
+        },
+        "maxCostUsdPerMonth": {
+          "type": ["number", "null"],
+          "minimum": 0,
+          "description": "Monthly USD cap on the recorded cost of PR reviews in the repository, manual ones included; automatic reviews pause when it is reached or when the spend cannot be verified. Manual /centinela review stays available."
+        },
+        "showCost": {
+          "type": "boolean",
+          "default": false,
+          "description": "Show the estimated USD cost in the AI review comment footer."
+        },
+        "maxInputTokens": { "type": "integer", "minimum": 1 },
+        "maxFileTokens": { "type": "integer", "minimum": 0 },
+        "maxRelatedTokens": { "type": "integer", "minimum": 0 },
+        "rules": { "type": "array", "items": { "type": "string" } },
+        "pathInstructions": {
+          "type": "array",
+          "description": "Glob-scoped review instructions injected only when matching files change.",
+          "items": {
+            "type": "object",
+            "required": ["paths", "instructions"],
+            "additionalProperties": false,
+            "properties": {
+              "paths": {
+                "type": "array",
+                "minItems": 1,
+                "items": { "type": "string", "minLength": 1, "pattern": "\\S" }
+              },
+              "instructions": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 4000,
+                "pattern": "\\S"
+              }
+            }
+          }
+        },
+        "profile": {
+          "type": "string",
+          "enum": ["chill", "assertive"],
+          "default": "chill",
+          "description": "Review noise profile: chill posts inline comments only for maintainer-severity defects and collapses suggestions; assertive posts all inline findings."
+        },
+        "agentPrompt": {
+          "type": "string",
+          "enum": ["auto", "always", "off"],
+          "default": "auto",
+          "description": "Whether to attach a collapsible deterministic Prompt for AI Agents block (auto enables it only in team mode on same-repo PRs)."
+        },
+        "inline": { "type": "boolean" }
+      }
+    },
+    "learnings": {
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "localPath": { "type": "string" },
+        "shared": { "type": ["string", "null"] },
+        "shareScope": { "type": "string", "enum": ["public-only", "all", "off"] },
+        "privatePatterns": { "type": "array", "items": { "type": "string", "minLength": 1 } },
+        "retireThreshold": { "type": "number", "minimum": 0, "maximum": 1 },
+        "retireMinSamples": { "type": "integer", "minimum": 1 },
+        "weeklyPr": { "type": "boolean" },
+        "harvestRegressions": {
+          "type": "boolean",
+          "default": true,
+          "description": "Scan recent merged revert and hotfix pull requests during /centinela learn to synthesize prevention rules."
+        },
+        "regressionLookbackDays": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 180,
+          "default": 30,
+          "description": "Number of days of merged pull request history scanned for post-merge regressions."
+        }
+      }
+    },
+    "conversation": {
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "model": { "type": "string" },
+        "maxAuthorReplies": { "type": ["integer", "null"], "minimum": 0 }
+      }
+    },
+    "lifecycle": {
+      "type": "object",
+      "properties": {
+        "remindAfterDays": { "type": ["integer", "null"], "minimum": 1 },
+        "closeAfterDays": { "type": ["integer", "null"], "minimum": 1 }
+      }
+    },
+    "issues": {
+      "type": "object",
+      "properties": {
+        "productName": { "type": ["string", "null"] },
+        "bugLabel": { "type": "string" },
+        "aiTriage": { "type": "boolean" },
+        "aiModel": { "type": "string" },
+        "autoLabel": { "type": "boolean" },
+        "detectDuplicates": { "type": "boolean" },
+        "detectFixedInMain": { "type": "boolean" },
+        "autoCloseFixed": { "type": "boolean" }
+      }
+    },
+    "links": {
+      "type": "object",
+      "properties": {
+        "security": { "type": ["string", "object", "null"] },
+        "rules": { "type": ["string", "object", "null"] },
+        "contributing": { "type": ["string", "object", "null"] }
+      }
+    }
+  }
+}
