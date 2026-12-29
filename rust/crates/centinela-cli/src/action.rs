@@ -73,6 +73,7 @@ use centinela_core::template::{find_contributing, find_template, template_sectio
 use centinela_core::time_util::epoch_ms_to_iso8601;
 use centinela_core::walkthrough::build_walkthrough;
 use centinela_core::workflows::{WorkflowFile, is_workflow_or_action};
+use centinela_github::GitHubError;
 use centinela_github::client::GitHubClient;
 use centinela_github::cloud::CloudReporter;
 use centinela_github::oidc::OidcEnv;
@@ -1227,24 +1228,42 @@ fn shared_learnings_dir(shared: &RemoteRef) -> &str {
     }
 }
 
-/// The readable shared documents, keyed by their path under the shared directory.
-async fn shared_learning_texts(
-    client: &GitHubClient,
-    shared: &RemoteRef,
-    stacks: &[String],
-) -> Vec<(String, String)> {
-    let dir = shared_learnings_dir(shared);
+/// Shared documents a repository reads, relative to the shared directory.
+fn shared_learning_keys(stacks: &[String]) -> Vec<String> {
     let mut keys = vec!["global.json".to_owned()];
     keys.extend(stacks.iter().map(|id| format!("stacks/{id}.json")));
-    let mut texts = Vec::new();
+    keys
+}
+
+/// A store about to be rewritten. Only a missing or empty file is an empty store: writing over one
+/// that could not be read would delete its rules.
+fn learnings_to_update(
+    file: &str,
+    text: Result<Option<String>, GitHubError>,
+) -> Result<Value, String> {
+    let text = text.map_err(|e| format!("could not read {file}: {e}"))?;
+    let Some(text) = text.filter(|t| !t.trim().is_empty()) else {
+        return Ok(parse_learnings_doc(None));
+    };
+    serde_json::from_str::<Value>(&text)
+        .ok()
+        .filter(Value::is_object)
+        .map(|doc| parse_learnings_doc(Some(&doc)))
+        .ok_or_else(|| format!("{file} is not a valid learnings store; fix it and run again"))
+}
+
+async fn load_shared_to_update(
+    client: &GitHubClient,
+    shared: &RemoteRef,
+    keys: Vec<String>,
+    docs: &mut Map<String, Value>,
+) -> Result<(), String> {
     for key in keys {
-        let file = format!("{dir}/{key}");
-        let text = client.external_file_at(&shared.repo, &file, &shared.r#ref);
-        if let Some(text) = text.await.ok().flatten() {
-            texts.push((key, text));
-        }
+        let file = format!("{}/{key}", shared_learnings_dir(shared));
+        let text = client.external_file_to_update(&shared.repo, &file, &shared.r#ref).await;
+        docs.insert(key, learnings_to_update(&format!("{}/{file}", shared.repo), text)?);
     }
-    texts
+    Ok(())
 }
 
 /// Merges shared (global and per-stack) and repository learnings.
@@ -1269,8 +1288,12 @@ async fn load_learnings(
         .and_then(Value::as_str)
         .and_then(parse_remote_ref)
     {
-        let docs = shared_learning_texts(client, &shared, &stacks).await;
-        texts.extend(docs.into_iter().map(|(_, text)| text));
+        let dir = shared_learnings_dir(&shared);
+        for key in shared_learning_keys(&stacks) {
+            let file = format!("{dir}/{key}");
+            let text = client.external_file_at(&shared.repo, &file, &shared.r#ref);
+            texts.extend(text.await.ok().flatten());
+        }
     }
     let local_path = local_learnings_path(config);
     texts.extend(client.file_at(local_path, git_ref).await.ok().flatten());
@@ -4287,11 +4310,10 @@ pub async fn run_learn(
     let local_path = local_learnings_path(config);
 
     let (local_text, (packs, tracked)) = tokio::join!(
-        async { client.file_at(local_path, base_branch).await.ok().flatten() },
+        client.file_at(local_path, base_branch),
         async { load_stack(client, base_branch, config).await.unwrap_or_default() },
     );
-    let local_val = local_text.map(Value::String);
-    let current_local = parse_learnings_doc(local_val.as_ref());
+    let current_local = learnings_to_update(local_path, local_text)?;
     let since = current_local.get("lastHarvestAt").and_then(Value::as_str);
 
     let signals = harvest_signals(
@@ -4303,7 +4325,8 @@ pub async fn run_learn(
         since,
         now_ms,
     )
-    .await;
+    .await
+    .map_err(|e| format!("could not read review comments: {e}"))?;
 
     let shared_ref = config
         .pointer("/learnings/shared")
@@ -4312,9 +4335,8 @@ pub async fn run_learn(
     let active_stacks = learning_stacks_for(&packs, &tracked);
     let mut current_shared = Map::new();
     if let Some(ref sr) = shared_ref {
-        for (key, text) in shared_learning_texts(client, sr, &active_stacks).await {
-            current_shared.insert(key, parse_learnings_doc(Some(&Value::String(text))));
-        }
+        let keys = shared_learning_keys(&active_stacks);
+        load_shared_to_update(client, sr, keys, &mut current_shared).await?;
     }
 
     let mut distilled: Option<Value> = None;
@@ -4362,6 +4384,11 @@ pub async fn run_learn(
                                     res.usage.input_tokens, res.usage.output_tokens
                                 ));
                             }
+                            if let Some(reason) = res.error {
+                                log(format!(
+                                    "AI distillation failed, falling back to heuristic routing: {reason}"
+                                ));
+                            }
                             distilled = res.candidates;
                         }
                         Err(err) => {
@@ -4400,6 +4427,11 @@ pub async fn run_learn(
                                     res.usage.input_tokens, res.usage.output_tokens
                                 ));
                             }
+                            if let Some(reason) = res.error {
+                                log(format!(
+                                    "regression distillation failed, keeping deterministic summary: {reason}"
+                                ));
+                            }
                             regression_candidates = res.candidates;
                         }
                         Err(err) => {
@@ -4418,9 +4450,9 @@ pub async fn run_learn(
         }
     }
 
-    let plan = plan_learning_updates(&json!({
+    let mut plan_input = json!({
         "currentLocal": current_local,
-        "currentShared": Value::Object(current_shared),
+        "currentShared": current_shared,
         "signals": signals,
         "candidates": distilled,
         "regressionCandidates": regression_candidates,
@@ -4428,7 +4460,23 @@ pub async fn run_learn(
         "repo": options.repo,
         "isPrivate": is_private,
         "config": config,
-    }));
+    });
+    let mut plan = plan_learning_updates(&plan_input);
+    // A rule can belong to a stack this repository does not use, whose file was not loaded.
+    if let Some(ref sr) = shared_ref {
+        let unread: Vec<String> = plan["sharedUpdates"]
+            .as_object()
+            .into_iter()
+            .flat_map(Map::keys)
+            .filter(|key| !current_shared.contains_key(*key))
+            .cloned()
+            .collect();
+        if !unread.is_empty() {
+            load_shared_to_update(client, sr, unread, &mut current_shared).await?;
+            plan_input["currentShared"] = Value::Object(current_shared);
+            plan = plan_learning_updates(&plan_input);
+        }
+    }
     let body = render_learning_pr_body(&plan, &options.repo, ui_language, formality);
     if let Some(dropped) = plan.get("droppedPatterns").and_then(Value::as_array) {
         for item in dropped {

@@ -709,6 +709,28 @@ impl GitHubClient {
         file_path: &str,
         git_ref: &str,
     ) -> Result<Option<String>, GitHubError> {
+        self.external_file(owner_repo, file_path, git_ref, &[403, 404])
+            .await
+    }
+
+    /// Like `external_file_at`, but only a missing file is `None`: a denied read is an error.
+    pub async fn external_file_to_update(
+        &self,
+        owner_repo: &str,
+        file_path: &str,
+        git_ref: &str,
+    ) -> Result<Option<String>, GitHubError> {
+        self.external_file(owner_repo, file_path, git_ref, &[404])
+            .await
+    }
+
+    async fn external_file(
+        &self,
+        owner_repo: &str,
+        file_path: &str,
+        git_ref: &str,
+        allow: &[u16],
+    ) -> Result<Option<String>, GitHubError> {
         let Ok(parsed) = RepoRef::parse(owner_repo) else {
             return Ok(None);
         };
@@ -724,7 +746,7 @@ impl GitHubClient {
                 ),
                 RequestOptions {
                     accept: Some("application/vnd.github.raw+json"),
-                    allow: &[403, 404],
+                    allow,
                     ..Default::default()
                 },
             )

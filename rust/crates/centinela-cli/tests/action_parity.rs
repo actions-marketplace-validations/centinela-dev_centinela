@@ -1,5 +1,7 @@
 //! Behavior `centinela action` must keep from `src/centinela.mjs` on its less common paths.
 
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use centinela_ai::budget::utc_month_key;
 use centinela_ai::review::read_ai_run_timestamps;
 use serde_json::{Value, json};
@@ -430,6 +432,78 @@ async fn native_learn_distills_comments_and_regressions_and_opens_local_and_shar
             .unwrap()
             .contains("private repository")
     );
+}
+
+const LOCAL_STORE: &str = "/repos/o/r/contents/.github/centinela/learnings.json";
+const HUB_GLOBAL: &str = "/repos/o/hub/contents/learnings/global.json";
+const HUB_GO: &str = "/repos/o/hub/contents/learnings/stacks/go.json";
+
+/// A TypeScript repository with a shared hub and one maintainer comment about a Go topic.
+async fn learning_repo() -> MockServer {
+    let srv = repo(json!({ "learnings": { "shared": "o/hub/learnings@main" } })).await;
+    let tree = json!({ "tree": [{ "type": "blob", "path": "src/app.ts" }] });
+    route(&srv, "GET", "/repos/o/r/git/trees/trunk", 200, tree).await;
+    route(&srv, "GET", "/repos/o/r/commits", 200, json!([])).await;
+    route(&srv, "GET", "/repos/o/r/pulls", 200, json!([])).await;
+    let comment = json!({
+        "id": 1,
+        "pull_request_url": "https://api.github.com/repos/o/r/pulls/18",
+        "path": "worker.go",
+        "body": "Always release the mutex before waiting on another worker.",
+        "author_association": "OWNER",
+        "user": { "login": "alice", "type": "User" }
+    });
+    route(&srv, "GET", "/repos/o/r/pulls/comments", 200, json!([comment])).await;
+    let go_store = json!({ "version": 1, "learnings": [{
+        "id": "close-channels", "scope": "stack", "stacks": ["go"], "rule": "Close channels.",
+        "stats": { "byRepo": { "api": { "shown": 5, "accepted": 1, "dismissed": 0 } } }
+    }] });
+    route(&srv, "GET", HUB_GO, 200, go_store).await;
+    for at in [LOCAL_STORE, HUB_GLOBAL, "/repos/o/hub/contents/learnings/stacks/javascript.json",
+        "/repos/o/hub/contents/learnings/stacks/typescript.json"] {
+        route(&srv, "GET", at, 404, json!({})).await;
+    }
+    let branch = json!({ "object": { "sha": "base" } });
+    route(&srv, "GET", "/repos/o/hub/git/ref/heads/chore%2Fcentinela-learnings-r", 200, branch).await;
+    route(&srv, "GET", "/repos/o/hub/pulls", 200, json!([])).await;
+    route(&srv, "PUT", HUB_GO, 200, json!({})).await;
+    srv
+}
+
+#[tokio::test]
+async fn learning_keeps_the_shared_rules_of_a_stack_the_repository_does_not_use() {
+    let srv = learning_repo().await;
+    let out = action(&srv, &["--learn"], &[]);
+    assert!(out.status.success(), "{}", text(&out));
+    let all = writes(&srv).await;
+    let put = all.iter().find(|r| r.url.path() == HUB_GO).expect("hub file written");
+    let body: Value = serde_json::from_slice(&put.body).unwrap();
+    let stored = BASE64.decode(body["content"].as_str().unwrap()).unwrap();
+    let stored = String::from_utf8(stored).unwrap();
+    assert!(stored.contains("close-channels") && stored.contains("mutex"), "{stored}");
+    assert!(stored.contains("\"shown\": 5,"), "{stored}");
+}
+
+#[tokio::test]
+async fn learning_writes_nothing_when_its_inputs_cannot_be_read() {
+    for (at, status, body) in [
+        (LOCAL_STORE, 500, "{}"),
+        (LOCAL_STORE, 200, "{ \"learnings\": ["),
+        (HUB_GLOBAL, 403, "{}"),
+        (HUB_GO, 500, "{}"),
+        ("/repos/o/r/pulls/comments", 500, "{}"),
+    ] {
+        let srv = learning_repo().await;
+        Mock::given(method("GET"))
+            .and(path(at))
+            .respond_with(ResponseTemplate::new(status).set_body_string(body))
+            .with_priority(1)
+            .mount(&srv)
+            .await;
+        let out = action(&srv, &["--learn"], &[]);
+        assert!(!out.status.success(), "{at} {status}: {}", text(&out));
+        assert!(writes(&srv).await.is_empty(), "{at} {status} must stop before any write");
+    }
 }
 
 #[tokio::test]

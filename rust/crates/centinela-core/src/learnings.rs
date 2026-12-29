@@ -17,7 +17,7 @@ const DEFAULT_REGRESSION_LOOKBACK_DAYS: i64 = 30;
 
 const VALID_SCOPES: &[&str] = &["global", "stack", "repo"];
 const VALID_STATUS: &[&str] = &["active", "candidate", "retired"];
-const LEARNING_CATEGORIES: &[&str] = &[
+pub const LEARNING_CATEGORIES: &[&str] = &[
     "freeze",
     "memory",
     "performance",
@@ -28,7 +28,7 @@ const LEARNING_CATEGORIES: &[&str] = &[
     "tests",
     "maintainability",
 ];
-const AST_GREP_SEVERITIES: &[&str] = &["blocking", "maintainer", "suggestion"];
+pub const AST_GREP_SEVERITIES: &[&str] = &["blocking", "maintainer", "suggestion"];
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct RepoStats {
@@ -69,27 +69,20 @@ pub fn empty_learnings() -> Value {
 }
 
 fn normalize_stats(stats: Option<&Value>) -> Value {
+    // Counters keep their JSON form, so a rewritten store does not turn `5` into `5.0`.
+    let counters = |raw: &Value| {
+        let count = |key: &str| raw.get(key).filter(|v| v.is_number()).cloned().unwrap_or(json!(0));
+        json!({ "shown": count("shown"), "accepted": count("accepted"), "dismissed": count("dismissed") })
+    };
     let mut by_repo = Map::new();
-    if let Some(obj) = stats.and_then(Value::as_object) {
-        if let Some(br) = obj.get("byRepo").and_then(Value::as_object) {
-            for (name, counts) in br {
-                let shown = counts.get("shown").and_then(Value::as_f64).unwrap_or(0.0);
-                let accepted = counts.get("accepted").and_then(Value::as_f64).unwrap_or(0.0);
-                let dismissed = counts.get("dismissed").and_then(Value::as_f64).unwrap_or(0.0);
-                by_repo.insert(
-                    name.clone(),
-                    json!({ "shown": shown, "accepted": accepted, "dismissed": dismissed }),
-                );
-            }
+    if let Some(raw) = stats.filter(|s| s.is_object()) {
+        if let Some(repos) = raw.get("byRepo").and_then(Value::as_object) {
+            by_repo.extend(repos.iter().map(|(name, counts)| (name.clone(), counters(counts))));
         } else {
-            let shown = obj.get("shown").and_then(Value::as_f64).unwrap_or(0.0);
-            let accepted = obj.get("accepted").and_then(Value::as_f64).unwrap_or(0.0);
-            let dismissed = obj.get("dismissed").and_then(Value::as_f64).unwrap_or(0.0);
-            if shown != 0.0 || accepted != 0.0 || dismissed != 0.0 {
-                by_repo.insert(
-                    "_legacy".into(),
-                    json!({ "shown": shown, "accepted": accepted, "dismissed": dismissed }),
-                );
+            let legacy = counters(raw);
+            let used = |key: &str| legacy[key].as_f64().is_some_and(|n| n != 0.0);
+            if used("shown") || used("accepted") || used("dismissed") {
+                by_repo.insert("_legacy".into(), legacy);
             }
         }
     }
@@ -697,6 +690,8 @@ pub fn classify_scope(
     }
     if let Some(sc) = candidate.get("scope").and_then(Value::as_str)
         && VALID_SCOPES.contains(&sc)
+        // Without an active stack there is no shared stack file to route to.
+        && (sc != "stack" || !stacks.is_empty())
     {
         return ScopeClassification {
             scope: sc.to_owned(),
@@ -2269,6 +2264,16 @@ pub fn render_learn_command_reply(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stack_rule_without_an_active_stack_stays_in_the_repository() {
+        let rule = json!({ "rule": "Never shadow builtins.", "scope": "stack" });
+        let classify = |stacks: &[String]| {
+            classify_scope(&rule, stacks, false, "public-only", true, &[], Some("app")).scope
+        };
+        assert_eq!(classify(&[]), "repo");
+        assert_eq!(classify(&["python".to_owned()]), "stack");
+    }
 
     #[test]
     fn repo_boundary_matches_without_lookaround() {

@@ -771,7 +771,7 @@ mod external_tools {
             .expect("rust doctor");
         let stdout = String::from_utf8_lossy(&out.stdout);
         assert!(stdout.contains("[WARN] node: v20.0.0"), "{stdout}");
-        assert!(stdout.contains("only learning runs and CENTINELA_ENGINE=node need Node.js"), "{stdout}");
+        assert!(stdout.contains("(only CENTINELA_ENGINE=node needs Node.js)"), "{stdout}");
         assert_eq!(out.status.code(), Some(0), "{stdout}");
     }
 

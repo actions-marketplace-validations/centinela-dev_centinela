@@ -1,12 +1,16 @@
 //! Self-learning signal/regression harvesting and AI distillation matching `src/lib/learnings.mjs`.
 
 use crate::providers::{
-    AiError, ModelClient, ModelRequest, TokenUsage, resolve_model_for_provider,
+    AiError, ModelClient, ModelRequest, ModelResponse, TokenUsage, resolve_model_for_provider,
 };
 use centinela_core::core::{slice_utf16, utf16_len};
 use centinela_core::glob::GlobMatcher;
-use centinela_core::learnings::{detect_regression_pulls, learning_id, sanitize_xml_text};
+use centinela_core::learnings::{
+    AST_GREP_SEVERITIES, LEARNING_CATEGORIES, detect_regression_pulls, learning_id,
+    sanitize_xml_text,
+};
 use centinela_core::time_util::{epoch_ms_to_iso8601, parse_iso8601_ms};
+use centinela_github::GitHubError;
 use centinela_github::client::GitHubClient;
 use regex::Regex;
 use serde_json::{Value, json};
@@ -16,19 +20,6 @@ use std::sync::OnceLock;
 const DEFAULT_HARVEST_DAYS: i64 = 14;
 const DEFAULT_REGRESSION_LOOKBACK_DAYS: i64 = 30;
 const DAY_MS: i64 = 86_400_000;
-
-const LEARNING_CATEGORIES: &[&str] = &[
-    "freeze",
-    "memory",
-    "performance",
-    "correctness",
-    "security",
-    "hack",
-    "convention",
-    "tests",
-    "maintainability",
-];
-const AST_GREP_SEVERITIES: &[&str] = &["blocking", "maintainer", "suggestion"];
 
 const DISTILL_SYSTEM: &str = r#"You distill raw maintainer code-review comments into reusable, atomic engineering rules for Centinela's multi-project memory.
 Rules:
@@ -465,6 +456,7 @@ fn pr_number_from_url(url: &str) -> u64 {
 }
 
 /// Harvests maintainer review comments, Centinela feedback reactions, post-merge fixes, and regressions.
+/// Unreadable comments are an error: `harvestedAt` would move past comments nobody read.
 pub async fn harvest_signals(
     client: &GitHubClient,
     config: &Value,
@@ -473,7 +465,7 @@ pub async fn harvest_signals(
     base_branch: &str,
     since: Option<&str>,
     now_ms: i64,
-) -> Value {
+) -> Result<Value, GitHubError> {
     let maintainers: HashSet<String> = config
         .get("maintainers")
         .and_then(Value::as_array)
@@ -540,10 +532,7 @@ pub async fn harvest_signals(
     )
     .await;
 
-    let all_comments = client
-        .repo_review_comments(Some(&since_iso), 500)
-        .await
-        .unwrap_or_default();
+    let all_comments = client.repo_review_comments(Some(&since_iso), 500).await?;
 
     let mut dismissed_fps = HashSet::new();
     let mut addressed_root_ids = HashSet::new();
@@ -633,7 +622,7 @@ pub async fn harvest_signals(
 
     let harvested_at =
         epoch_ms_to_iso8601(now_ms).unwrap_or_else(|| "1970-01-01T00:00:00.000Z".to_owned());
-    json!({
+    Ok(json!({
         "maintainerComments": maintainer_comments,
         "feedback": feedback,
         "postMergeFixes": post_merge_fixes,
@@ -642,15 +631,26 @@ pub async fn harvest_signals(
         "scannedComments": all_comments.len(),
         "since": since_iso,
         "harvestedAt": harvested_at,
-    })
+    }))
 }
 
 /// Unchecked model output: `plan_learning_updates` validates it and records why a pattern was dropped.
 #[derive(Debug, Clone, Default)]
 pub struct Distilled {
-    /// `None` when there was nothing to distill or the reply was unreadable.
     pub candidates: Option<Value>,
+    /// Why the reply could not be used.
+    pub error: Option<&'static str>,
     pub usage: TokenUsage,
+}
+
+fn parse_reply(resp: &ModelResponse) -> Result<Value, &'static str> {
+    match resp.stop_reason.as_str() {
+        "refusal" => return Err("refusal"),
+        "max_tokens" => return Err("truncated"),
+        _ => {}
+    }
+    serde_json::from_str(strip_code_fences(resp.first_text().unwrap_or("")))
+        .map_err(|_| "unreadable")
 }
 
 fn distill_model_name(model: &ModelClient, config: &Value) -> String {
@@ -741,12 +741,15 @@ pub async fn distill_signals_with_ai(
         })
         .await?;
 
-    let cleaned = strip_code_fences(resp.first_text().unwrap_or(""));
-    let Ok(parsed) = serde_json::from_str::<Value>(cleaned) else {
-        return Ok(Distilled {
-            candidates: None,
-            usage: resp.usage,
-        });
+    let parsed = match parse_reply(&resp) {
+        Ok(parsed) => parsed,
+        Err(reason) => {
+            return Ok(Distilled {
+                error: Some(reason),
+                usage: resp.usage,
+                ..Default::default()
+            });
+        }
     };
 
     let mut candidates = Vec::new();
@@ -785,6 +788,7 @@ pub async fn distill_signals_with_ai(
 
     Ok(Distilled {
         candidates: Some(Value::Array(candidates)),
+        error: None,
         usage: resp.usage,
     })
 }
@@ -1006,9 +1010,10 @@ pub async fn distill_regressions_with_ai(
         })
         .await?;
 
-    let cleaned = strip_code_fences(resp.first_text().unwrap_or(""));
+    let parsed = parse_reply(&resp);
     Ok(Distilled {
-        candidates: serde_json::from_str(cleaned).ok(),
+        error: parsed.as_ref().err().copied(),
+        candidates: parsed.ok(),
         usage: resp.usage,
     })
 }
@@ -1139,7 +1144,8 @@ mod tests {
             None,
             now_ms,
         )
-        .await;
+        .await
+        .unwrap();
 
         assert_eq!(signals["scannedPrs"], 1);
         assert_eq!(signals["maintainerComments"].as_array().unwrap().len(), 1);
@@ -1149,6 +1155,26 @@ mod tests {
         assert_eq!(signals["regressions"][0]["paths"], json!(["src/fast.ts"]));
         assert_eq!(signals["feedback"][0]["accepted"], true);
         assert_eq!(signals["feedback"][0]["implicit"], true);
+    }
+
+    #[test]
+    fn unusable_replies_report_why() {
+        let reply = |stop_reason: &str, text: &str| ModelResponse {
+            stop_reason: stop_reason.to_owned(),
+            content: vec![json!({ "type": "text", "text": text })],
+            usage: TokenUsage::default(),
+            model: String::new(),
+        };
+        assert_eq!(parse_reply(&reply("max_tokens", "{}")), Err("truncated"));
+        assert_eq!(parse_reply(&reply("refusal", "")), Err("refusal"));
+        assert_eq!(
+            parse_reply(&reply("end_turn", "{\"cand")),
+            Err("unreadable")
+        );
+        assert_eq!(
+            parse_reply(&reply("end_turn", "```json\n{}\n```")),
+            Ok(json!({}))
+        );
     }
 
     #[tokio::test]

@@ -531,7 +531,7 @@ pub fn diagnose_repo(
                 format!("v{stripped} satisfies {NODE_FLOOR}")
             } else {
                 format!(
-                    "v{stripped} does not satisfy {NODE_FLOOR} (only learning runs and CENTINELA_ENGINE=node need Node.js)"
+                    "v{stripped} does not satisfy {NODE_FLOOR} (only CENTINELA_ENGINE=node needs Node.js)"
                 )
             },
         ));
