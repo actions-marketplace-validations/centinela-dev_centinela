@@ -173,7 +173,7 @@ Un issue que pasa los chequeos también se reporta, aunque Centinela no deje un 
 Las ejecuciones en seco y las contribuciones omitidas no reportan nada.
 
 ```yaml
-- uses: centinela-dev/centinela@v1
+- uses: centinela-dev/centinela@v2
   with:
     run-events-file: ${{ runner.temp }}/centinela-events.jsonl
 ```
@@ -202,7 +202,7 @@ Desde código, pase `onRunComplete(event)` a `triagePullRequest`, `triageIssue` 
 
 ## Versiones
 
-Fije `centinela-dev/centinela@v1` para la última versión compatible, o un SHA completo para revisar usted mismo cada actualización.
+Fije `centinela-dev/centinela@v2` para la última versión compatible, o un SHA completo para revisar usted mismo cada actualización.
 Una regla o un mensaje nuevo cambia la versión de las reglas, así que cada contribución abierta se revisa una vez más después de actualizar.
 
 ## Licencia

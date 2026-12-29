@@ -4,7 +4,7 @@
  *
  * Parses a SHA256SUMS.txt file, validates that every required platform archive
  * is present with a well-formed 64-hex SHA-256 digest and consistent release
- * version, and atomically updates pinned checksums in action.v2.yml and/or
+ * version, and atomically updates pinned checksums in action.yml and/or
  * renders packaging/homebrew/centinela.rb.tmpl.
  */
 
@@ -241,7 +241,7 @@ function main() {
   const opts = parseArgs(process.argv.slice(2));
   if (opts.help) {
     process.stdout.write(
-      'Usage: node scripts/pin-action-checksums.mjs --checksums <SHA256SUMS.txt> [--version vX.Y.Z] [--action action.v2.yml] [--homebrew-template packaging/homebrew/centinela.rb.tmpl --homebrew-out centinela.rb] [--check]\n',
+      'Usage: node scripts/pin-action-checksums.mjs --checksums <SHA256SUMS.txt> [--version vX.Y.Z] [--action action.yml] [--homebrew-template packaging/homebrew/centinela.rb.tmpl --homebrew-out centinela.rb] [--check]\n',
     );
     return;
   }
