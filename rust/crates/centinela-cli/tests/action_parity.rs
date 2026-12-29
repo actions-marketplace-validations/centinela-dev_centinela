@@ -887,6 +887,38 @@ async fn ai_requests_answer_as_without_a_key_when_github_models_is_retired() {
     }
 }
 
+#[tokio::test]
+async fn an_issue_triage_command_without_a_provider_is_not_reported_as_done() {
+    let mut command = command_event("/centinela triage", "OWNER");
+    command["issue"] = json!({ "number": 12, "user": { "login": "contrib" } });
+    let opened = json!({ "action": "opened", "issue": { "number": 12 } });
+    let no_key = "no AI provider is configured";
+    for envs in [&[][..], &[MODELS_TOKEN]] {
+        let srv = repo(json!({})).await;
+        mount_empty_issue(&srv, "CONTRIBUTOR").await;
+        let admin = json!({ "permission": "admin" });
+        route(&srv, "GET", "/repos/o/r/collaborators/someone/permission", 200, admin).await;
+
+        let out = event(&srv, "triage-event", "issues", opened.clone(), envs);
+        assert!(out.status.success(), "{}", text(&out));
+        assert!(!text(&out).contains(no_key), "{}", text(&out));
+        let sent = writes(&srv).await;
+        let comment = "/repos/o/r/issues/12/comments";
+        assert!(sent.iter().any(|r| r.url.path() == comment), "{}", text(&out));
+
+        let out = event(&srv, "triage-command", "issue_comment", command.clone(), envs);
+        assert!(out.status.success(), "{}", text(&out));
+        let sent = writes(&srv).await;
+        let reactions: Vec<Value> = sent
+            .iter()
+            .filter(|r| r.url.path().ends_with("/reactions"))
+            .map(|r| r.body_json::<Value>().unwrap()["content"].clone())
+            .collect();
+        assert_eq!(reactions, ["eyes", "confused"], "{}", text(&out));
+        assert!(text(&out).contains(no_key), "{}", text(&out));
+    }
+}
+
 fn now_ms() -> i64 {
     let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
     since.unwrap().as_millis() as i64

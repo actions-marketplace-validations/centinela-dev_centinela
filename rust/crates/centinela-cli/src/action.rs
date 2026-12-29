@@ -2395,6 +2395,8 @@ fn append_step_summary(env: &HashMap<String, String>, text: &str) {
     }
 }
 
+const NO_AI_PROVIDER: &str = "no AI provider is configured; set ANTHROPIC_API_KEY, GEMINI_API_KEY, OPENAI_API_KEY or Anthropic WIF variables";
+
 /// Native AI PR review matching `src/centinela.mjs:runAiReview`.
 pub async fn run_ai_review(
     options: &RunOptions,
@@ -2624,7 +2626,7 @@ pub async fn run_ai_review(
         return Ok(true);
     }
     let Some(ref model) = active_model else {
-        log("no AI provider is configured; set ANTHROPIC_API_KEY, GEMINI_API_KEY, OPENAI_API_KEY or Anthropic WIF variables".to_owned());
+        log(NO_AI_PROVIDER.to_owned());
         return Ok(false);
     };
 
@@ -3293,12 +3295,17 @@ pub async fn triage_issue(
 
     let prov_env = options.provider_env();
     let cfg_provider = config.pointer("/ai/provider").and_then(Value::as_str);
+    let has_provider = ai_configured(&prov_env, cfg_provider);
+    if run_ai && !has_provider {
+        log(NO_AI_PROVIDER.to_owned());
+        return Ok(false);
+    }
     let should_run_ai = (run_ai
         || config
             .pointer("/issues/aiTriage")
             .and_then(Value::as_bool)
             != Some(false))
-        && ai_configured(&prov_env, cfg_provider);
+        && has_provider;
     if should_run_ai {
         let ai_started = now_epoch_ms();
         let existing_ai = comments.iter().rev().find(|c| {
