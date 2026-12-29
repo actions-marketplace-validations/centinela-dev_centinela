@@ -15,30 +15,37 @@ fn non_empty_env(key: &str) -> Option<String> {
         .filter(|v| !v.is_empty())
 }
 
-async fn shutdown_signal() {
-    let ctrl_c = async {
-        let _ = tokio::signal::ctrl_c().await;
-    };
-
+fn install_shutdown_signal() -> impl std::future::Future<Output = ()> {
     #[cfg(unix)]
-    let terminate = async {
-        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-            Ok(mut sigterm) => {
-                sigterm.recv().await;
-            }
-            Err(err) => {
-                eprintln!("centinela-server: failed to install SIGTERM handler: {err}");
-                std::future::pending::<()>().await;
-            }
+    let sigterm = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+        Ok(stream) => Some(stream),
+        Err(err) => {
+            eprintln!("centinela-server: failed to install SIGTERM handler: {err}");
+            None
         }
     };
 
-    #[cfg(not(unix))]
-    let terminate = std::future::pending::<()>();
+    async move {
+        let ctrl_c = async {
+            let _ = tokio::signal::ctrl_c().await;
+        };
 
-    tokio::select! {
-        () = ctrl_c => {}
-        () = terminate => {}
+        #[cfg(unix)]
+        let terminate = async move {
+            if let Some(mut stream) = sigterm {
+                stream.recv().await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
+
+        #[cfg(not(unix))]
+        let terminate = std::future::pending::<()>();
+
+        tokio::select! {
+            () = ctrl_c => {}
+            () = terminate => {}
+        }
     }
 }
 
@@ -105,6 +112,9 @@ async fn main() {
     let state = Arc::new(state);
     let app = build_router(state);
 
+    // Install SIGTERM before binding the socket so an immediate shutdown signal cannot race startup.
+    let shutdown = install_shutdown_signal();
+
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .unwrap_or_else(|err| {
@@ -114,7 +124,7 @@ async fn main() {
     eprintln!("centinela-server listening on http://{addr}");
 
     axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
+        .with_graceful_shutdown(shutdown)
         .await
         .unwrap_or_else(|err| {
             eprintln!("centinela-server: server error: {err}");

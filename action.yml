@@ -180,7 +180,7 @@ runs:
     # Only learning runs (or an explicit Node kill-switch) delegate to the Node engine.
     - name: Read Node.js version
       id: node
-      if: ${{ env.CENTINELA_ENGINE == 'node' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || (github.event_name == 'issue_comment' && contains(github.event.comment.body, '/centinela learn')) || (github.event.action == 'labeled' && contains(github.event.label.name, 'learn')) }}
+      if: ${{ env.CENTINELA_ENGINE == 'node' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || (github.event_name == 'issue_comment' && contains(github.event.comment.body, '/centinela') && contains(github.event.comment.body, 'learn')) || (github.event.action == 'labeled' && contains(github.event.label.name, 'learn')) }}
       shell: bash
       run: |
         echo "needed=true" >> "$GITHUB_OUTPUT"
@@ -312,7 +312,7 @@ runs:
       shell: bash
       env:
         CENTINELA_BIN: ${{ steps.centinela.outputs.bin }}
-        CENTINELA_ENGINE: rust
+        CENTINELA_ENGINE: ${{ env.CENTINELA_ENGINE || 'rust' }}
         GITHUB_TOKEN: ${{ steps.app.outputs.token || inputs.github-token }}
         CENTINELA_BOT_LOGIN: ${{ steps.app.outputs.app-slug && format('{0}[bot]', steps.app.outputs.app-slug) || 'github-actions[bot]' }}
         CENTINELA_REQUIRE_TYPOS: ${{ steps.typos.outputs.installed == 'true' && '1' || '0' }}

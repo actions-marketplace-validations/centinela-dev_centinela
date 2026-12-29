@@ -2,7 +2,7 @@ use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode};
 use centinela_core::run_event::build_run_event;
 use centinela_server::auth::sign_github_payload;
-use centinela_server::storage::Store;
+use centinela_server::storage::{Store, SummaryFilter};
 use centinela_server::{AppState, ServerConfig, build_router};
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -633,28 +633,77 @@ async fn without_a_token_the_api_ignores_requests_from_web_pages() {
 fn sigterm_shuts_down_server_gracefully() {
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
-    use std::process::{Command, Stdio};
-    use std::time::{Duration, Instant};
+    use std::path::PathBuf;
+    use std::process::{Child, Command, Stdio};
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+    struct ServerGuard {
+        child: Option<Child>,
+        tmp_dir: PathBuf,
+    }
+
+    impl Drop for ServerGuard {
+        fn drop(&mut self) {
+            if let Some(mut child) = self.child.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            let _ = std::fs::remove_dir_all(&self.tmp_dir);
+        }
+    }
 
     let probe = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
     let addr = probe.local_addr().unwrap();
     drop(probe);
 
-    let tmp_dir = std::env::temp_dir().join(format!("centinela-sigterm-{}", std::process::id()));
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "centinela-sigterm-{}-{nanos}",
+        std::process::id()
+    ));
     std::fs::create_dir_all(&tmp_dir).unwrap();
     let db_path = tmp_dir.join("events.db");
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_centinela-server"))
+    let child = Command::new(env!("CARGO_BIN_EXE_centinela-server"))
+        .env_remove("CENTINELA_API_TOKEN")
+        .env_remove("CENTINELA_OIDC_OWNER_IDS")
+        .env_remove("CENTINELA_PUBLIC_URL")
+        .env_remove("CENTINELA_WEBHOOK_SECRET")
         .env("CENTINELA_SERVER_ADDR", addr.to_string())
         .env("CENTINELA_DB_PATH", &db_path)
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawn centinela-server");
+    let mut guard = ServerGuard {
+        child: Some(child),
+        tmp_dir,
+    };
+
+    let read_stderr = |child: &mut Child| -> String {
+        let mut buf = String::new();
+        if let Some(mut stderr) = child.stderr.take() {
+            let _ = stderr.read_to_string(&mut buf);
+        }
+        buf
+    };
 
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut ready = false;
     while Instant::now() < deadline {
+        if let Some(status) = guard
+            .child
+            .as_mut()
+            .unwrap()
+            .try_wait()
+            .expect("poll child during startup")
+        {
+            let stderr = read_stderr(guard.child.as_mut().unwrap());
+            panic!("centinela-server exited early with {status:?}: {stderr}");
+        }
         if let Ok(mut stream) = TcpStream::connect(addr) {
             let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
             let req = format!("GET /healthz HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
@@ -670,27 +719,61 @@ fn sigterm_shuts_down_server_gracefully() {
     }
     assert!(ready, "centinela-server did not become ready on {addr}");
 
+    // Commit a WAL write before SIGTERM so shutdown and reopen verify real event persistence.
+    let body = sample_run_event(77, "abcdef1234567", "ai-review").to_string();
+    let mut post_stream = TcpStream::connect(addr).expect("connect for event write");
+    let _ = post_stream.set_read_timeout(Some(Duration::from_secs(2)));
+    let post_req = format!(
+        "POST /v1/events HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    post_stream
+        .write_all(post_req.as_bytes())
+        .expect("write POST /v1/events");
+    let mut post_resp = String::new();
+    post_stream
+        .read_to_string(&mut post_resp)
+        .expect("read POST /v1/events response");
+    assert!(
+        post_resp.contains("201 Created"),
+        "expected 201 Created before SIGTERM, got: {post_resp}"
+    );
+
+    let pid = guard.child.as_ref().unwrap().id();
     let kill_status = Command::new("kill")
-        .args(["-TERM", &child.id().to_string()])
+        .args(["-TERM", &pid.to_string()])
         .status()
         .expect("send SIGTERM");
     assert!(kill_status.success());
 
     let exit_deadline = Instant::now() + Duration::from_secs(5);
     let status = loop {
-        if let Some(status) = child.try_wait().expect("poll child") {
+        if let Some(status) = guard
+            .child
+            .as_mut()
+            .unwrap()
+            .try_wait()
+            .expect("poll child")
+        {
             break status;
         }
         if Instant::now() >= exit_deadline {
-            let _ = child.kill();
             panic!("centinela-server did not exit cleanly after SIGTERM");
         }
         std::thread::sleep(Duration::from_millis(25));
     };
-    assert!(status.success(), "expected exit 0 on SIGTERM, got {status:?}");
+    let mut exited = guard.child.take().unwrap();
+    let stderr = read_stderr(&mut exited);
+    assert!(
+        status.success(),
+        "expected exit 0 on SIGTERM, got {status:?}: {stderr}"
+    );
 
-    // Verify SQLite database reopens cleanly after graceful shutdown.
+    // Verify SQLite WAL reopens cleanly and retains the committed event after graceful shutdown.
     let reopened = Store::open_file(&db_path).expect("reopen sqlite after SIGTERM");
     reopened.ping().expect("ping reopened sqlite");
-    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let summary = reopened
+        .summarize_events(&SummaryFilter::default())
+        .expect("summarize reopened sqlite");
+    assert_eq!(summary.total_runs, 1);
 }

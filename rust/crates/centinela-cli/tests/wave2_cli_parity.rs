@@ -784,7 +784,7 @@ mod external_tools {
         )
         .unwrap();
 
-        // 1. Negotiating 2024-11-05 omits structuredContent; negotiating 2025-11-25 includes it.
+        // 1. Negotiating 2024-11-05 omits structuredContent; 2025-11-25 and unknown versions include it.
         let legacy_replies = mcp(
             workspace.path(),
             &[
@@ -799,7 +799,25 @@ mod external_tools {
         assert_eq!(legacy_replies[1]["result"]["isError"], false);
         assert!(legacy_replies[1]["result"].get("structuredContent").is_none());
 
-        // 2. Path outside workspace and symlink escaping workspace are rejected.
+        let latest_replies = mcp(
+            workspace.path(),
+            &[
+                json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "protocolVersion": "2025-11-25" } })
+                    .to_string()
+                    .into_bytes(),
+                tool_call("centinela_check_config", json!({ "path": ".github/centinela.json" })),
+                json!({ "jsonrpc": "2.0", "id": 3, "method": "initialize", "params": { "protocolVersion": "2099-01-01" } })
+                    .to_string()
+                    .into_bytes(),
+            ],
+        );
+        assert_eq!(latest_replies.len(), 3);
+        assert_eq!(latest_replies[0]["result"]["protocolVersion"], "2025-11-25");
+        assert_eq!(latest_replies[1]["result"]["isError"], false);
+        assert_eq!(latest_replies[1]["result"]["structuredContent"]["ok"], true);
+        assert_eq!(latest_replies[2]["result"]["protocolVersion"], "2025-11-25");
+
+        // 2. Outside paths (existing or missing), relative traversal, and escaping symlinks are rejected uniformly.
         let escape_replies = mcp(
             workspace.path(),
             &[
@@ -807,21 +825,43 @@ mod external_tools {
                     "centinela_check_config",
                     json!({ "path": outside.path().join("secret.json").to_str().unwrap() }),
                 ),
+                tool_call(
+                    "centinela_check_config",
+                    json!({ "path": outside.path().join("missing-outside.json").to_str().unwrap() }),
+                ),
+                tool_call("centinela_check_config", json!({ "path": "../missing-outside.json" })),
                 tool_call("centinela_check_config", json!({ "path": "escaped-link.json" })),
             ],
         );
-        assert_eq!(escape_replies.len(), 2);
+        assert_eq!(escape_replies.len(), 4);
         for reply in &escape_replies {
             assert_eq!(reply["result"]["isError"], true);
             assert!(
                 reply["result"]["content"][0]["text"]
                     .as_str()
                     .unwrap_or("")
-                    .contains("stay inside the workspace")
+                    .contains("stay inside the workspace"),
+                "unexpected error: {reply:?}"
             );
         }
 
-        // 3. Oversized stdin line (> 1 MiB) returns -32600 without killing subsequent requests.
+        // 3. Config files exceeding the 256 KiB cap are rejected before parsing.
+        fs::write(workspace.path().join("huge.json"), vec![b' '; 256 * 1024 + 1]).unwrap();
+        let huge_replies = mcp(
+            workspace.path(),
+            &[tool_call("centinela_check_config", json!({ "path": "huge.json" }))],
+        );
+        assert_eq!(huge_replies.len(), 1);
+        assert_eq!(huge_replies[0]["result"]["isError"], true);
+        assert!(
+            huge_replies[0]["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap_or("")
+                .contains("exceeds 262144 bytes limit"),
+            "unexpected error: {huge_replies:?}"
+        );
+
+        // 4. Oversized stdin line (> 1 MiB) returns -32600 without killing subsequent requests.
         let mut oversized = vec![b'x'; 1024 * 1024 + 64];
         oversized.push(b'\n');
         let cap_replies = mcp(
