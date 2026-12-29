@@ -4,11 +4,20 @@ All notable changes to Centinela are documented in this file.
 
 ## [Unreleased]
 
+## [2.0.1] - 2026-12-29
+
+### Security
+- **Upgraded bundled SQLite (`rusqlite 0.44.0` / `libsqlite3-sys 0.41.0`):** addresses `RUSTSEC-2026-0459` (`CVE-2026-119375`) in `centinela-server` with SQLite `>= 3.54.0`.
+- **Confined MCP config reads and capped stdio frames (`rust/crates/centinela-cli/src/mcp.rs`):** `centinela_check_config` now rejects paths or symlinks escaping the containing git repository/workspace root and enforces a `256 KiB` file cap; `stdin` JSON-RPC line buffering is capped at `1 MiB` (returning `-32600` and draining cleanly through `\n`).
+- **Config files in the MCP server (`rust/crates/centinela-cli`):** `centinela_review` and `centinela_doctor` now read their config, whether passed as `config` or the default `.github/centinela.json`, like `centinela_check_config`: it must be inside the git repository that contains `dir` and at most 256 KiB, and a relative `config` starts at `dir`. A config or link that leads outside the repository is now an error in these tools; `centinela review --config` and `centinela doctor --config` still accept any path. The repository root is now found from its `.git` entry, so repository config or `GIT_DIR` cannot widen it, and a repository located only through `GIT_DIR` and `GIT_WORK_TREE` may have its config refused, or ignored in favor of the defaults, by these three tools.
+
 ### Changed
 - **Local git calls (Rust CLI, MCP server and Node CLI):** review, context graph and doctor now run git through one helper that ignores several repository-supplied settings and embedded bare repositories. A bare repository is used only when `GIT_DIR` names it, so a `--base` review started inside one now needs `GIT_DIR=.`. Textconv diff drivers are no longer applied to reviewed diffs, submodules are shown as commit changes whatever `diff.submodule` says, and a review no longer refreshes the Git index. On Windows, the Node CLI finds `git` and the other tools it runs through `PATH`.
 
-### Security
-- **Config files in the MCP server (`rust/crates/centinela-cli`):** `centinela_review` and `centinela_doctor` now read their config, whether passed as `config` or the default `.github/centinela.json`, like `centinela_check_config`: it must be inside the git repository that contains `dir` and at most 256 KiB, and a relative `config` starts at `dir`. A config or link that leads outside the repository is now an error in these tools; `centinela review --config` and `centinela doctor --config` still accept any path. The repository root is now found from its `.git` entry, so repository config or `GIT_DIR` cannot widen it, and a repository located only through `GIT_DIR` and `GIT_WORK_TREE` may have its config refused, or ignored in favor of the defaults, by these three tools.
+### Fixed
+- **Graceful `SIGTERM` shutdown (`rust/crates/centinela-server/src/main.rs`):** handles `SIGTERM` alongside `SIGINT` with bounded request draining so Docker, Kubernetes, and systemd shut down cleanly without cutting SQLite WAL checkpoints short.
+- **MCP protocol negotiation & `doctor` deduplication (`rust/crates/centinela-cli/src/mcp.rs`, `rust/crates/centinela-cli/src/doctor.rs`):** negotiates `2025-11-25`, `2025-06-18`, and `2024-11-05` (omitting `structuredContent` for `2024-11-05` clients), reuses `centinela_ai::providers` in `doctor`, and fixes the stale Node requirement notice.
+- **Conditional Node/SDK setup in `action.yml` and reusable workflow cleanup (`action.yml`, `.github/workflows/reusable-centinela.yml`):** skips `actions/setup-node` and `npm ci` on native Rust PR/issue/WIF runs (running them only for learning runs or `CENTINELA_ENGINE=node`), hides `GITHUB_MODELS_TOKEN` from delegated Node runs, and removes `github-models-token` forwarding from `reusable-centinela.yml`.
 
 ## [2.0.0] - 2026-12-29
 

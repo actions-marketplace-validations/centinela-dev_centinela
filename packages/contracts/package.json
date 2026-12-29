@@ -1,6 +1,6 @@
 {
   "name": "@centinela/contracts",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "description": "Metadata-only run-event contracts, JSON schemas, and cost-summary helpers shared by Centinela clients and servers.",
   "license": "Apache-2.0",
   "type": "module",
