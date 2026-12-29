@@ -48,7 +48,7 @@ jobs:
             musl: true
           - name: apple-darwin
             targets: aarch64-apple-darwin x86_64-apple-darwin
-            runner: macos-15
+            runner: macos-26
             bin: centinela
             musl: false
           - name: x86_64-pc-windows-msvc
@@ -119,6 +119,7 @@ jobs:
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
           # Without it the linker writes the build time into the executable.
           CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C link-arg=-Brepro
+          MACOSX_DEPLOYMENT_TARGET: '11.0'
         run: |
           for target in $TARGETS; do
             cargo build \
