@@ -199,6 +199,7 @@ dependencies = [
 name = "centinela-cli"
 version = "2.0.1"
 dependencies = [
+ "base64 0.22.1",
  "centinela-ai",
  "centinela-context",
  "centinela-core",

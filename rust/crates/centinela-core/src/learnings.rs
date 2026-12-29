@@ -17,7 +17,7 @@ const DEFAULT_REGRESSION_LOOKBACK_DAYS: i64 = 30;
 
 const VALID_SCOPES: &[&str] = &["global", "stack", "repo"];
 const VALID_STATUS: &[&str] = &["active", "candidate", "retired"];
-const LEARNING_CATEGORIES: &[&str] = &[
+pub const LEARNING_CATEGORIES: &[&str] = &[
     "freeze",
     "memory",
     "performance",
@@ -28,7 +28,7 @@ const LEARNING_CATEGORIES: &[&str] = &[
     "tests",
     "maintainability",
 ];
-const AST_GREP_SEVERITIES: &[&str] = &["blocking", "maintainer", "suggestion"];
+pub const AST_GREP_SEVERITIES: &[&str] = &["blocking", "maintainer", "suggestion"];
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct RepoStats {
@@ -69,27 +69,20 @@ pub fn empty_learnings() -> Value {
 }
 
 fn normalize_stats(stats: Option<&Value>) -> Value {
+    // Counters keep their JSON form, so a rewritten store does not turn `5` into `5.0`.
+    let counters = |raw: &Value| {
+        let count = |key: &str| raw.get(key).filter(|v| v.is_number()).cloned().unwrap_or(json!(0));
+        json!({ "shown": count("shown"), "accepted": count("accepted"), "dismissed": count("dismissed") })
+    };
     let mut by_repo = Map::new();
-    if let Some(obj) = stats.and_then(Value::as_object) {
-        if let Some(br) = obj.get("byRepo").and_then(Value::as_object) {
-            for (name, counts) in br {
-                let shown = counts.get("shown").and_then(Value::as_f64).unwrap_or(0.0);
-                let accepted = counts.get("accepted").and_then(Value::as_f64).unwrap_or(0.0);
-                let dismissed = counts.get("dismissed").and_then(Value::as_f64).unwrap_or(0.0);
-                by_repo.insert(
-                    name.clone(),
-                    json!({ "shown": shown, "accepted": accepted, "dismissed": dismissed }),
-                );
-            }
+    if let Some(raw) = stats.filter(|s| s.is_object()) {
+        if let Some(repos) = raw.get("byRepo").and_then(Value::as_object) {
+            by_repo.extend(repos.iter().map(|(name, counts)| (name.clone(), counters(counts))));
         } else {
-            let shown = obj.get("shown").and_then(Value::as_f64).unwrap_or(0.0);
-            let accepted = obj.get("accepted").and_then(Value::as_f64).unwrap_or(0.0);
-            let dismissed = obj.get("dismissed").and_then(Value::as_f64).unwrap_or(0.0);
-            if shown != 0.0 || accepted != 0.0 || dismissed != 0.0 {
-                by_repo.insert(
-                    "_legacy".into(),
-                    json!({ "shown": shown, "accepted": accepted, "dismissed": dismissed }),
-                );
+            let legacy = counters(raw);
+            let used = |key: &str| legacy[key].as_f64().is_some_and(|n| n != 0.0);
+            if used("shown") || used("accepted") || used("dismissed") {
+                by_repo.insert("_legacy".into(), legacy);
             }
         }
     }
@@ -587,6 +580,50 @@ fn replace_repo_boundary(text: &str, repo_name: &str, replacement: &str) -> Stri
     out
 }
 
+/// Lowercase words of an id or a regex: split at symbols, class escapes and camelCase humps.
+fn identifier_words(text: &str) -> Vec<String> {
+    static CASE_CLASS: OnceLock<Regex> = OnceLock::new();
+    static ESCAPE: OnceLock<Regex> = OnceLock::new();
+    static HUMP: OnceLock<Regex> = OnceLock::new();
+    let case_class = CASE_CLASS.get_or_init(|| Regex::new(r"\[([A-Za-z])([A-Za-z])\]").unwrap());
+    let escape = ESCAPE.get_or_init(|| Regex::new(r"\\[A-Za-z0-9]").unwrap());
+    let hump = HUMP.get_or_init(|| Regex::new(r"([a-z0-9])([A-Z])|([A-Z])([A-Z][a-z])").unwrap());
+
+    // `[Ss]` is one letter in either case.
+    let folded = case_class.replace_all(text, |c: &regex::Captures| {
+        if c[1].eq_ignore_ascii_case(&c[2]) { c[2].to_owned() } else { c[0].to_owned() }
+    });
+    let plain = escape.replace_all(&folded, " ");
+    hump.replace_all(&plain, "$1$3 $2$4")
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .map(str::to_ascii_lowercase)
+        .collect()
+}
+
+/// Whether an id or a regex names the repository, whatever the case and separators.
+fn names_repo(text: &str, repo_name: &str) -> bool {
+    // Shorter names also appear inside unrelated words, so they must be whole words.
+    const DISTINCTIVE_LEN: usize = 6;
+    let name = identifier_words(repo_name).concat();
+    let words = identifier_words(text);
+    if name.len() >= DISTINCTIVE_LEN {
+        return words.concat().contains(&name);
+    }
+    !name.is_empty()
+        && (0..words.len())
+            .any(|start| (start..words.len()).any(|end| words[start..=end].concat() == name))
+}
+
+/// How a repository is named in shared memory: a private one only by a stable hash.
+pub fn shared_source_label(repo: &str, is_private: bool) -> String {
+    if is_private {
+        format!("private-{}", &sha256_hex(repo)[..8])
+    } else {
+        repo.rsplit('/').next().unwrap_or(repo).to_owned()
+    }
+}
+
 fn matches_private_patterns(text: &str, patterns: &[String], private_repo_name: Option<&str>) -> bool {
     if let Some(repo) = private_repo_name
         && contains_repo_boundary(text, repo)
@@ -697,6 +734,8 @@ pub fn classify_scope(
     }
     if let Some(sc) = candidate.get("scope").and_then(Value::as_str)
         && VALID_SCOPES.contains(&sc)
+        // Without an active stack there is no shared stack file to route to.
+        && (sc != "stack" || !stacks.is_empty())
     {
         return ScopeClassification {
             scope: sc.to_owned(),
@@ -968,7 +1007,7 @@ fn is_safe_glob(value: &str) -> bool {
         && !value.contains("..")
 }
 
-fn learning_id(text: &str) -> String {
+pub fn learning_id(text: &str) -> String {
     let normalized = text.trim().to_lowercase();
     format!("learned-{}", &sha256_hex(&normalized)[..10])
 }
@@ -1756,7 +1795,7 @@ pub fn plan_learning_updates(input: &Value) -> Value {
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
             .unwrap_or_else(|| learning_id(rule_str));
-        let routed = classify_scope(
+        let mut routed = classify_scope(
             &raw,
             &stacks,
             is_private,
@@ -1769,6 +1808,19 @@ pub fn plan_learning_updates(input: &Value) -> Value {
             raw.get("pattern").and_then(Value::as_str),
             prior_risk.as_deref(),
         );
+        // Redacting a regex would change what it matches, so the rule stays in the repository.
+        if is_private
+            && routed.scope != "repo"
+            && pattern.as_deref().is_some_and(|p| names_repo(p, repo_short))
+        {
+            if existing_all.iter().any(|l| l["id"] == json!(id)) {
+                continue;
+            }
+            routed = ScopeClassification {
+                scope: "repo".into(),
+                stacks: Vec::new(),
+            };
+        }
         let paths = raw
             .get("paths")
             .and_then(Value::as_array)
@@ -1790,7 +1842,7 @@ pub fn plan_learning_updates(input: &Value) -> Value {
             .unwrap_or_else(|| json!({ "repo": repo_short }));
         let mut by_repo = Map::new();
         by_repo.insert(
-            repo_short.to_owned(),
+            shared_source_label(repo, is_private && routed.scope != "repo"),
             json!({ "shown": 0, "accepted": 1, "dismissed": 0 }),
         );
         let entry = json!({
@@ -1830,15 +1882,27 @@ pub fn plan_learning_updates(input: &Value) -> Value {
                 .unwrap_or_else(|| {
                     parse_learnings_doc(current_shared_map.and_then(|m| m.get(&target_key)))
                 });
+            // Hashing the id, not the rule, keeps it stable when the wording changes.
+            let shared_id = if is_private && names_repo(&id, repo_short) {
+                learning_id(&id)
+            } else {
+                id.clone()
+            };
+            // Rules stored before ids were redacted still have the original one.
             let dup = doc
                 .get("learnings")
                 .and_then(Value::as_array)
-                .is_some_and(|arr| arr.iter().any(|l| l.get("id").and_then(Value::as_str) == Some(&id)));
+                .is_some_and(|arr| {
+                    arr.iter()
+                        .filter_map(|l| l.get("id").and_then(Value::as_str))
+                        .any(|stored| stored == id || stored == shared_id)
+                });
             if dup {
                 continue;
             }
-            let clean =
+            let mut clean =
                 sanitize_shared_candidate(&entry, is_private, &private_patterns, Some(repo_short));
+            clean["id"] = json!(shared_id);
             if let Some(arr) = doc.get_mut("learnings").and_then(Value::as_array_mut) {
                 arr.push(clean.clone());
             }
@@ -2269,6 +2333,34 @@ pub fn render_learn_command_reply(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stack_rule_without_an_active_stack_stays_in_the_repository() {
+        let rule = json!({ "rule": "Never shadow builtins.", "scope": "stack" });
+        let classify = |stacks: &[String]| {
+            classify_scope(&rule, stacks, false, "public-only", true, &[], Some("app")).scope
+        };
+        assert_eq!(classify(&[]), "repo");
+        assert_eq!(classify(&["python".to_owned()]), "stack");
+    }
+
+    #[test]
+    fn repository_names_are_found_in_any_spelling() {
+        for text in [
+            "secret-billing-no-accent",
+            r"\bsecret_billing\b",
+            r"SecretBilling\w+",
+            r"SECRET[-_]?BILLING",
+            r"[Ss]ecret[Bb]illing",
+            "secretbilling",
+        ] {
+            assert!(names_repo(text, "secret-billing"), "{text}");
+        }
+        assert!(!names_repo("secret-storage", "secret-billing"));
+        assert!(names_repo(r"\bapi\.get", "api"));
+        assert!(names_repo("useAPIClient", "api"));
+        assert!(!names_repo("rapid-capitals", "api"));
+    }
 
     #[test]
     fn repo_boundary_matches_without_lookaround() {

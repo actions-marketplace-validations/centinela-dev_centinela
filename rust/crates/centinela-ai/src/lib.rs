@@ -3,6 +3,7 @@
 pub mod budget;
 pub mod conversation;
 pub mod issues;
+pub mod learnings;
 pub mod providers;
 pub mod review;
 
