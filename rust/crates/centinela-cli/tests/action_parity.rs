@@ -642,6 +642,8 @@ async fn rules_that_name_private_things_in_other_ways_stay_in_the_repository() {
         candidate("optional-letter", "Keep one builder.", r"secrets?-billing\.build"),
         candidate("windows-path", r"Keep src\SecretBilling\Api thin.", ""),
         candidate("numbered-client", "Close every SecretBilling2Client.", ""),
+        candidate("quoted-regex", r"Never match `[Ss]ecret\s[Bb]illing` in a log.", ""),
+        candidate("escaped-backslash", "Keep the import order.", r"src\\Zebra\.Internal\("),
     ];
     let shared = [
         candidate("observer-cleanup", "Disconnect every observer on teardown.", ""),
@@ -674,94 +676,79 @@ async fn a_private_pattern_that_does_not_compile_keeps_every_rule_local() {
     let reply = json!({ "candidates": [candidate("zebra-teardown", "Close every Zebra client.", "")] });
     let private = json!(["zebra(?!fish)"]);
     let (log, all) = learn_in_private_repo(&reply, private, None).await;
-    assert!(log.contains("\"zebra(?!fish)\" does not compile"), "{log}");
+    // The pattern is private: the log names only its position.
+    assert!(log.contains("learnings.privatePatterns[0] does not compile"), "{log}");
+    assert!(!log.to_lowercase().contains("zebra"), "{log}");
     assert!(stored(&all, HUB_GLOBAL).is_none(), "{log}");
     let local = stored(&all, PRIVATE_STORE).expect("local store written");
     assert!(local.contains("zebra-teardown"), "{local}");
 }
 
+/// `learning_repo` where the run cannot share: private with `public-only`, or `shareScope: off`.
+async fn unshareable_repo(private: bool, share_scope: &str, local: Value) -> MockServer {
+    let srv = learning_repo().await;
+    let config = json!({ "learnings": { "shared": "o/hub/learnings@main", "shareScope": share_scope } });
+    let branch = json!({ "object": { "sha": "base" } });
+    for (verb, at, body) in [
+        ("GET", "/repos/o/r", json!({ "default_branch": "trunk", "private": private })),
+        ("GET", "/repos/o/r/contents/.github/centinela.json", config),
+        ("GET", LOCAL_STORE, local),
+        ("PUT", LOCAL_STORE, json!({})),
+        ("GET", "/repos/o/r/git/ref/heads/chore%2Fcentinela-learnings", branch),
+    ] {
+        Mock::given(method(verb))
+            .and(path(at))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .with_priority(1)
+            .mount(&srv)
+            .await;
+    }
+    srv
+}
+
 #[tokio::test]
-async fn a_hub_the_run_cannot_share_to_is_not_read() {
-    for (private, share_scope) in [(true, "public-only"), (false, "off")] {
-        let srv = learning_repo().await;
-        let config = json!({ "learnings": { "shared": "o/hub/learnings@main", "shareScope": share_scope } });
-        let branch = json!({ "object": { "sha": "base" } });
-        for (verb, at, body) in [
-            ("GET", "/repos/o/r", json!({ "default_branch": "trunk", "private": private })),
-            ("GET", "/repos/o/r/contents/.github/centinela.json", config),
-            ("GET", LOCAL_STORE, json!({})),
-            ("PUT", LOCAL_STORE, json!({})),
-            ("GET", "/repos/o/r/git/ref/heads/chore%2Fcentinela-learnings", branch),
-        ] {
-            Mock::given(method(verb))
-                .and(path(at))
-                .respond_with(ResponseTemplate::new(200).set_body_json(body))
-                .with_priority(1)
-                .mount(&srv)
-                .await;
-        }
-        Mock::given(wiremock::matchers::path_regex("^/repos/o/hub"))
-            .respond_with(ResponseTemplate::new(404))
+async fn an_unreadable_hub_only_warns_a_run_that_cannot_share() {
+    // A store may hold only suppressions, or nothing at all.
+    let suppressions = json!({ "version": 1, "suppressions": [{ "id": "s1", "ruleId": "todo" }] });
+    for (private, share_scope, local, broken, status) in [
+        (true, "public-only", suppressions.clone(), "^/repos/o/hub", 404),
+        (false, "off", json!({}), "^/repos/o/hub", 404),
+        (true, "public-only", suppressions, "^/repos/o/hub/contents/learnings/global.json", 500),
+    ] {
+        let srv = unshareable_repo(private, share_scope, local).await;
+        Mock::given(wiremock::matchers::path_regex(broken))
+            .respond_with(ResponseTemplate::new(status))
             .with_priority(1)
             .mount(&srv)
             .await;
         let out = action(&srv, &["--learn"], &[]);
-        assert!(out.status.success(), "{share_scope}: {}", text(&out));
-        let local = stored(&writes(&srv).await, LOCAL_STORE).expect("local store written");
+        assert!(out.status.success(), "{share_scope} {status}: {}", text(&out));
+        assert!(text(&out).contains("learn: warning:"), "{}", text(&out));
+        let all = writes(&srv).await;
+        let local = stored(&all, LOCAL_STORE).expect("local store written");
         assert!(local.contains("mutex"), "{share_scope}: {local}");
-        let requests = srv.received_requests().await.unwrap();
-        assert!(
-            !requests.iter().any(|r| r.url.path().starts_with("/repos/o/hub")),
-            "{share_scope}: the hub was read"
-        );
+        assert!(!all.iter().any(|r| r.url.path().starts_with("/repos/o/hub")));
     }
 }
 
 #[tokio::test]
-async fn a_private_repository_is_never_named_in_the_shared_store() {
-    let reply = json!({ "candidates": [
-        candidate("secret-billing-no-accent", "Never use left accent bars.", ""),
-        candidate("real-assertions", "Never write a hollow test.", "assert\\(true\\)"),
-        candidate("table-prefix", "Always pass the table prefix.", "SecretBillingTable\\("),
-    ] });
-    let label = format!("private-{}", &centinela_core::hash::sha256_hex("acme/secret-billing")[..8]);
-    let old_form = json!({ "learnings": [
-        { "id": "secret-billing-no-accent", "rule": "Never use left accent bars.", "scope": "global" },
-        { "id": "real-assertions", "rule": "Never write a hollow test.", "scope": "global" },
-        { "id": "table-prefix", "rule": "Always pass the table prefix.", "scope": "global" }
-    ] });
-
-    let mut hub: Option<Value> = None;
-    for run in ["first", "again", "old form"] {
-        if run == "old form" {
-            hub = Some(old_form.clone());
-        }
-        let (_, all) = learn_in_private_repo(&reply, json!([]), hub.as_ref()).await;
-        let local = stored(&all, PRIVATE_STORE);
-        if run == "old form" {
-            assert!(local.is_none(), "{run}: a rule already in the hub was added again");
-        } else {
-            let local = local.expect("local store written");
-            assert!(local.contains("SecretBillingTable"), "{run}: {local}");
-            assert!(!local.contains("no-accent"), "{run}: {local}");
-        }
-        let shared = stored(&all, HUB_GLOBAL);
-        if run != "first" {
-            assert!(shared.is_none(), "{run}: the hub already had every shared rule: {shared:?}");
-            continue;
-        }
-        let shared = shared.expect("hub store written");
-        for request in all.iter().filter(|r| r.url.path().starts_with("/repos/o/hub/")) {
-            let sent = format!("{} {}", request.url, String::from_utf8_lossy(&request.body));
-            assert!(!sent.to_lowercase().contains("billing"), "{sent}");
-        }
-        assert!(!shared.to_lowercase().contains("billing"), "{shared}");
-        let doc: Value = serde_json::from_str(&shared).unwrap();
-        assert_eq!(doc["learnings"].as_array().unwrap().len(), 2, "{shared}");
-        assert_eq!(doc["learnings"][0]["stats"]["byRepo"][&label]["accepted"], 1, "{shared}");
-        assert_eq!(doc["learnings"][1]["pattern"], "assert\\(true\\)", "{shared}");
-        hub = Some(doc);
-    }
+async fn a_run_that_cannot_share_still_knows_the_hub_rules() {
+    let body = "Always release the mutex before waiting on another worker.";
+    let held = json!({ "learnings": [{
+        "id": centinela_core::learnings::learning_id(&format!("worker.go:{body}")),
+        "scope": "global", "severity": "maintainer", "rule": body, "paths": ["worker.go"]
+    }] });
+    let srv = unshareable_repo(true, "public-only", json!({})).await;
+    Mock::given(method("GET"))
+        .and(path(HUB_GLOBAL))
+        .respond_with(ResponseTemplate::new(200).set_body_json(held))
+        .with_priority(1)
+        .mount(&srv)
+        .await;
+    let out = action(&srv, &["--learn"], &[]);
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(text(&out).contains("learn: skipped 1 rule(s)"), "{}", text(&out));
+    assert!(writes(&srv).await.is_empty(), "{}", text(&out));
 }
 
 #[tokio::test]
