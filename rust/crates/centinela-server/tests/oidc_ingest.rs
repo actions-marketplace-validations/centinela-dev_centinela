@@ -19,6 +19,7 @@ use tower::ServiceExt;
 
 const AUDIENCE: &str = "https://centinela.test";
 const MINUTE: i64 = 60;
+const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// A key made only for these tests; nothing trusts it.
 static TEST_KEY: LazyLock<RsaKeyPair> = LazyLock::new(|| {
@@ -50,6 +51,7 @@ impl JwksSource for FakeGithub {
             // Lets other requests run while the download is in progress.
             tokio::task::yield_now().await;
             if self.down.load(Ordering::SeqCst) {
+                tokio::time::sleep(DOWNLOAD_TIMEOUT).await;
                 return Err("down for the test".to_owned());
             }
             let kid = if self.rotated.load(Ordering::SeqCst) { "key-2" } else { "key-1" };
@@ -238,59 +240,108 @@ async fn a_repository_cannot_report_for_another_one() {
     }
 }
 
+/// Posts all tokens at once and returns the statuses.
+async fn post_together(app: &Router, tokens: Vec<String>) -> Vec<StatusCode> {
+    let requests = tokens.into_iter().map(|token| {
+        let app = app.clone();
+        tokio::spawn(async move { post(&app, &token).await.0 })
+    });
+    let mut statuses = Vec::new();
+    for request in requests.collect::<Vec<_>>() {
+        statuses.push(request.await.unwrap());
+    }
+    statuses
+}
+
+fn forged_tokens() -> Vec<String> {
+    (0..20).map(|i| sign_as(&format!("forged-{i}"), &claims())).collect()
+}
+
+/// Moves the paused clock, running whatever is due on the way.
+async fn wait_secs(secs: u64) {
+    tokio::time::sleep(Duration::from_secs(secs)).await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn unknown_keys_refetch_at_a_limited_rate_and_find_a_rotated_key() {
     let github = FakeGithub::default();
     let app = app(&github, None);
     assert_eq!(post(&app, &sign(&claims())).await.0, StatusCode::CREATED);
 
-    tokio::time::advance(Duration::from_secs(31)).await;
-    let forged: Vec<_> = (0..20).map(|i| sign_as(&format!("forged-{i}"), &claims())).collect();
-    let requests = forged.iter().map(|token| {
-        let (app, token) = (app.clone(), token.clone());
-        tokio::spawn(async move { post(&app, &token).await.0 })
-    });
-    for request in requests.collect::<Vec<_>>() {
-        assert_eq!(request.await.unwrap(), StatusCode::UNAUTHORIZED);
-    }
+    // Only the request that downloaded the keys knows that its key does not exist.
+    wait_secs(31).await;
+    let statuses = post_together(&app, forged_tokens()).await;
+    let count = |wanted| statuses.iter().filter(|status| **status == wanted).count();
+    assert_eq!(count(StatusCode::UNAUTHORIZED), 1);
+    assert_eq!(count(StatusCode::SERVICE_UNAVAILABLE), 19);
     assert_eq!(github.fetches(), 2);
 
     github.rotated.store(true, Ordering::SeqCst);
     let rotated = sign_as("key-2", &claims());
-    assert_eq!(post(&app, &rotated).await.0, StatusCode::UNAUTHORIZED);
-    tokio::time::advance(Duration::from_secs(31)).await;
+    assert_eq!(post(&app, &rotated).await.0, StatusCode::SERVICE_UNAVAILABLE);
+    wait_secs(31).await;
     assert_eq!(post(&app, &rotated).await.0, StatusCode::OK);
     assert_eq!(github.fetches(), 3);
+
     // A key GitHub withdrew stops working.
+    wait_secs(31).await;
     assert_eq!(post(&app, &sign(&claims())).await.0, StatusCode::UNAUTHORIZED);
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_key_download_failure_never_gives_access() {
+async fn a_failed_first_download_is_retried_soon_but_not_by_every_request() {
     let github = FakeGithub::default();
     let app = app(&github, None);
     let token = sign(&claims());
-    let unavailable = (StatusCode::SERVICE_UNAVAILABLE, json!("oidc-unavailable"));
-    let answer = async |token: &str| {
-        let (status, body) = post(&app, token).await;
-        (status, body["error"].clone())
-    };
-
     github.down.store(true, Ordering::SeqCst);
-    assert_eq!(answer(&token).await, unavailable);
-    assert_eq!(answer(&token).await, unavailable);
+
+    let (status, body) = post(&app, &token).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(body["error"], "oidc-unavailable");
+    let started = tokio::time::Instant::now();
+    let statuses = post_together(&app, forged_tokens()).await;
+    assert_eq!(statuses, [StatusCode::SERVICE_UNAVAILABLE; 20]);
     assert_eq!(github.fetches(), 1);
 
-    github.down.store(false, Ordering::SeqCst);
-    tokio::time::advance(Duration::from_secs(31)).await;
-    assert_eq!(answer(&token).await.0, StatusCode::CREATED);
+    // Requests that waited for a download that failed do not start their own.
+    wait_secs(2).await;
+    assert_eq!(post_together(&app, forged_tokens()).await, [StatusCode::SERVICE_UNAVAILABLE; 20]);
+    assert_eq!(github.fetches(), 2);
+    assert!(started.elapsed() < Duration::from_secs(2) + 2 * DOWNLOAD_TIMEOUT);
 
-    // Cached keys outlive an outage only until they expire.
+    // The reporters try again after 2 s.
+    github.down.store(false, Ordering::SeqCst);
+    wait_secs(2).await;
+    assert_eq!(post(&app, &token).await.0, StatusCode::CREATED);
+}
+
+#[tokio::test(start_paused = true)]
+async fn keys_are_renewed_early_and_never_used_past_their_maximum_age() {
+    let github = FakeGithub::default();
+    let app = app(&github, None);
+    let token = sign(&claims());
+    assert_eq!(post(&app, &token).await.0, StatusCode::CREATED);
+
+    // A failing early renewal neither rejects nor delays a token whose key is still valid.
     github.down.store(true, Ordering::SeqCst);
-    tokio::time::advance(Duration::from_secs(59 * 60)).await;
-    assert_eq!(answer(&token).await.0, StatusCode::OK);
-    tokio::time::advance(Duration::from_secs(2 * 60)).await;
-    assert_eq!(answer(&token).await, unavailable);
+    wait_secs(31 * 60).await;
+    let started = tokio::time::Instant::now();
+    assert_eq!(post_together(&app, vec![token.clone(); 20]).await, [StatusCode::OK; 20]);
+    assert!(started.elapsed() < Duration::from_secs(1));
+    wait_secs(7).await;
+    assert_eq!(github.fetches(), 2);
+
+    github.down.store(false, Ordering::SeqCst);
+    assert_eq!(post(&app, &token).await.0, StatusCode::OK);
+    wait_secs(1).await;
+    assert_eq!(github.fetches(), 3);
+
+    // The renewal succeeded, so the maximum age counts from it.
+    github.down.store(true, Ordering::SeqCst);
+    wait_secs(59 * 60).await;
+    assert_eq!(post(&app, &token).await.0, StatusCode::OK);
+    wait_secs(2 * 60).await;
+    assert_eq!(post(&app, &token).await.0, StatusCode::SERVICE_UNAVAILABLE);
 }
 
 #[tokio::test]

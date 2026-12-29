@@ -8,6 +8,7 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
+use std::error::Error;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -18,8 +19,12 @@ const ISSUER: &str = "https://token.actions.githubusercontent.com";
 const JWKS_URL: &str = "https://token.actions.githubusercontent.com/.well-known/jwks";
 const JWKS_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_JWKS_BYTES: usize = 64 * 1024;
-const KEYS_TTL: Duration = Duration::from_secs(60 * 60);
-const REFETCH_INTERVAL: Duration = Duration::from_secs(30);
+/// Keys are renewed in the background after the first age and never used past the second.
+const RENEW_AGE: Duration = Duration::from_secs(30 * 60);
+const MAX_AGE: Duration = Duration::from_secs(60 * 60);
+const WAIT_AFTER_SUCCESS: Duration = Duration::from_secs(30);
+/// Shorter than the reporters' 2 s, so their next attempt finds the server ready to try again.
+const WAIT_AFTER_FAILURE: Duration = Duration::from_secs(1);
 const LEEWAY_SECS: u64 = 60;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -69,13 +74,24 @@ fn jwks_client() -> ClientBuilder {
     Client::builder().redirect(redirect::Policy::none()).timeout(JWKS_TIMEOUT)
 }
 
+/// The error with its causes, which tell a DNS failure from a TLS one or a timeout.
+fn describe(err: reqwest::Error) -> String {
+    let mut text = err.to_string();
+    let mut source = err.source();
+    while let Some(cause) = source {
+        text = format!("{text}: {cause}");
+        source = cause.source();
+    }
+    text
+}
+
 async fn fetch_bounded(client: &Client, url: &str) -> Result<Vec<u8>, String> {
-    let mut response = client.get(url).send().await.map_err(|err| err.to_string())?;
+    let mut response = client.get(url).send().await.map_err(describe)?;
     if response.status() != 200 {
         return Err(format!("answered {}", response.status()));
     }
     let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(|err| err.to_string())? {
+    while let Some(chunk) = response.chunk().await.map_err(describe)? {
         if body.len() + chunk.len() > MAX_JWKS_BYTES {
             return Err(format!("answered more than {MAX_JWKS_BYTES} bytes"));
         }
@@ -90,20 +106,27 @@ type PublicKey = RsaPublicKeyComponents<Vec<u8>>;
 struct KeyCache {
     keys: HashMap<String, PublicKey>,
     fetched_at: Option<Instant>,
-    attempted_at: Option<Instant>,
+    next_download: Option<Instant>,
 }
 
 impl KeyCache {
-    fn fresh_key(&self, kid: &str) -> Option<PublicKey> {
-        self.fetched_at.filter(|at| at.elapsed() < KEYS_TTL)?;
-        self.keys.get(kid).cloned()
+    fn younger_than(&self, age: Duration) -> bool {
+        self.fetched_at.is_some_and(|at| at.elapsed() < age)
+    }
+
+    fn key(&self, kid: &str) -> Option<PublicKey> {
+        self.keys.get(kid).filter(|_| self.younger_than(MAX_AGE)).cloned()
+    }
+
+    fn may_download(&self) -> bool {
+        self.next_download.is_none_or(|at| at <= Instant::now())
     }
 }
 
 struct SigningKeys {
     source: Box<dyn JwksSource>,
     cache: Mutex<KeyCache>,
-    refresh: tokio::sync::Mutex<()>,
+    downloading: tokio::sync::Mutex<()>,
 }
 
 impl SigningKeys {
@@ -112,42 +135,47 @@ impl SigningKeys {
     }
 
     async fn get(self: &Arc<Self>, kid: &str) -> Result<PublicKey, OidcError> {
-        if let Some(key) = self.cache().fresh_key(kid) {
+        let (key, renew) = {
+            let cache = self.cache();
+            (cache.key(kid), !cache.younger_than(RENEW_AGE) && cache.may_download())
+        };
+        if let Some(key) = key {
+            if renew && self.downloading.try_lock().is_ok() {
+                tokio::spawn(self.clone().download());
+            }
             return Ok(key);
         }
-        // A separate task, so a client that disconnects cannot cancel a refresh it used up.
-        let (this, kid) = (self.clone(), kid.to_owned());
-        tokio::spawn(async move { this.refresh(&kid).await })
-            .await
-            .unwrap_or(Err(OidcError::Unavailable))
+        // A separate task, so a client that disconnects cannot cancel a download others wait for.
+        let downloaded = tokio::spawn(self.clone().download()).await.unwrap_or(false);
+        // Without a new key set, the key may be one GitHub has just published.
+        self.cache().key(kid).ok_or(if downloaded {
+            OidcError::Invalid("unknown signing key")
+        } else {
+            OidcError::Unavailable
+        })
     }
 
-    /// Fetches the keys again, at most once per `REFETCH_INTERVAL` whatever tokens arrive.
-    async fn refresh(&self, kid: &str) -> Result<PublicKey, OidcError> {
-        const UNKNOWN: OidcError = OidcError::Invalid("unknown signing key");
-        let _one_at_a_time = self.refresh.lock().await;
-        let now = Instant::now();
-        {
-            let mut cache = self.cache();
-            if let Some(key) = cache.fresh_key(kid) {
-                return Ok(key);
-            }
-            if cache.attempted_at.is_some_and(|at| now.duration_since(at) < REFETCH_INTERVAL) {
-                let last_succeeded = cache.fetched_at == cache.attempted_at;
-                return Err(if last_succeeded { UNKNOWN } else { OidcError::Unavailable });
-            }
-            cache.attempted_at = Some(now);
+    /// Replaces the keys, one download at a time and at a limited rate whatever tokens arrive.
+    /// Returns whether this call did it.
+    async fn download(self: Arc<Self>) -> bool {
+        let _one_at_a_time = self.downloading.lock().await;
+        if !self.cache().may_download() {
+            return false;
         }
-        match self.source.fetch().await.and_then(|body| parse_jwks(&body)) {
+        let started = Instant::now();
+        let result = self.source.fetch().await.and_then(|body| parse_jwks(&body));
+        let mut cache = self.cache();
+        match result {
             Ok(keys) => {
-                let mut cache = self.cache();
                 cache.keys = keys;
-                cache.fetched_at = Some(now);
-                cache.keys.get(kid).cloned().ok_or(UNKNOWN)
+                cache.fetched_at = Some(started);
+                cache.next_download = Some(Instant::now() + WAIT_AFTER_SUCCESS);
+                true
             }
             Err(err) => {
-                eprintln!("centinela-server: cannot refresh GitHub's OIDC keys: {err}");
-                Err(OidcError::Unavailable)
+                eprintln!("centinela-server: cannot download GitHub's OIDC keys: {err}");
+                cache.next_download = Some(Instant::now() + WAIT_AFTER_FAILURE);
+                false
             }
         }
     }
@@ -203,7 +231,7 @@ impl OidcVerifier {
         let keys = SigningKeys {
             source: Box::new(source),
             cache: Mutex::default(),
-            refresh: tokio::sync::Mutex::default(),
+            downloading: tokio::sync::Mutex::default(),
         };
         Self { settings, keys: Arc::new(keys) }
     }
@@ -280,7 +308,15 @@ mod tests {
         let redirect = ResponseTemplate::new(302).insert_header("location", "/other");
         assert!(fetch_answer(redirect).await.unwrap_err().contains("302"));
         let slow = ResponseTemplate::new(200).set_delay(JWKS_TIMEOUT * 2);
-        assert!(fetch_answer(slow).await.is_err());
+        assert!(fetch_answer(slow).await.unwrap_err().contains("timed out"));
+    }
+
+    #[tokio::test]
+    async fn a_download_error_names_its_cause() {
+        let client = jwks_client().build().unwrap();
+        let unused = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let err = fetch_bounded(&client, &format!("http://{unused}/")).await.unwrap_err();
+        assert!(err.contains("refused"), "{err}");
     }
 
     #[tokio::test]
