@@ -1,6 +1,7 @@
 //! Native `centinela doctor` environment and repository diagnostics matching `src/cli-doctor.mjs`.
 
 use crate::args::parse_args;
+use crate::git;
 use crate::process::{Captured, capture, unicode_env};
 use crate::review::ConfigInput;
 use centinela_ai::providers::{
@@ -79,7 +80,11 @@ fn probe_binary(bin: &str, args: &[&str], cwd: Option<&Path>, env: &HashMap<Stri
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
     }
-    match capture(&mut cmd, PROBE_TIMEOUT) {
+    probe(&mut cmd)
+}
+
+fn probe(cmd: &mut Command) -> ProbeResult {
+    match capture(cmd, PROBE_TIMEOUT) {
         Ok(out) => {
             let first_line = out
                 .stdout
@@ -574,11 +579,14 @@ pub fn diagnose_repo(
 
     // 3. Git repository detection.
     let mut repo_root = resolved_dir.clone();
-    let git_probe = probe_binary(
-        "git",
-        &["rev-parse", "--show-toplevel"],
-        Some(&resolved_dir),
-        env,
+    let git_command = git::command(&resolved_dir, &["rev-parse", "--show-toplevel"], Some(env));
+    let refused = git_command.as_ref().err().cloned();
+    let git_probe = git_command.map_or_else(
+        |_| ProbeResult {
+            ok: false,
+            output: String::new(),
+        },
+        |mut cmd| probe(&mut cmd),
     );
     if git_probe.ok && !git_probe.output.is_empty() {
         let raw_root = PathBuf::from(&git_probe.output);
@@ -589,11 +597,10 @@ pub fn diagnose_repo(
             format!("repository root {}", repo_root.display()),
         ));
     } else {
-        checks.push(check(
-            "git",
-            "warn",
-            "not inside a git repository (`centinela review` requires git).",
-        ));
+        let detail = refused.clone().unwrap_or_else(|| {
+            "not inside a git repository (`centinela review` requires git).".into()
+        });
+        checks.push(check("git", "warn", detail));
     }
 
     // 4. Config validation.
@@ -778,6 +785,8 @@ pub fn diagnose_repo(
     // 9. Event policy check via `gh api` unless `--offline`.
     if let Some(ref wf) = wf_info
         && !offline
+        // `gh` runs git in this directory too.
+        && refused.is_none()
     {
         let mut gh_env = env.clone();
         if let Some(r) = repo {

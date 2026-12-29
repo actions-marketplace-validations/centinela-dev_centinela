@@ -9,6 +9,7 @@ import { existsSync, lstatSync, readFileSync, realpathSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
+import { gitArgs, gitRefusal } from './cli-git.mjs';
 import {
   aiConfigured,
   askClaude,
@@ -184,7 +185,9 @@ function untrackedEntry(filename, content) {
 }
 
 function runGit(dir, args) {
-  return execFileSync('git', args, {
+  const refusal = gitRefusal(dir);
+  if (refusal) throw new Error(refusal);
+  return execFileSync('git', gitArgs(args), {
     cwd: dir,
     encoding: 'utf8',
     maxBuffer: 32 * 1024 * 1024,
@@ -214,6 +217,9 @@ export function createGitLocalSource({ dir = '.', staged = false, base = null } 
   if (base !== null && !isSafeRef(base)) {
     throw new Error(`centinela review: invalid --base ref "${base}"`);
   }
+  // Checked here too, so a refusal is reported instead of reading as "not a repository".
+  const refusal = gitRefusal(startDir);
+  if (refusal) throw new Error(refusal);
   let root = startDir;
   try {
     root = realpathSync(runGit(startDir, ['rev-parse', '--show-toplevel']).trim());
@@ -285,7 +291,6 @@ export function createGitLocalSource({ dir = '.', staged = false, base = null } 
         '--dst-prefix=b/',
         '--unified=3',
         '--no-color',
-        '--no-ext-diff',
       ];
       let args;
       if (staged) {

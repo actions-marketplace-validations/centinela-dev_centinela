@@ -8,6 +8,7 @@ import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
+import { gitArgs, gitRefusal } from './cli-git.mjs';
 import { parseConfig, resolveConfig } from './lib/config.mjs';
 import { invalidProviderSetting, resolveProvider } from './lib/providers.mjs';
 
@@ -362,9 +363,10 @@ export function diagnoseRepo({
 
   // 2. Git repository detection.
   let repoRoot = resolvedDir;
-  const gitCheck = probeBinary('git', ['rev-parse', '--show-toplevel'], (bin, args) =>
-    runExec(bin, args, { cwd: resolvedDir })
-  );
+  const refused = gitRefusal(resolvedDir, env);
+  const gitCheck = refused
+    ? { ok: false, output: '' }
+    : probeBinary('git', gitArgs(['rev-parse', '--show-toplevel']), (bin, args) => runExec(bin, args, { cwd: resolvedDir }));
   if (gitCheck.ok && gitCheck.output) {
     try {
       repoRoot = realpathSync(gitCheck.output);
@@ -376,7 +378,7 @@ export function diagnoseRepo({
     checks.push({
       name: 'git',
       status: 'warn',
-      detail: 'not inside a git repository (`centinela review` requires git).',
+      detail: refused ?? 'not inside a git repository (`centinela review` requires git).',
     });
   }
 
@@ -503,7 +505,8 @@ export function diagnoseRepo({
   checks.push(workflowCheck);
 
   // 8. Event policy for pull_request_target: read-only `gh api` calls, with the repository from the git remotes or --repo.
-  if (workflow && !offline) {
+  // `gh` runs git in this directory too.
+  if (workflow && !offline && !refused) {
     const ghEnv = repo ? { ...env, GH_REPO: repo } : env;
     const gh = apiPath => JSON.parse(runExec('gh', ['api', apiPath], { cwd: repoRoot, env: ghEnv, timeout: GH_TIMEOUT_MS }));
     const policyCheck = checkEventPolicy({ workflow, gh });
