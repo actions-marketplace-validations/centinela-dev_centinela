@@ -160,8 +160,9 @@ test('action.v2.yml maintains full input parity with action.yml and runs fail-cl
   assert.ok(existsSync(new URL('src/cli.mjs', ROOT)) && existsSync(new URL('src/centinela.mjs', ROOT)));
   const nodeSteps = yaml => yaml.match(/^    - name: Read Node\.js version[\s\S]*?npm ci[^\n]*\n/m)?.[0];
   assert.equal(nodeSteps(v2), nodeSteps(v1));
-  // The Rust engine rejects GitHub Models, so v2 must not offer it.
-  assert.match(v2, /github-models-token:\n\s+description: Retired in v2/);
+  // The Rust engine turns AI off for GitHub Models, so v2 must not offer it.
+  assert.match(v2, /github-models-token:\n\s+description: Retired in v2.*leaves AI off/);
+  assert.match(v2, /github-models is retired in v2 and turns AI off/);
   assert.ok(!/^description:.*GitHub Models/m.test(v2));
   assert.ok(v2.includes('CENTINELA_ENGINE: rust'));
   assert.ok(v2.includes('"$CENTINELA_BIN" action'));

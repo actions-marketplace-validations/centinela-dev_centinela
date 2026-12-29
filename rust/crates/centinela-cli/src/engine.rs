@@ -40,7 +40,8 @@ pub fn locate_node_cli() -> Option<PathBuf> {
 
 /// Delegates CLI arguments to the legacy Node entrypoint before any side effects.
 /// `action` is not a `cli.mjs` command: Node runs it from the sibling `centinela.mjs`.
-pub fn delegate_to_node(args: &[String]) -> ExitCode {
+/// Variables named in `hidden_env` are not passed on.
+pub fn delegate_to_node(args: &[String], hidden_env: &[&str]) -> ExitCode {
     let Some(cli) = locate_node_cli() else {
         eprintln!(
             "centinela: unable to locate legacy Node CLI (src/cli.mjs); set CENTINELA_NODE_CLI"
@@ -57,7 +58,12 @@ pub fn delegate_to_node(args: &[String]) -> ExitCode {
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "node".to_owned());
 
-    match Command::new(&node_bin).arg(&script).args(args).status() {
+    let mut command = Command::new(&node_bin);
+    command.arg(&script).args(args);
+    for name in hidden_env {
+        command.env_remove(name);
+    }
+    match command.status() {
         Ok(status) => match status.code() {
             Some(code) => ExitCode::from(u8::try_from(code).unwrap_or(1)),
             None => ExitCode::from(1),
