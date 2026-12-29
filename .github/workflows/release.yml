@@ -48,7 +48,7 @@ jobs:
             musl: true
           - name: apple-darwin
             targets: aarch64-apple-darwin x86_64-apple-darwin
-            runner: macos-14
+            runner: macos-15
             bin: centinela
             musl: false
           - name: x86_64-pc-windows-msvc
