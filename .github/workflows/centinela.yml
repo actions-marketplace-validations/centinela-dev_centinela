@@ -25,4 +25,4 @@ jobs:
       statuses: write
       checks: read
       id-token: write
-    uses: centinela-dev/centinela/.github/workflows/reusable-centinela.yml@v1
+    uses: centinela-dev/centinela/.github/workflows/reusable-centinela.yml@v2
