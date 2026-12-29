@@ -4,6 +4,19 @@ All notable changes to Centinela are documented in this file.
 
 ## [Unreleased]
 
+## [2.0.0] - 2026-12-29
+
+### Added
+- **Native Rust GitHub Action (`action.yml`, `rust/`):** Centinela now runs PR triage, issue triage, AI reviews, commands, and conversations on the compiled `centinela` binary (`CENTINELA_ENGINE=rust`), downloaded with fail-closed SHA-256 checksum verification against pinned release digests.
+- **Native CLI, embedded `tree-sitter` context graph, and MCP server (`rust/crates/centinela-cli`, `rust/crates/centinela-context`):** single-binary `centinela init`, `doctor`, `check-config`, `review` (deterministic + `--ai`), and stdio JSON-RPC 2.0 `centinela mcp` server with symbol/caller context graphs.
+- **Self-hostable `centinela-server` (`rust/crates/centinela-server`):** Axum + bundled SQLite metadata-only server exposing `/healthz`, `/v1/events`, `/v1/events/summary`, `/v1/check-config`, and constant-time HMAC-SHA256 `/webhooks/github`, plus GitHub Actions OIDC verification.
+- **`@centinela/contracts` (`packages/contracts/`):** zero-dependency `Apache-2.0` package exporting `centinela.schema.json`, `run-event.schema.json`, TypeScript declarations, `buildRunEvent`, `summarizeUsage`, `estimateCostUsd`, and `validateRunEvent`.
+- **Multi-target release pipeline and Homebrew formula (`.github/workflows/release.yml`, `packaging/homebrew/centinela.rb.tmpl`, `scripts/pin-action-checksums.mjs`):** reproducible builds for Linux (`x86_64`/`aarch64` musl), macOS (`arm64`/`x86_64`), and Windows (`x86_64`), with `SHA256SUMS.txt` and `actions/attest-build-provenance`.
+
+### Breaking Changes
+- **Retired `github-models` provider in v2:** `ai-provider: github-models` and `github-models-token` are retired in the native engine and leave AI off with a warning; use BYOK (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`) or Anthropic Workload Identity Federation, or stay on `@v1` (`releases/v1`).
+- **Fail-closed binary verification in `action.yml`:** `action.yml` verifies pinned SHA-256 digests before extracting or running the native binary and never falls back to unverified downloads.
+
 ## [1.16.4] - 2026-12-28
 
 ### Security

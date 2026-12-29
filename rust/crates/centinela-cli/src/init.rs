@@ -131,7 +131,7 @@ fn build_workflow(mode: &str, schedule: bool) -> String {
     );
 
     format!(
-        "{trigger_block}\n\njobs:\n  centinela:\n    permissions:\n      contents: write\n      issues: write\n      pull-requests: write\n      statuses: write\n      checks: read\n      id-token: write\n    uses: centinela-dev/centinela/.github/workflows/reusable-centinela.yml@v1\n    secrets:\n      CENTINELA_APP_PRIVATE_KEY: ${{{{ secrets.CENTINELA_APP_PRIVATE_KEY }}}}\n      ANTHROPIC_API_KEY: ${{{{ secrets.ANTHROPIC_API_KEY }}}}\n      OPENAI_API_KEY: ${{{{ secrets.OPENAI_API_KEY }}}}\n      GEMINI_API_KEY: ${{{{ secrets.GEMINI_API_KEY }}}}\n"
+        "{trigger_block}\n\njobs:\n  centinela:\n    permissions:\n      contents: write\n      issues: write\n      pull-requests: write\n      statuses: write\n      checks: read\n      id-token: write\n    uses: centinela-dev/centinela/.github/workflows/reusable-centinela.yml@v2\n    secrets:\n      CENTINELA_APP_PRIVATE_KEY: ${{{{ secrets.CENTINELA_APP_PRIVATE_KEY }}}}\n      ANTHROPIC_API_KEY: ${{{{ secrets.ANTHROPIC_API_KEY }}}}\n      OPENAI_API_KEY: ${{{{ secrets.OPENAI_API_KEY }}}}\n      GEMINI_API_KEY: ${{{{ secrets.GEMINI_API_KEY }}}}\n"
     )
 }
 

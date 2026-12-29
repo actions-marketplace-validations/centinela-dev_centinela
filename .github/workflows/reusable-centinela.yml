@@ -73,7 +73,7 @@ jobs:
       checks: read
       id-token: write
     steps:
-      - uses: centinela-dev/centinela@v1
+      - uses: centinela-dev/centinela@v2
         with:
           typos: ${{ inputs.typos }}
           ast-grep: ${{ inputs.ast-grep }}
@@ -118,7 +118,7 @@ jobs:
       checks: read
       id-token: write
     steps:
-      - uses: centinela-dev/centinela@v1
+      - uses: centinela-dev/centinela@v2
         with:
           typos: ${{ inputs.typos }}
           ast-grep: ${{ inputs.ast-grep }}

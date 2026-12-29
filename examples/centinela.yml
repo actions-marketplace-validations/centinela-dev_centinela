@@ -71,7 +71,7 @@ jobs:
       # Lets the job prove its identity to the Claude API (WIF) and to Centinela Cloud.
       id-token: write
     steps:
-      - uses: centinela-dev/centinela@v1
+      - uses: centinela-dev/centinela@v2
         with:
           cloud-url: ${{ vars.CENTINELA_CLOUD_URL }}
           shared-memory-repo: ${{ vars.CENTINELA_MEMORY_REPO }}
@@ -97,7 +97,7 @@ jobs:
       statuses: write
       id-token: write
     steps:
-      - uses: centinela-dev/centinela@v1
+      - uses: centinela-dev/centinela@v2
         with:
           cloud-url: ${{ vars.CENTINELA_CLOUD_URL }}
           shared-memory-repo: ${{ vars.CENTINELA_MEMORY_REPO }}

@@ -26,7 +26,7 @@ concurrency:
 
 jobs:
   build:
-    name: Build (${{ matrix.target }})
+    name: Build (${{ matrix.name }})
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     env:
@@ -36,23 +36,23 @@ jobs:
       fail-fast: true
       matrix:
         include:
-          - target: x86_64-unknown-linux-musl
+          - name: x86_64-unknown-linux-musl
+            targets: x86_64-unknown-linux-musl
             runner: ubuntu-latest
             bin: centinela
             musl: true
-          - target: aarch64-unknown-linux-musl
+          - name: aarch64-unknown-linux-musl
+            targets: aarch64-unknown-linux-musl
             runner: ubuntu-24.04-arm
             bin: centinela
             musl: true
-          - target: aarch64-apple-darwin
-            runner: macos-15
+          - name: apple-darwin
+            targets: aarch64-apple-darwin x86_64-apple-darwin
+            runner: macos-26
             bin: centinela
             musl: false
-          - target: x86_64-apple-darwin
-            runner: macos-15
-            bin: centinela
-            musl: false
-          - target: x86_64-pc-windows-msvc
+          - name: x86_64-pc-windows-msvc
+            targets: x86_64-pc-windows-msvc
             runner: windows-latest
             bin: centinela.exe
             musl: false
@@ -101,33 +101,43 @@ jobs:
       - name: Install the pinned Rust toolchain
         shell: bash
         env:
-          TARGET: ${{ matrix.target }}
-        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target "$TARGET"
+          TARGETS: ${{ matrix.targets }}
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+          for target in $TARGETS; do
+            rustup target add --toolchain "$RUSTUP_TOOLCHAIN" "$target"
+          done
 
       - name: Build centinela release binary
         shell: bash
         env:
-          TARGET: ${{ matrix.target }}
+          TARGETS: ${{ matrix.targets }}
+          BIN: ${{ matrix.bin }}
           CC_x86_64_unknown_linux_musl: musl-gcc
           CC_aarch64_unknown_linux_musl: musl-gcc
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
           # Without it the linker writes the build time into the executable.
           CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C link-arg=-Brepro
+          MACOSX_DEPLOYMENT_TARGET: '11.0'
         run: |
-          cargo build \
-            --manifest-path rust/Cargo.toml \
-            --release \
-            --locked \
-            --target "$TARGET" \
-            -p centinela-cli \
-            --bin centinela
+          for target in $TARGETS; do
+            cargo build \
+              --manifest-path rust/Cargo.toml \
+              --release \
+              --locked \
+              --target "$target" \
+              -p centinela-cli \
+              --bin centinela
+            mkdir -p "dist/bin/binary-${target}"
+            cp "rust/target/${target}/release/${BIN}" "dist/bin/binary-${target}/${BIN}"
+          done
 
       - name: Upload binary
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: binary-${{ matrix.target }}
-          path: rust/target/${{ matrix.target }}/release/${{ matrix.bin }}
+          name: binaries-${{ matrix.name }}
+          path: dist/bin
           if-no-files-found: error
 
   release:
@@ -166,7 +176,8 @@ jobs:
       - name: Download all binaries
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: binary-*
+          pattern: binaries-*
+          merge-multiple: true
           path: dist/bin
 
       - name: Package release archives
