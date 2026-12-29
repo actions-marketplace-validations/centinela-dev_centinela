@@ -840,7 +840,7 @@ mod external_tools {
                 reply["result"]["content"][0]["text"]
                     .as_str()
                     .unwrap_or("")
-                    .contains("config file not found in the workspace"),
+                    .contains("config file not found in the repository"),
                 "unexpected error: {reply:?}"
             );
         }
@@ -875,6 +875,44 @@ mod external_tools {
         assert_eq!(cap_replies[0]["error"]["code"], -32600);
         assert_eq!(cap_replies[1]["id"], 9);
         assert!(cap_replies[1]["result"].is_object());
+    }
+
+    #[test]
+    fn mcp_check_config_reads_only_the_repository_that_contains_dir() {
+        let started_in = TempDir::new("mcp-start");
+        let repo = TempDir::new("mcp-repo");
+        git_in(repo.path(), &["init", "-b", "main"]);
+        fs::create_dir_all(repo.path().join(".github")).unwrap();
+        fs::create_dir_all(repo.path().join("sub")).unwrap();
+        fs::write(repo.path().join(".github/centinela.json"), "{}\n").unwrap();
+        fs::write(repo.path().join("sub/own.json"), "{}\n").unwrap();
+        fs::write(started_in.path().join("own.json"), "{}\n").unwrap();
+        let root = repo.path().to_str().unwrap();
+        let sub = repo.path().join("sub");
+        let sub = sub.to_str().unwrap();
+        let outside = started_in.path().join("own.json");
+        let outside = outside.to_str().unwrap();
+
+        let no_repo = "pass dir with a directory inside one";
+        let not_found = "config file not found in the repository";
+        for (args, expected) in [
+            (json!({ "dir": root }), "OK .github/centinela.json"),
+            (json!({ "dir": sub }), "OK .github/centinela.json"),
+            (json!({ "dir": sub, "path": "own.json" }), "OK own.json"),
+            (json!({ "dir": sub, "path": "../.github/centinela.json" }), "OK ../.github"),
+            (json!({ "path": "own.json" }), no_repo),
+            (json!({ "path": outside }), no_repo),
+            (json!({ "dir": "/", "path": outside }), no_repo),
+            (json!({ "dir": root, "path": outside }), not_found),
+            (json!({ "dir": root, "path": "own.json" }), not_found),
+            (json!({ "dir": root, "path": "../missing.json" }), not_found),
+        ] {
+            let replies = mcp(started_in.path(), &[tool_call("centinela_check_config", args.clone())]);
+            let result = &replies[0]["result"];
+            let text = result["content"][0]["text"].as_str().unwrap_or("");
+            assert!(text.contains(expected), "{args}: {result}");
+            assert_eq!(result["isError"], !expected.starts_with("OK"), "{args}: {result}");
+        }
     }
 
     #[test]

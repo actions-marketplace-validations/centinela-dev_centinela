@@ -5,14 +5,13 @@
 
 use crate::doctor::{diagnose_repo, is_valid_repo_arg};
 use crate::process::unicode_env;
-use crate::review::{GitLocalSource, format_review_output, review_local_repo};
+use crate::review::{GitLocalSource, format_review_output, git_root, review_local_repo};
 use centinela_context::{ChangedFileLines, ContextGraph, LanguageId, TouchedLines};
 use centinela_core::config::parse_config_with_warn;
 use centinela_core::core::{added_lines, deletion_gaps};
 use serde_json::{Value, json};
 use std::cmp::Reverse;
 use std::collections::HashSet;
-use std::env;
 use std::fs;
 use std::io::{self, BufRead, Read, Write};
 use std::path::{Component, Path, PathBuf};
@@ -21,6 +20,7 @@ use std::process::ExitCode;
 /// Newest first.
 const SUPPORTED_PROTOCOL_VERSIONS: [&str; 3] = ["2025-11-25", "2025-06-18", "2024-11-05"];
 const MAX_GRAPH_FILE_BYTES: usize = 256 * 1024;
+const DEFAULT_CONFIG_PATH: &str = ".github/centinela.json";
 const MAX_CONFIG_BYTES: u64 = 256 * 1024;
 const MAX_MCP_LINE_BYTES: usize = 1024 * 1024;
 const DEFAULT_MAX_GRAPH_FILES: usize = 300;
@@ -69,7 +69,8 @@ fn tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "path": { "type": "string", "description": "Config file path (defaults to .github/centinela.json)." }
+                    "dir": { "type": "string", "description": "Repository directory (defaults to current working directory)." },
+                    "path": { "type": "string", "description": "Config file path inside that repository, relative to dir (defaults to .github/centinela.json at the repository root)." }
                 },
                 "additionalProperties": false
             }
@@ -272,21 +273,21 @@ fn build_context_graph_for_repo(args: &Value) -> Result<Value, String> {
     Ok(report)
 }
 
-/// Nearest ancestor of the working directory with a `.git`, else the working directory itself.
-fn workspace_root() -> io::Result<PathBuf> {
-    let cwd = fs::canonicalize(env::current_dir()?)?;
-    let root = cwd.ancestors().find(|dir| dir.join(".git").exists());
-    Ok(root.unwrap_or(&cwd).to_path_buf())
-}
-
-/// Reads a config file of at most `MAX_CONFIG_BYTES` inside the workspace. Missing and outside
-/// paths get the same error, so callers cannot probe which files exist elsewhere.
-fn read_workspace_config(path: &str) -> Result<String, String> {
-    let root = workspace_root().map_err(|e| format!("centinela: {e}"))?;
-    let real = fs::canonicalize(path)
+/// Reads a config file of at most `MAX_CONFIG_BYTES` inside the git repository that contains `dir`.
+/// Missing and outside paths get the same error, so callers cannot probe which files exist elsewhere.
+fn read_repo_config(dir: &str, path: Option<&str>) -> Result<String, String> {
+    let root = git_root(Path::new(dir))?.ok_or_else(|| {
+        format!("centinela: no git repository contains {dir}: pass dir with a directory inside one")
+    })?;
+    let target = match path {
+        Some(path) => Path::new(dir).join(path),
+        None => root.join(DEFAULT_CONFIG_PATH),
+    };
+    let path = path.unwrap_or(DEFAULT_CONFIG_PATH);
+    let real = fs::canonicalize(target)
         .ok()
         .filter(|real| real.starts_with(&root))
-        .ok_or_else(|| format!("centinela: config file not found in the workspace: {path}"))?;
+        .ok_or_else(|| format!("centinela: config file not found in the repository: {path}"))?;
     if !real.is_file() {
         return Err(format!("centinela: not a config file: {path}"));
     }
@@ -361,12 +362,17 @@ fn call_tool(name: &str, args: &Value) -> Result<Value, String> {
             }))
         }
         "centinela_check_config" => {
+            let dir = args
+                .get("dir")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(".");
             let path = args
                 .get("path")
                 .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .unwrap_or(".github/centinela.json");
-            let raw = read_workspace_config(path)?;
+                .filter(|s| !s.is_empty());
+            let raw = read_repo_config(dir, path)?;
+            let path = path.unwrap_or(DEFAULT_CONFIG_PATH);
             let mut warnings = Vec::new();
             let config = parse_config_with_warn(&raw, &mut |w| warnings.push(w))?;
             let summary = format!(
