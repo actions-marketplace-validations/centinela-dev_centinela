@@ -177,20 +177,24 @@ runs:
         rm -f "$archive"
         echo "bin=$dest/$bin" >> "$GITHUB_OUTPUT"
 
-    # Learning runs still use the Node engine; every other run uses the binary.
+    # Only learning runs (or an explicit Node kill-switch) delegate to the Node engine.
     - name: Read Node.js version
       id: node
+      if: ${{ env.CENTINELA_ENGINE == 'node' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || (github.event_name == 'issue_comment' && contains(github.event.comment.body, '/centinela learn')) || (github.event.action == 'labeled' && contains(github.event.label.name, 'learn')) }}
       shell: bash
-      run: echo "version=$(cat "$GITHUB_ACTION_PATH/.nvmrc")" >> "$GITHUB_OUTPUT"
+      run: |
+        echo "needed=true" >> "$GITHUB_OUTPUT"
+        echo "version=$(cat "$GITHUB_ACTION_PATH/.nvmrc")" >> "$GITHUB_OUTPUT"
 
     - name: Setup Node.js
+      if: ${{ steps.node.outputs.needed == 'true' }}
       uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
       with:
         node-version: ${{ steps.node.outputs.version }}
         check-latest: true
 
     - name: Install the Claude SDK
-      if: ${{ inputs.anthropic-federation-rule-id != '' }}
+      if: ${{ steps.node.outputs.needed == 'true' && inputs.anthropic-federation-rule-id != '' }}
       shell: bash
       working-directory: ${{ github.action_path }}
       run: npm ci --ignore-scripts --omit=dev --no-audit --no-fund
