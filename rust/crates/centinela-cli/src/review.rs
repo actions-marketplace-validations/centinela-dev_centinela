@@ -83,6 +83,19 @@ fn safe_git_show(dir: &Path, spec: &str) -> Option<String> {
     run_git(dir, &["show", spec]).ok()
 }
 
+/// Root of the git repository that contains `dir`, or `None` outside one.
+pub fn git_root(dir: &Path) -> Result<Option<PathBuf>, String> {
+    match run_git(dir, &["rev-parse", "--show-toplevel"]) {
+        Ok(out) if !out.trim().is_empty() => {
+            let p = PathBuf::from(out.trim());
+            Ok(Some(fs::canonicalize(&p).unwrap_or(p)))
+        }
+        // Not a repository, unless git hung: then every later call would hang as well.
+        Err(err) if err.ends_with("timed out") => Err(err),
+        _ => Ok(None),
+    }
+}
+
 pub struct GitLocalSource {
     pub root: PathBuf,
     pub mode: String,
@@ -100,15 +113,7 @@ impl GitLocalSource {
         {
             return Err(format!(r#"centinela review: invalid --base ref "{b}""#));
         }
-        let root = match run_git(&start_dir, &["rev-parse", "--show-toplevel"]) {
-            Ok(out) if !out.trim().is_empty() => {
-                let p = PathBuf::from(out.trim());
-                fs::canonicalize(&p).unwrap_or(p)
-            }
-            // Not a repository, unless git hung: then every later call would hang as well.
-            Err(err) if err.ends_with("timed out") => return Err(err),
-            _ => start_dir,
-        };
+        let root = git_root(&start_dir)?.unwrap_or(start_dir);
         let has_head = run_git(&root, &["rev-parse", "--verify", "HEAD"]).is_ok();
         let base_commit = match base {
             Some(b) if has_head => match run_git(&root, &["merge-base", b, "HEAD"]) {

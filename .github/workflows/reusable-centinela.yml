@@ -87,7 +87,6 @@ jobs:
           openai-api-key: ${{ secrets.OPENAI_API_KEY }}
           openai-base-url: ${{ vars.OPENAI_BASE_URL }}
           gemini-api-key: ${{ secrets.GEMINI_API_KEY }}
-          github-models-token: ${{ secrets.GITHUB_MODELS_TOKEN }}
           anthropic-federation-rule-id: ${{ vars.ANTHROPIC_FEDERATION_RULE_ID }}
           anthropic-organization-id: ${{ vars.ANTHROPIC_ORGANIZATION_ID }}
           anthropic-service-account-id: ${{ vars.ANTHROPIC_SERVICE_ACCOUNT_ID }}
@@ -133,7 +132,6 @@ jobs:
           openai-api-key: ${{ secrets.OPENAI_API_KEY }}
           openai-base-url: ${{ vars.OPENAI_BASE_URL }}
           gemini-api-key: ${{ secrets.GEMINI_API_KEY }}
-          github-models-token: ${{ secrets.GITHUB_MODELS_TOKEN }}
           anthropic-federation-rule-id: ${{ vars.ANTHROPIC_FEDERATION_RULE_ID }}
           anthropic-organization-id: ${{ vars.ANTHROPIC_ORGANIZATION_ID }}
           anthropic-service-account-id: ${{ vars.ANTHROPIC_SERVICE_ACCOUNT_ID }}

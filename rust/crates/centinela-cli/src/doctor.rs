@@ -2,9 +2,11 @@
 
 use crate::args::parse_args;
 use crate::process::{Captured, capture, unicode_env};
+use centinela_ai::providers::{
+    ProviderEnv, invalid_provider_setting, resolve_provider, retired_provider_setting,
+};
 use centinela_core::checks::unsupported_pattern_warnings;
-use centinela_ai::providers::{ProviderEnv, retired_provider_setting};
-use centinela_core::config::{AI_PROVIDERS, parse_config_with_warn, resolve_config};
+use centinela_core::config::{parse_config_with_warn, resolve_config};
 use centinela_core::event_policy::{policy_covers_workflow, strip_yaml_comments, workflow_events};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -96,67 +98,6 @@ fn probe_binary(bin: &str, args: &[&str], cwd: Option<&Path>, env: &HashMap<Stri
             output: String::new(),
         },
     }
-}
-
-fn invalid_provider_setting(env: &HashMap<String, String>) -> Option<String> {
-    let raw = env.get("CENTINELA_AI_PROVIDER")?;
-    let norm = raw.trim().to_lowercase();
-    if !norm.is_empty() && !AI_PROVIDERS.contains(&norm.as_str()) {
-        Some(raw.clone())
-    } else {
-        None
-    }
-}
-
-fn resolve_provider(env: &HashMap<String, String>, config: &Value) -> Option<&'static str> {
-    let has = |k: &str| env.get(k).is_some_and(|v| !v.is_empty());
-    let pinned = config
-        .pointer("/ai/provider")
-        .and_then(Value::as_str)
-        .filter(|&p| p != "auto");
-    let env_prov = env
-        .get("CENTINELA_AI_PROVIDER")
-        .map(|s| s.trim().to_lowercase())
-        .filter(|s| !s.is_empty());
-    let configured = pinned
-        .map(str::to_owned)
-        .or(env_prov)
-        .unwrap_or_else(|| "auto".into());
-    let has_wif = has("ANTHROPIC_FEDERATION_RULE_ID")
-        && has("ANTHROPIC_ORGANIZATION_ID")
-        && (has("ACTIONS_ID_TOKEN_REQUEST_URL")
-            || has("ANTHROPIC_IDENTITY_TOKEN")
-            || has("ANTHROPIC_IDENTITY_TOKEN_FILE"));
-
-    if configured != "auto" {
-        return match configured.as_str() {
-            "anthropic" => {
-                if has_wif {
-                    Some("anthropic-wif")
-                } else if has("ANTHROPIC_API_KEY") {
-                    Some("anthropic")
-                } else {
-                    None
-                }
-            }
-            "openai" => has("OPENAI_API_KEY").then_some("openai"),
-            "gemini" => has("GEMINI_API_KEY").then_some("gemini"),
-            _ => None,
-        };
-    }
-    if has_wif {
-        return Some("anthropic-wif");
-    }
-    if has("ANTHROPIC_API_KEY") {
-        return Some("anthropic");
-    }
-    if has("GEMINI_API_KEY") {
-        return Some("gemini");
-    }
-    if has("OPENAI_API_KEY") {
-        return Some("openai");
-    }
-    None
 }
 
 struct WorkflowInspect {
@@ -584,7 +525,7 @@ pub fn diagnose_repo(
                 format!("v{stripped} satisfies {NODE_FLOOR}")
             } else {
                 format!(
-                    "v{stripped} does not satisfy {NODE_FLOOR} (only `--ai` and CENTINELA_ENGINE=node need Node.js)"
+                    "v{stripped} does not satisfy {NODE_FLOOR} (only learning runs and CENTINELA_ENGINE=node need Node.js)"
                 )
             },
         ));
@@ -716,15 +657,14 @@ pub fn diagnose_repo(
     }
 
     // 5. AI provider resolution (never echoes secret values).
-    let bad_env = invalid_provider_setting(env);
-    let resolved_provider = resolve_provider(env, &config);
+    let provider_env = ProviderEnv::from_map(env);
+    let bad_env = invalid_provider_setting(&provider_env);
     let cfg_provider = config
         .pointer("/ai/provider")
         .and_then(Value::as_str)
         .unwrap_or("auto");
-    if let Some(message) =
-        retired_provider_setting(&ProviderEnv::from_map(env), Some(cfg_provider))
-    {
+    let resolved_provider = resolve_provider(&provider_env, Some(cfg_provider));
+    if let Some(message) = retired_provider_setting(&provider_env, Some(cfg_provider)) {
         checks.push(check("ai-provider", "fail", message));
     } else if let Some(bad) = bad_env
         && cfg_provider == "auto"
@@ -737,7 +677,7 @@ pub fn diagnose_repo(
             ),
         ));
     } else if let Some(prov) = resolved_provider {
-        checks.push(check("ai-provider", "ok", format!("active provider: {prov}")));
+        checks.push(check("ai-provider", "ok", format!("active provider: {}", prov.as_str())));
     } else if config.pointer("/ai/autoReview").and_then(Value::as_str) == Some("off") {
         checks.push(check(
             "ai-provider",

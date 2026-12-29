@@ -175,15 +175,19 @@ test('action.yml exposes all expected inputs and runs fail-closed native binary'
   ];
 
   assert.deepEqual(extractInputNames(action), expectedInputs);
-  // Learning runs are delegated to the Node engine that ships with the Action.
+  // Learning runs are delegated to the Node engine, so Node and npm ci stay gated behind them.
   assert.ok(action.includes('CENTINELA_NODE_CLI="$GITHUB_ACTION_PATH/src/cli.mjs"'));
   assert.ok(existsSync(new URL('src/cli.mjs', ROOT)) && existsSync(new URL('src/centinela.mjs', ROOT)));
-  assert.match(action, /Read Node\.js version[\s\S]*?Setup Node\.js[\s\S]*?npm ci --ignore-scripts --omit=dev --no-audit --no-fund/);
-  // The Rust engine turns AI off for GitHub Models, so v2 must not offer it.
+  assert.match(action, /- name: Read Node\.js version\n\s+id: node\n\s+if: \$\{\{ contains\(env\.CENTINELA_ENGINE, 'node'\)[^}]+schedule[^}]+workflow_dispatch[^}]+contains\(github\.event\.comment\.body, '\/centinela'\) && contains\(github\.event\.comment\.body, 'learn'\)\) \|\| github\.event\.action == 'labeled' \}\}/);
+  assert.match(action, /- name: Setup Node\.js\n\s+if: \$\{\{ steps\.node\.outputs\.needed == 'true' \}\}/);
+  assert.match(action, /- name: Install the Claude SDK\n\s+if: \$\{\{ steps\.node\.outputs\.needed == 'true' && inputs\.anthropic-federation-rule-id != '' \}\}/);
+  // The Rust engine turns AI off for GitHub Models, so v2 must not offer or forward it.
   assert.match(action, /github-models-token:\n\s+description: Retired in v2.*leaves AI off/);
   assert.match(action, /github-models is retired in v2 and turns AI off/);
   assert.ok(!/^description:.*GitHub Models/m.test(action));
-  assert.ok(action.includes('CENTINELA_ENGINE: rust'));
+  const reusable = readFileSync(new URL('.github/workflows/reusable-centinela.yml', ROOT), 'utf8');
+  assert.ok(!reusable.includes('github-models-token'), 'reusable-centinela.yml must not forward retired github-models-token');
+  assert.ok(action.includes("CENTINELA_ENGINE: ${{ env.CENTINELA_ENGINE || 'rust' }}"));
   assert.ok(action.includes('"$CENTINELA_BIN" action'));
   assert.ok(action.includes('sha256sum --check --strict'));
   assert.ok(action.includes('CENTINELA_RUN_EVENTS_FILE_INPUT'));

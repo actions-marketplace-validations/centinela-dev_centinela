@@ -5,7 +5,7 @@
 
 use crate::doctor::{diagnose_repo, is_valid_repo_arg};
 use crate::process::unicode_env;
-use crate::review::{GitLocalSource, format_review_output, review_local_repo};
+use crate::review::{GitLocalSource, format_review_output, git_root, review_local_repo};
 use centinela_context::{ChangedFileLines, ContextGraph, LanguageId, TouchedLines};
 use centinela_core::config::parse_config_with_warn;
 use centinela_core::core::{added_lines, deletion_gaps};
@@ -13,12 +13,16 @@ use serde_json::{Value, json};
 use std::cmp::Reverse;
 use std::collections::HashSet;
 use std::fs;
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
 
-const PROTOCOL_VERSION: &str = "2024-11-05";
+/// Newest first.
+const SUPPORTED_PROTOCOL_VERSIONS: [&str; 3] = ["2025-11-25", "2025-06-18", "2024-11-05"];
 const MAX_GRAPH_FILE_BYTES: usize = 256 * 1024;
+const DEFAULT_CONFIG_PATH: &str = ".github/centinela.json";
+const MAX_CONFIG_BYTES: u64 = 256 * 1024;
+const MAX_MCP_LINE_BYTES: usize = 1024 * 1024;
 const DEFAULT_MAX_GRAPH_FILES: usize = 300;
 
 fn tool_definitions() -> Value {
@@ -65,7 +69,8 @@ fn tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "path": { "type": "string", "description": "Config file path (defaults to .github/centinela.json)." }
+                    "dir": { "type": "string", "description": "Repository directory (defaults to current working directory)." },
+                    "path": { "type": "string", "description": "Config file path inside that repository, relative to dir (defaults to .github/centinela.json at the repository root)." }
                 },
                 "additionalProperties": false
             }
@@ -268,6 +273,43 @@ fn build_context_graph_for_repo(args: &Value) -> Result<Value, String> {
     Ok(report)
 }
 
+/// Reads a config file of at most `MAX_CONFIG_BYTES` inside the git repository that contains `dir`.
+/// Missing and outside paths get the same error, so callers cannot probe which files exist elsewhere.
+fn read_repo_config(dir: &str, path: Option<&str>) -> Result<String, String> {
+    let root = git_root(Path::new(dir))?.ok_or_else(|| {
+        format!("centinela: no git repository contains {dir}: pass dir with a directory inside one")
+    })?;
+    let target = match path {
+        Some(path) => Path::new(dir).join(path),
+        None => root.join(DEFAULT_CONFIG_PATH),
+    };
+    let path = path.unwrap_or(DEFAULT_CONFIG_PATH);
+    let real = fs::canonicalize(target)
+        .ok()
+        .filter(|real| real.starts_with(&root))
+        .ok_or_else(|| format!("centinela: config file not found in the repository: {path}"))?;
+    if !real.is_file() {
+        return Err(format!("centinela: not a config file: {path}"));
+    }
+    let mut raw = Vec::new();
+    fs::File::open(&real)
+        .and_then(|file| file.take(MAX_CONFIG_BYTES + 1).read_to_end(&mut raw))
+        .map_err(|e| format!("centinela: {e}"))?;
+    if raw.len() as u64 > MAX_CONFIG_BYTES {
+        return Err(format!("centinela: config file exceeds {MAX_CONFIG_BYTES} bytes: {path}"));
+    }
+    String::from_utf8(raw).map_err(|e| format!("centinela: {e}"))
+}
+
+/// Clients may show only the text, so warnings must be there too.
+fn text_content(text: &str, warnings: &[String]) -> Value {
+    let mut content = vec![json!({ "type": "text", "text": text })];
+    if !warnings.is_empty() {
+        content.push(json!({ "type": "text", "text": warnings.join("\n") }));
+    }
+    Value::Array(content)
+}
+
 fn call_tool(name: &str, args: &Value) -> Result<Value, String> {
     validate_args(name, args)?;
     match name {
@@ -304,13 +346,8 @@ fn call_tool(name: &str, args: &Value) -> Result<Value, String> {
                 "review": result,
                 "warnings": warnings,
             });
-            // Clients may show only the text, so checks that did not run must be there too.
-            let mut content = vec![json!({ "type": "text", "text": text })];
-            if !warnings.is_empty() {
-                content.push(json!({ "type": "text", "text": warnings.join("\n") }));
-            }
             Ok(json!({
-                "content": content,
+                "content": text_content(&text, &warnings),
                 "structuredContent": structured,
                 "isError": false
             }))
@@ -325,18 +362,17 @@ fn call_tool(name: &str, args: &Value) -> Result<Value, String> {
             }))
         }
         "centinela_check_config" => {
+            let dir = args
+                .get("dir")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(".");
             let path = args
                 .get("path")
                 .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .unwrap_or(".github/centinela.json");
-            let p = PathBuf::from(path);
-            let meta = fs::metadata(&p)
-                .map_err(|_| format!("centinela: config file not found: {path}"))?;
-            if !meta.is_file() {
-                return Err(format!("centinela: not a config file: {path}"));
-            }
-            let raw = fs::read_to_string(&p).map_err(|e| format!("centinela: {e}"))?;
+                .filter(|s| !s.is_empty());
+            let raw = read_repo_config(dir, path)?;
+            let path = path.unwrap_or(DEFAULT_CONFIG_PATH);
             let mut warnings = Vec::new();
             let config = parse_config_with_warn(&raw, &mut |w| warnings.push(w))?;
             let summary = format!(
@@ -346,7 +382,7 @@ fn call_tool(name: &str, args: &Value) -> Result<Value, String> {
                 config["ai"]["autoReview"].as_str().unwrap_or("")
             );
             Ok(json!({
-                "content": [{ "type": "text", "text": summary }],
+                "content": text_content(&summary, &warnings),
                 "structuredContent": { "ok": true, "path": path, "warnings": warnings, "config": config },
                 "isError": false
             }))
@@ -383,6 +419,28 @@ fn call_tool(name: &str, args: &Value) -> Result<Value, String> {
     }
 }
 
+struct McpSession {
+    protocol_version: &'static str,
+}
+
+impl McpSession {
+    /// Picks the newest supported revision the client can know; revisions are ISO dates, so they
+    /// compare as text.
+    fn negotiate(&mut self, requested: Option<&str>) -> &'static str {
+        let [latest, .., oldest] = SUPPORTED_PROTOCOL_VERSIONS;
+        let requested = requested.unwrap_or(latest);
+        self.protocol_version = SUPPORTED_PROTOCOL_VERSIONS
+            .into_iter()
+            .find(|version| *version <= requested)
+            .unwrap_or(oldest);
+        self.protocol_version
+    }
+
+    fn supports_structured_content(&self) -> bool {
+        self.protocol_version >= "2025-06-18"
+    }
+}
+
 fn error_response(id: Value, code: i32, message: String) -> Value {
     json!({
         "jsonrpc": "2.0",
@@ -391,7 +449,7 @@ fn error_response(id: Value, code: i32, message: String) -> Value {
     })
 }
 
-fn handle_request(req: &Value) -> Option<Value> {
+fn handle_request(req: &Value, session: &mut McpSession) -> Option<Value> {
     let Some(method) = req.get("method").and_then(Value::as_str) else {
         let id = req.get("id").cloned().unwrap_or(Value::Null);
         return Some(error_response(id, -32600, "Invalid Request".into()));
@@ -405,20 +463,24 @@ fn handle_request(req: &Value) -> Option<Value> {
     let id_val = id.unwrap();
 
     let response = match method {
-        "initialize" => json!({
-            "jsonrpc": "2.0",
-            "id": id_val,
-            "result": {
-                "protocolVersion": PROTOCOL_VERSION,
-                "capabilities": {
-                    "tools": { "listChanged": false }
-                },
-                "serverInfo": {
-                    "name": "centinela",
-                    "version": env!("CARGO_PKG_VERSION")
+        "initialize" => {
+            let requested = req.pointer("/params/protocolVersion").and_then(Value::as_str);
+            let version = session.negotiate(requested);
+            json!({
+                "jsonrpc": "2.0",
+                "id": id_val,
+                "result": {
+                    "protocolVersion": version,
+                    "capabilities": {
+                        "tools": { "listChanged": false }
+                    },
+                    "serverInfo": {
+                        "name": "centinela",
+                        "version": env!("CARGO_PKG_VERSION")
+                    }
                 }
-            }
-        }),
+            })
+        }
         "ping" => json!({
             "jsonrpc": "2.0",
             "id": id_val,
@@ -437,11 +499,18 @@ fn handle_request(req: &Value) -> Option<Value> {
                 .cloned()
                 .unwrap_or_else(|| json!({}));
             match call_tool(tool_name, &tool_args) {
-                Ok(result) => json!({
-                    "jsonrpc": "2.0",
-                    "id": id_val,
-                    "result": result
-                }),
+                Ok(mut result) => {
+                    if !session.supports_structured_content()
+                        && let Some(obj) = result.as_object_mut()
+                    {
+                        obj.remove("structuredContent");
+                    }
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id_val,
+                        "result": result
+                    })
+                }
                 Err(msg) => json!({
                     "jsonrpc": "2.0",
                     "id": id_val,
@@ -457,6 +526,35 @@ fn handle_request(req: &Value) -> Option<Value> {
     Some(response)
 }
 
+enum LineRead {
+    Eof,
+    Line,
+    TooLong,
+}
+
+/// Reads up to `max_bytes` of a newline-delimited frame; drains any excess bytes through `\n`.
+fn read_capped_line(
+    reader: &mut impl BufRead,
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
+) -> io::Result<LineRead> {
+    let limit = max_bytes as u64 + 1;
+    buf.clear();
+    if reader.take(limit).read_until(b'\n', buf)? == 0 {
+        return Ok(LineRead::Eof);
+    }
+    if buf.len() <= max_bytes {
+        return Ok(LineRead::Line);
+    }
+    while !buf.ends_with(b"\n") {
+        buf.clear();
+        if reader.take(limit).read_until(b'\n', buf)? == 0 {
+            break;
+        }
+    }
+    Ok(LineRead::TooLong)
+}
+
 /// Runs the stdio MCP JSON-RPC loop reading one JSON message per line from stdin.
 pub fn run_mcp() -> ExitCode {
     let stdin = io::stdin();
@@ -465,11 +563,21 @@ pub fn run_mcp() -> ExitCode {
 
     let mut input = stdin.lock();
     let mut line = Vec::new();
+    let mut session = McpSession { protocol_version: SUPPORTED_PROTOCOL_VERSIONS[0] };
     loop {
-        line.clear();
-        match input.read_until(b'\n', &mut line) {
-            Ok(0) => break,
-            Ok(_) => {}
+        match read_capped_line(&mut input, &mut line, MAX_MCP_LINE_BYTES) {
+            Ok(LineRead::Eof) => break,
+            Ok(LineRead::TooLong) => {
+                let resp = error_response(
+                    Value::Null,
+                    -32600,
+                    format!("Request exceeds maximum size of {MAX_MCP_LINE_BYTES} bytes"),
+                );
+                let _ = writeln!(out, "{resp}");
+                let _ = out.flush();
+                continue;
+            }
+            Ok(LineRead::Line) => {}
             Err(err) => {
                 eprintln!("centinela mcp: {err}");
                 return ExitCode::from(1);
@@ -487,7 +595,7 @@ pub fn run_mcp() -> ExitCode {
                 continue;
             }
         };
-        if let Some(resp) = handle_request(&req) {
+        if let Some(resp) = handle_request(&req, &mut session) {
             let _ = writeln!(out, "{resp}");
             let _ = out.flush();
         }

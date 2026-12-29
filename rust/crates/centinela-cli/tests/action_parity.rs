@@ -768,18 +768,22 @@ echo '{"type":"typo","path":"./src/util.js","line_num":1,"typo":"teh","correctio
     }
 
     #[tokio::test]
-    async fn the_node_learning_run_never_gets_the_github_models_token() {
+    async fn the_node_engine_never_gets_the_github_models_token() {
         let srv = repo(json!({ "ai": { "provider": "github-models" } })).await;
         let cli = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../src/cli.mjs");
         let node = script("node-env", "echo \"node token=[$GITHUB_MODELS_TOKEN]\"");
-        let envs = [
+        let mut envs = vec![
             MODELS_TOKEN,
             ("CENTINELA_NODE_BIN", node.to_str().unwrap()),
             ("CENTINELA_NODE_CLI", cli.to_str().unwrap()),
         ];
-        let out = action(&srv, &["--learn", "--dry-run"], &envs);
+        let learn = action(&srv, &["--learn", "--dry-run"], &envs);
+        envs.push(("CENTINELA_ENGINE", "node"));
+        let killed = action(&srv, &["--pr", "3"], &envs);
         let _ = std::fs::remove_file(&node);
-        assert!(text(&out).contains("node token=[]"), "{}", text(&out));
+        for out in [learn, killed] {
+            assert!(text(&out).contains("node token=[]"), "{}", text(&out));
+        }
     }
 
     #[tokio::test]

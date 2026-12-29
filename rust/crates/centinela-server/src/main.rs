@@ -7,12 +7,50 @@ use centinela_server::{AppState, ServerConfig, build_router};
 use std::env;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
+
+/// Below Docker's 10 s stop timeout, so a stalled client cannot turn a stop into a SIGKILL.
+const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn non_empty_env(key: &str) -> Option<String> {
     env::var(key)
         .ok()
         .map(|v| v.trim().to_owned())
         .filter(|v| !v.is_empty())
+}
+
+fn install_shutdown_signal() -> impl std::future::Future<Output = ()> {
+    #[cfg(unix)]
+    let sigterm = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+        Ok(stream) => Some(stream),
+        Err(err) => {
+            eprintln!("centinela-server: failed to install SIGTERM handler: {err}");
+            None
+        }
+    };
+
+    async move {
+        let ctrl_c = async {
+            let _ = tokio::signal::ctrl_c().await;
+        };
+
+        #[cfg(unix)]
+        let terminate = async move {
+            if let Some(mut stream) = sigterm {
+                stream.recv().await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
+
+        #[cfg(not(unix))]
+        let terminate = std::future::pending::<()>();
+
+        tokio::select! {
+            () = ctrl_c => {}
+            () = terminate => {}
+        }
+    }
 }
 
 #[tokio::main]
@@ -78,6 +116,9 @@ async fn main() {
     let state = Arc::new(state);
     let app = build_router(state);
 
+    // Install SIGTERM before binding the socket so an immediate shutdown signal cannot race startup.
+    let shutdown = install_shutdown_signal();
+
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .unwrap_or_else(|err| {
@@ -86,13 +127,22 @@ async fn main() {
         });
     eprintln!("centinela-server listening on http://{addr}");
 
-    axum::serve(listener, app)
-        .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
-        })
-        .await
-        .unwrap_or_else(|err| {
-            eprintln!("centinela-server: server error: {err}");
-            std::process::exit(1);
-        });
+    let (signalled, draining) = tokio::sync::oneshot::channel();
+    let serve = axum::serve(listener, app).with_graceful_shutdown(async move {
+        shutdown.await;
+        let _ = signalled.send(());
+    });
+    tokio::select! {
+        served = serve => {
+            if let Err(err) = served {
+                eprintln!("centinela-server: server error: {err}");
+                std::process::exit(1);
+            }
+        }
+        // Returning drops the open connections and closes the database.
+        () = async {
+            let _ = draining.await;
+            tokio::time::sleep(DRAIN_TIMEOUT).await;
+        } => eprintln!("centinela-server: closing connections still open after {DRAIN_TIMEOUT:?}"),
+    }
 }

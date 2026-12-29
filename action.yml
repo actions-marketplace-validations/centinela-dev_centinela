@@ -177,20 +177,26 @@ runs:
         rm -f "$archive"
         echo "bin=$dest/$bin" >> "$GITHUB_OUTPUT"
 
-    # Learning runs still use the Node engine; every other run uses the binary.
+    # Only learning runs (or an explicit Node kill-switch) delegate to the Node engine. The learn
+    # label can be renamed in the config, which is not read yet, so any added label counts. The engine
+    # trims CENTINELA_ENGINE, so it is matched loosely.
     - name: Read Node.js version
       id: node
+      if: ${{ contains(env.CENTINELA_ENGINE, 'node') || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || (github.event_name == 'issue_comment' && contains(github.event.comment.body, '/centinela') && contains(github.event.comment.body, 'learn')) || github.event.action == 'labeled' }}
       shell: bash
-      run: echo "version=$(cat "$GITHUB_ACTION_PATH/.nvmrc")" >> "$GITHUB_OUTPUT"
+      run: |
+        echo "needed=true" >> "$GITHUB_OUTPUT"
+        echo "version=$(cat "$GITHUB_ACTION_PATH/.nvmrc")" >> "$GITHUB_OUTPUT"
 
     - name: Setup Node.js
+      if: ${{ steps.node.outputs.needed == 'true' }}
       uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
       with:
         node-version: ${{ steps.node.outputs.version }}
         check-latest: true
 
     - name: Install the Claude SDK
-      if: ${{ inputs.anthropic-federation-rule-id != '' }}
+      if: ${{ steps.node.outputs.needed == 'true' && inputs.anthropic-federation-rule-id != '' }}
       shell: bash
       working-directory: ${{ github.action_path }}
       run: npm ci --ignore-scripts --omit=dev --no-audit --no-fund
@@ -308,7 +314,7 @@ runs:
       shell: bash
       env:
         CENTINELA_BIN: ${{ steps.centinela.outputs.bin }}
-        CENTINELA_ENGINE: rust
+        CENTINELA_ENGINE: ${{ env.CENTINELA_ENGINE || 'rust' }}
         GITHUB_TOKEN: ${{ steps.app.outputs.token || inputs.github-token }}
         CENTINELA_BOT_LOGIN: ${{ steps.app.outputs.app-slug && format('{0}[bot]', steps.app.outputs.app-slug) || 'github-actions[bot]' }}
         CENTINELA_REQUIRE_TYPOS: ${{ steps.typos.outputs.installed == 'true' && '1' || '0' }}
