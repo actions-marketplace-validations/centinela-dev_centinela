@@ -39,24 +39,21 @@ pub fn verify_github_signature(secret: &str, signature_header: Option<&str>, bod
     mac.verify_slice(&provided).is_ok()
 }
 
+/// The non-empty token of an `Authorization: Bearer <token>` header.
+pub fn bearer_token(auth_header: Option<&str>) -> Option<&str> {
+    let (scheme, rest) = auth_header?.trim().split_once(char::is_whitespace)?;
+    let token = rest.trim();
+    (scheme.eq_ignore_ascii_case("bearer") && !token.is_empty()).then_some(token)
+}
+
 /// Verifies an `Authorization: Bearer <token>` header in constant time without leaking token length.
 pub fn verify_bearer_token(expected: &str, auth_header: Option<&str>) -> bool {
     if expected.is_empty() {
         return false;
     }
-    let Some(header) = auth_header.map(str::trim) else {
+    let Some(provided) = bearer_token(auth_header) else {
         return false;
     };
-    let Some((scheme, rest)) = header.split_once(char::is_whitespace) else {
-        return false;
-    };
-    if !scheme.eq_ignore_ascii_case("bearer") {
-        return false;
-    }
-    let provided = rest.trim();
-    if provided.is_empty() {
-        return false;
-    }
 
     // Compare fixed-size HMAC digests so secret length is never leaked by timing.
     let mut expected_mac =
