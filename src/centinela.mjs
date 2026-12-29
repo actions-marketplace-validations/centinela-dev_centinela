@@ -1689,6 +1689,7 @@ export async function runAiReview({
     tier: effectiveTier,
     agentic: effectiveAgentic,
     maxInputTokens: effectiveMaxTokens,
+    openAiHost: activeModel?.capabilities?.openAiHost === true,
     now: clock(),
   });
   if (capResult.downgraded) {
@@ -1724,6 +1725,8 @@ export async function runAiReview({
       provider: activeModel?.provider,
       tier: 'fast',
     });
+    if (explored.skipped) log(`agentic exploration skipped: ${explored.skipped}`);
+    if (explored.error) log(`explorer failed, reviewing without its context: ${explored.error}`);
     for (const usage of explored.usages) logUsage('explore', exploreModel, usage);
     if (explored.context) {
       exploredSummary = explored.context;
@@ -1779,6 +1782,7 @@ export async function runAiReview({
       log(`verifier failed, keeping every finding: ${error.message}`);
       return { findings: validFindings(outcome.result, prompt.files), dropped: 0, usage: null };
     });
+    if (verified.unusable) log(`verifier answer was ${verified.unusable}, keeping every finding`);
     if (verified.dropped > 0) log(`verifier filtered ${verified.dropped} low-signal finding(s)`);
     logUsage(
       'verify',

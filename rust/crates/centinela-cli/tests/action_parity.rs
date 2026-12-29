@@ -1,5 +1,7 @@
 //! Behavior `centinela action` must keep from `src/centinela.mjs` on its less common paths.
 
+use centinela_ai::budget::utc_month_key;
+use centinela_ai::review::read_ai_run_timestamps;
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::process::{Command, Output};
@@ -766,6 +768,21 @@ echo '{"type":"typo","path":"./src/util.js","line_num":1,"typo":"teh","correctio
     }
 
     #[tokio::test]
+    async fn the_node_learning_run_never_gets_the_github_models_token() {
+        let srv = repo(json!({ "ai": { "provider": "github-models" } })).await;
+        let cli = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../src/cli.mjs");
+        let node = script("node-env", "echo \"node token=[$GITHUB_MODELS_TOKEN]\"");
+        let envs = [
+            MODELS_TOKEN,
+            ("CENTINELA_NODE_BIN", node.to_str().unwrap()),
+            ("CENTINELA_NODE_CLI", cli.to_str().unwrap()),
+        ];
+        let out = action(&srv, &["--learn", "--dry-run"], &envs);
+        let _ = std::fs::remove_file(&node);
+        assert!(text(&out).contains("node token=[]"), "{}", text(&out));
+    }
+
+    #[tokio::test]
     async fn an_unrelated_non_unicode_variable_does_not_stop_the_run() {
         let srv = repo(json!({})).await;
         route(&srv, "GET", "/repos/o/r/issues", 200, json!([])).await;
@@ -779,4 +796,241 @@ echo '{"type":"typo","path":"./src/util.js","line_num":1,"typo":"teh","correctio
             .unwrap();
         assert!(out.status.success(), "{}", text(&out));
     }
+}
+
+const MODELS_TOKEN: (&str, &str) = ("GITHUB_MODELS_TOKEN", "models-secret");
+
+/// Requests that reached a model API; tests point `OPENAI_BASE_URL` at the same server.
+async fn model_calls(srv: &MockServer) -> usize {
+    let all = srv.received_requests().await.unwrap();
+    let to_model = |r: &&Request| {
+        let at = r.url.path();
+        at.ends_with("/chat/completions") || at.ends_with("/responses")
+    };
+    all.iter().filter(to_model).count()
+}
+
+#[tokio::test]
+async fn the_retired_github_models_provider_turns_ai_off_and_keeps_deterministic_triage() {
+    let by_config = json!({ "ai": { "provider": "github-models" } });
+    let by_input = ("CENTINELA_AI_PROVIDER", "github-models");
+    let other = ("OPENAI_API_KEY", "k");
+    for (config, envs) in [
+        (json!({}), &[MODELS_TOKEN][..]),
+        (json!({}), &[by_input, MODELS_TOKEN]),
+        (by_config.clone(), &[MODELS_TOKEN]),
+        (json!({}), &[by_input, MODELS_TOKEN, other]),
+        (by_config, &[MODELS_TOKEN, other]),
+    ] {
+        let srv = repo(config.clone()).await;
+        let files = json!([changed("src/util.js", "export const y = 2;")]);
+        mount_pr(&srv, files, json!([])).await;
+        let uri = srv.uri();
+        let mut envs = envs.to_vec();
+        envs.push(("OPENAI_BASE_URL", &uri));
+
+        let out = action(&srv, &["--pr", "7"], &envs);
+        let log = text(&out);
+        let case = format!("{config} {envs:?}: {log}");
+        assert!(out.status.success(), "{case}");
+        assert_eq!(log.matches("::warning::").count(), 1, "{case}");
+        assert!(log.contains("GitHub Models was retired"), "{case}");
+        assert!(log.contains("anthropic, openai or gemini"), "{case}");
+        assert!(!log.contains("is not one of"), "{case}");
+        assert!(!log.contains("models-secret"), "{case}");
+
+        assert!(comment_on(&srv, &out).await.contains("<!-- centinela"), "{case}");
+        let sent = writes(&srv).await;
+        let status = sent.iter().find(|r| r.url.path() == "/repos/o/r/statuses/head1");
+        let status: Value = status.expect("commit status").body_json().unwrap();
+        assert_eq!(status["state"], "success", "{case}");
+        assert_eq!(model_calls(&srv).await, 0, "{case}");
+    }
+}
+
+#[tokio::test]
+async fn another_provider_key_is_used_when_github_models_was_not_selected() {
+    let srv = repo(json!({})).await;
+    let files = json!([changed("src/util.js", "export const y = 2;")]);
+    mount_pr(&srv, files, json!([])).await;
+    let uri = srv.uri();
+    let envs = [MODELS_TOKEN, ("OPENAI_API_KEY", "k"), ("OPENAI_BASE_URL", &uri)];
+    let out = action(&srv, &["--pr", "7"], &envs);
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(!text(&out).contains("GitHub Models"), "{}", text(&out));
+    assert!(model_calls(&srv).await > 0, "{}", text(&out));
+}
+
+#[tokio::test]
+async fn ai_requests_answer_as_without_a_key_when_github_models_is_retired() {
+    let review = command_event("/centinela review", "OWNER");
+    let mention = command_event("@centinela why?", "OWNER");
+    let no_key = "no AI provider is configured";
+    for (payload, answer) in [(review, no_key), (mention, "not configured for replies")] {
+        let srv = repo(json!({ "language": { "output": "es" } })).await;
+        route(&srv, "GET", "/repos/o/r/collaborators/someone/permission", 200, json!({ "permission": "admin" })).await;
+        let files = json!([changed("src/util.js", "export const y = 2;")]);
+        mount_pr(&srv, files, json!([])).await;
+        let pr = json!({
+            "number": 5, "state": "open", "title": "fix(core): guard", "body": "",
+            "user": { "login": "contrib" }, "labels": [],
+            "base": { "sha": "base1", "ref": "trunk" }, "head": { "sha": "head1" }
+        });
+        route(&srv, "GET", "/repos/o/r/pulls/5", 200, pr).await;
+        for list in ["pulls/5/commits", "pulls/5/files", "pulls/5/reviews", "issues/5/comments"] {
+            route(&srv, "GET", &format!("/repos/o/r/{list}"), 200, json!([])).await;
+        }
+        let out = event(&srv, "retired-ask", "issue_comment", payload, &[MODELS_TOKEN]);
+        assert!(out.status.success(), "{}", text(&out));
+        assert!(text(&out).contains(answer), "{}", text(&out));
+        assert!(text(&out).contains("La IA queda apagada"), "{}", text(&out));
+    }
+}
+
+#[tokio::test]
+async fn an_issue_triage_command_without_a_provider_is_not_reported_as_done() {
+    let mut command = command_event("/centinela triage", "OWNER");
+    command["issue"] = json!({ "number": 12, "user": { "login": "contrib" } });
+    let opened = json!({ "action": "opened", "issue": { "number": 12 } });
+    let no_key = "no AI provider is configured";
+    for envs in [&[][..], &[MODELS_TOKEN]] {
+        let srv = repo(json!({})).await;
+        mount_empty_issue(&srv, "CONTRIBUTOR").await;
+        let admin = json!({ "permission": "admin" });
+        route(&srv, "GET", "/repos/o/r/collaborators/someone/permission", 200, admin).await;
+
+        let out = event(&srv, "triage-event", "issues", opened.clone(), envs);
+        assert!(out.status.success(), "{}", text(&out));
+        assert!(!text(&out).contains(no_key), "{}", text(&out));
+        let sent = writes(&srv).await;
+        let comment = "/repos/o/r/issues/12/comments";
+        assert!(sent.iter().any(|r| r.url.path() == comment), "{}", text(&out));
+
+        let out = event(&srv, "triage-command", "issue_comment", command.clone(), envs);
+        assert!(out.status.success(), "{}", text(&out));
+        let sent = writes(&srv).await;
+        let reactions: Vec<Value> = sent
+            .iter()
+            .filter(|r| r.url.path().ends_with("/reactions"))
+            .map(|r| r.body_json::<Value>().unwrap()["content"].clone())
+            .collect();
+        assert_eq!(reactions, ["eyes", "confused"], "{}", text(&out));
+        assert!(text(&out).contains(no_key), "{}", text(&out));
+    }
+}
+
+fn now_ms() -> i64 {
+    let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    since.unwrap().as_millis() as i64
+}
+
+/// A chat completion that costs $0.00015 on `gpt-6-luna`.
+fn completion(finish: &str, message: Value) -> Value {
+    json!({
+        "model": "gpt-6-luna",
+        "choices": [{ "finish_reason": finish, "message": message }],
+        "usage": { "prompt_tokens": 1000, "completion_tokens": 100 }
+    })
+}
+
+/// Answers one explorer call (`tools`) or one structured call, in mounting order.
+async fn model_answers(srv: &MockServer, tools: bool, status: u16, body: Value) {
+    let matcher = if tools {
+        json!({ "reasoning_effort": "none" })
+    } else {
+        json!({ "response_format": { "json_schema": { "name": "centinela_output" } } })
+    };
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .and(body_partial_json(matcher))
+        .respond_with(ResponseTemplate::new(status).set_body_json(body))
+        .up_to_n_times(1)
+        .mount(srv)
+        .await;
+}
+
+/// PR #7 whose explorer pays for one step and then fails.
+async fn pr_with_a_failing_explorer(comments: Value) -> MockServer {
+    let srv = repo(json!({})).await;
+    route(&srv, "GET", "/repos/o/r/issues/7/comments", 200, comments).await;
+    let files = json!([changed("src/util.js", "export const y = 2;")]);
+    mount_pr(&srv, files, json!([])).await;
+    let call = json!({ "id": "c1", "function": { "name": "nope", "arguments": "{}" } });
+    model_answers(&srv, true, 200, completion("tool_calls", json!({ "tool_calls": [call] }))).await;
+    model_answers(&srv, true, 500, json!({})).await;
+    srv
+}
+
+/// Runs the action on PR #7 and returns its log and the AI comment it wrote.
+async fn ai_review(srv: &MockServer) -> (String, String) {
+    let envs = [("OPENAI_API_KEY", "k"), ("OPENAI_BASE_URL", &srv.uri())];
+    let out = action(srv, &["--pr", "7"], &envs);
+    let log = text(&out);
+    assert!(out.status.success(), "{log}");
+    let sent = writes(srv).await;
+    let comment = sent
+        .iter()
+        .filter_map(|r| r.body_json::<Value>().ok())
+        .filter_map(|b| b["body"].as_str().map(ToOwned::to_owned))
+        .find(|b| b.starts_with("<!-- centinela-ai "))
+        .unwrap_or_else(|| panic!("no AI comment: {log}"));
+    (log, comment)
+}
+
+#[tokio::test]
+async fn a_failed_explorer_still_leaves_a_review_and_its_cost() {
+    let srv = pr_with_a_failing_explorer(json!([])).await;
+    let finding = json!({
+        "file": "src/util.js", "startLine": 0, "line": 2, "category": "correctness",
+        "severity": "suggestion", "title": "Unused export", "detail": "Nothing reads y.",
+        "suggestion": ""
+    });
+    let review = json!({ "summary": "Adds y.", "findings": [finding], "linkedIssues": [] });
+    let answer = json!({ "content": review.to_string() });
+    model_answers(&srv, false, 200, completion("stop", answer)).await;
+    // A verifier answer cut off by its output limit.
+    let cut = json!({ "content": "{\"decisions\":" });
+    model_answers(&srv, false, 200, completion("length", cut)).await;
+
+    let (log, comment) = ai_review(&srv).await;
+    assert!(log.contains("explorer stopped early, reviewing without its context"), "{log}");
+    assert!(log.contains("usage (explore, gpt-6-luna)"), "{log}");
+    assert!(log.contains("verifier answer was unusable (truncated)"), "{log}");
+    assert!(comment.contains("Unused export"), "{comment}");
+    assert!(comment.contains(":0.000450 -->"), "{comment}");
+}
+
+#[tokio::test]
+async fn a_failed_review_still_records_its_run_and_what_the_explorer_cost() {
+    let srv = pr_with_a_failing_explorer(json!([])).await;
+    model_answers(&srv, false, 500, json!({})).await;
+    let (log, comment) = ai_review(&srv).await;
+    assert!(log.contains("auto AI review (fast) failed"), "{log}");
+    assert!(comment.contains(":0.000150 -->"), "{comment}");
+    assert_eq!(read_ai_run_timestamps(&comment).len(), 1, "{comment}");
+    assert!(comment.contains("failed before the review finished"), "{comment}");
+    // The commit was not reviewed, so the next run may still review it.
+    assert!(comment.starts_with("<!-- centinela-ai head= -->\n"), "{comment}");
+}
+
+#[tokio::test]
+async fn a_failed_review_keeps_the_previous_one_in_the_comment() {
+    let month = utc_month_key(now_ms());
+    let review = "**AI review** · gpt-6-luna · commit `abc1234`\n\nEarlier finding.";
+    let old = format!(
+        "<!-- centinela-ai head=abc1234 -->\n<!-- centinela-ai-runs 1000 -->\n\
+         <!-- centinela-ai-costs {month}:0.250000 -->\n{review}"
+    );
+    let bot = json!({ "type": "Bot", "login": "bot[bot]" });
+    let srv = pr_with_a_failing_explorer(json!([{ "id": 77, "user": bot, "body": old }])).await;
+    model_answers(&srv, false, 500, json!({})).await;
+    let (_, comment) = ai_review(&srv).await;
+    let runs = read_ai_run_timestamps(&comment);
+    assert_eq!((runs.len(), runs[0]), (2, 1000), "{comment}");
+    let expected = format!(
+        "<!-- centinela-ai head=abc1234 -->\n<!-- centinela-ai-runs 1000,{} -->\n\
+         <!-- centinela-ai-costs {month}:0.250150 -->\n{review}",
+        runs[1]
+    );
+    assert_eq!(comment, expected);
 }

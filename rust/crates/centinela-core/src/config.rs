@@ -9,7 +9,16 @@ use std::sync::OnceLock;
 
 const DEFAULTS_RAW: &str = include_str!("../../../../src/defaults.json");
 
-pub const AI_PROVIDERS: &[&str] = &["auto", "anthropic", "openai", "gemini", "github-models"];
+pub const AI_PROVIDERS: &[&str] = &["auto", "anthropic", "openai", "gemini"];
+/// Still valid for the Node engine and the shared schema, but GitHub shut the service down.
+pub const RETIRED_AI_PROVIDER: &str = "github-models";
+
+pub fn retired_provider_message(setting: &str) -> String {
+    format!(
+        "{setting} no longer works because GitHub Models was retired; supported providers: {}",
+        AI_PROVIDERS.join(", ")
+    )
+}
 pub const SEVERITIES: &[&str] = &["blocking", "maintainer", "suggestion"];
 
 /// Always reviewed by a maintainer; a project config can add paths but never remove these.
@@ -473,6 +482,12 @@ pub fn resolve_config_with_warn(
         .get("provider")
         .filter(|v| !v.is_null())
         .map_or(Some("auto"), Value::as_str);
+    if provider == Some(RETIRED_AI_PROVIDER) {
+        return Err(format!(
+            "centinela: {}",
+            retired_provider_message("ai.provider \"github-models\"")
+        ));
+    }
     if !provider.is_some_and(|p| AI_PROVIDERS.contains(&p)) {
         return Err(format!(
             "centinela: ai.provider must be {}",

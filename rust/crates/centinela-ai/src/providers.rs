@@ -1,6 +1,7 @@
-//! Zero-SDK HTTP LLM adapters (`anthropic`, `anthropic-wif`, `openai`, `gemini`, `github-models`)
+//! Zero-SDK HTTP LLM adapters (`anthropic`, `anthropic-wif`, `openai`, `gemini`)
 //! with header-only auth, real Anthropic SSE streaming, explicit timeouts, and provider-safe schemas.
 
+use centinela_core::config::{RETIRED_AI_PROVIDER, retired_provider_message};
 use centinela_github::client::encode_uri_component;
 use centinela_github::oidc::{DEFAULT_ANTHROPIC_AUDIENCE, OidcEnv, actions_identity_token};
 use futures_util::StreamExt;
@@ -14,18 +15,26 @@ use thiserror::Error;
 
 pub const ANTHROPIC_API: &str = "https://api.anthropic.com/v1";
 pub const OPENAI_API: &str = "https://api.openai.com/v1";
-pub const GITHUB_MODELS_API: &str = "https://models.github.ai/inference";
 pub const GEMINI_API: &str = "https://generativelanguage.googleapis.com/v1beta";
 pub const REQUEST_TIMEOUT_SECS: u64 = 8 * 60;
 const OAUTH_BETA: &str = "oauth-2025-04-20";
 
-pub const AI_PROVIDERS: &[&str] = &["auto", "anthropic", "openai", "gemini", "github-models"];
+/// What OpenAI recommends reserving for a reasoning model, whose reasoning counts as output.
+const REASONING_MIN_OUTPUT_TOKENS: usize = 25_000;
+/// About what a model writes within `REQUEST_TIMEOUT_SECS`, since answers are not streamed.
+const REASONING_MAX_OUTPUT_TOKENS: usize = 32_000;
+/// Synthetic id prefix for Gemini tool calls that arrive without one.
+const GEMINI_CALL_PREFIX: &str = "gemini-call-";
+/// Content block holding a Responses turn's raw output items, replayed verbatim on the next call.
+const OPENAI_ITEMS: &str = "openai_items";
+
+pub use centinela_core::config::AI_PROVIDERS;
 
 #[derive(Debug, Error)]
 pub enum AiError {
     #[error("centinela: no AI provider credentials configured")]
     NotConfigured,
-    #[error("centinela: unsupported AI provider \"{0}\"")]
+    #[error("centinela: {0}")]
     UnsupportedProvider(String),
     #[error("{0}")]
     Api(String),
@@ -35,6 +44,19 @@ pub enum AiError {
     Decode(String),
     #[error("centinela: Anthropic stream error: {0}")]
     Stream(String),
+    /// The provider gave up on a call it still reports usage for.
+    #[error("{message}")]
+    Failed { message: String, usage: TokenUsage },
+}
+
+impl AiError {
+    /// What the failed call cost, when the provider said so.
+    pub fn usage(&self) -> Option<&TokenUsage> {
+        match self {
+            Self::Failed { usage, .. } => Some(usage),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -44,7 +66,6 @@ pub enum ProviderKind {
     Anthropic,
     OpenAi,
     Gemini,
-    GithubModels,
 }
 
 impl ProviderKind {
@@ -54,7 +75,6 @@ impl ProviderKind {
             Self::Anthropic => "anthropic",
             Self::OpenAi => "openai",
             Self::Gemini => "gemini",
-            Self::GithubModels => "github-models",
         }
     }
 
@@ -64,7 +84,6 @@ impl ProviderKind {
             "anthropic" => Some(Self::Anthropic),
             "openai" => Some(Self::OpenAi),
             "gemini" => Some(Self::Gemini),
-            "github-models" => Some(Self::GithubModels),
             _ => None,
         }
     }
@@ -101,8 +120,8 @@ pub fn provider_capabilities(provider: ProviderKind) -> ProviderCapabilities {
             supports_effort: false,
             supports_tools: true,
             cache_read_multiplier: 0.5,
-            default_model: "gpt-5",
-            default_fast_model: "gpt-4.1-mini",
+            default_model: "gpt-6.2-sol",
+            default_fast_model: "gpt-6-luna",
         },
         ProviderKind::Gemini => ProviderCapabilities {
             max_input_tokens: 180_000,
@@ -111,18 +130,8 @@ pub fn provider_capabilities(provider: ProviderKind) -> ProviderCapabilities {
             supports_effort: false,
             supports_tools: true,
             cache_read_multiplier: 0.25,
-            default_model: "gemini-2.5-pro",
-            default_fast_model: "gemini-2.5-flash",
-        },
-        ProviderKind::GithubModels => ProviderCapabilities {
-            max_input_tokens: 7_000,
-            max_output_tokens: Some(16_384),
-            supports_caching: false,
-            supports_effort: false,
-            supports_tools: false,
-            cache_read_multiplier: 0.5,
-            default_model: "openai/gpt-4.1-mini",
-            default_fast_model: "openai/gpt-4.1-mini",
+            default_model: "gemini-3.8-flash",
+            default_fast_model: "gemini-3.5-flash-lite",
         },
     }
 }
@@ -145,7 +154,6 @@ pub struct ProviderEnv {
     pub gemini_api_key: Option<String>,
     pub gemini_base_url: Option<String>,
     pub github_models_token: Option<String>,
-    pub github_models_base_url: Option<String>,
 }
 
 impl ProviderEnv {
@@ -168,7 +176,6 @@ impl ProviderEnv {
             gemini_api_key: get("GEMINI_API_KEY"),
             gemini_base_url: get("GEMINI_BASE_URL"),
             github_models_token: get("GITHUB_MODELS_TOKEN"),
-            github_models_base_url: get("GITHUB_MODELS_BASE_URL"),
         }
     }
 
@@ -250,11 +257,6 @@ pub fn resolve_provider(env: &ProviderEnv, config_provider: Option<&str>) -> Opt
                 .as_deref()
                 .is_some_and(|s| !s.is_empty())
                 .then_some(ProviderKind::Gemini),
-            "github-models" => env
-                .github_models_token
-                .as_deref()
-                .is_some_and(|s| !s.is_empty())
-                .then_some(ProviderKind::GithubModels),
             _ => None,
         };
     }
@@ -271,14 +273,29 @@ pub fn resolve_provider(env: &ProviderEnv, config_provider: Option<&str>) -> Opt
     if env.openai_api_key.as_deref().is_some_and(|s| !s.is_empty()) {
         return Some(ProviderKind::OpenAi);
     }
-    if env
-        .github_models_token
-        .as_deref()
-        .is_some_and(|s| !s.is_empty())
-    {
-        return Some(ProviderKind::GithubModels);
-    }
     None
+}
+
+/// Why the settings cannot work when they still rely on the retired `github-models` provider.
+pub fn retired_provider_setting(
+    env: &ProviderEnv,
+    config_provider: Option<&str>,
+) -> Option<String> {
+    let pinned = config_provider
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "auto");
+    if let Some(pin) = pinned {
+        return (pin == RETIRED_AI_PROVIDER)
+            .then(|| retired_provider_message("ai.provider \"github-models\""));
+    }
+    let from_env = env.centinela_ai_provider.as_deref().unwrap_or("").trim();
+    if from_env.eq_ignore_ascii_case(RETIRED_AI_PROVIDER) {
+        return Some(retired_provider_message("CENTINELA_AI_PROVIDER \"github-models\""));
+    }
+    let auto = from_env.is_empty() || from_env.eq_ignore_ascii_case("auto");
+    let has_token = env.github_models_token.as_deref().is_some_and(|s| !s.is_empty());
+    (auto && has_token && resolve_provider(env, None).is_none())
+        .then(|| retired_provider_message("GITHUB_MODELS_TOKEN as the only AI credential"))
 }
 
 pub fn ai_configured(env: &ProviderEnv, config_provider: Option<&str>) -> bool {
@@ -287,12 +304,49 @@ pub fn ai_configured(env: &ProviderEnv, config_provider: Option<&str>) -> bool {
 
 fn fast_tier_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?i)sonnet|haiku|mini|flash|nano|lite").expect("fast tier re"))
+    RE.get_or_init(|| Regex::new(r"(?i)sonnet|haiku|mini|flash|nano|lite|luna").expect("fast tier re"))
 }
 
-fn gh_model_re() -> &'static Regex {
+/// GPT-5.6 and later reason, take every `ai.effort` value and bill cache writes on their own.
+pub fn is_gpt_5_6_or_later(model: &str) -> bool {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^[^/\s]+/[^/\s]+$").expect("gh model re"))
+    let re = RE.get_or_init(|| Regex::new(r"(?i)gpt-(\d+)(?:\.(\d+))?").expect("gpt version re"));
+    re.captures(model).is_some_and(|caps| {
+        let part = |i| caps.get(i).and_then(|m| m.as_str().parse::<u32>().ok()).unwrap_or(0);
+        (part(1), part(2)) >= (5, 6)
+    })
+}
+
+/// The output limit a call that asks for `requested` tokens is sent with.
+pub fn output_token_limit(
+    provider: ProviderKind,
+    model: &str,
+    responses_api: bool,
+    requested: usize,
+) -> usize {
+    if responses_api && is_gpt_5_6_or_later(model) {
+        return requested.clamp(REASONING_MIN_OUTPUT_TOKENS, REASONING_MAX_OUTPUT_TOKENS);
+    }
+    provider_capabilities(provider)
+        .max_output_tokens
+        .map_or(requested, |cap| requested.min(cap))
+}
+
+/// OpenAI itself, regional hosts included; compatible servers may only offer chat completions.
+fn is_openai_url(base_url: &str) -> bool {
+    reqwest::Url::parse(base_url).is_ok_and(|url| {
+        url.scheme() == "https"
+            && url
+                .host_str()
+                .is_some_and(|h| h == "api.openai.com" || h.ends_with(".api.openai.com"))
+    })
+}
+
+/// No redirects: neither credentials nor the diff may reach another host.
+fn http_client() -> Result<reqwest::Client, reqwest::Error> {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
 }
 
 fn matches_provider_model(name: &str, provider: ProviderKind) -> bool {
@@ -300,7 +354,6 @@ fn matches_provider_model(name: &str, provider: ProviderKind) -> bool {
     match provider {
         ProviderKind::Anthropic | ProviderKind::AnthropicWif => lower.starts_with("claude-"),
         ProviderKind::Gemini => lower.starts_with("gemini-"),
-        ProviderKind::GithubModels => gh_model_re().is_match(name),
         ProviderKind::OpenAi => !lower.starts_with("claude-") && !lower.starts_with("gemini-"),
     }
 }
@@ -730,6 +783,160 @@ fn parse_anthropic_json_response(data: Value) -> ModelResponse {
     }
 }
 
+/// The id Gemini gave a call, which its response must carry back.
+fn gemini_call_id(id: Option<&Value>) -> Option<&str> {
+    id.and_then(Value::as_str)
+        .filter(|id| !id.starts_with(GEMINI_CALL_PREFIX))
+}
+
+fn block_type(block: &Value) -> &str {
+    block.get("type").and_then(Value::as_str).unwrap_or("")
+}
+
+/// Converts Anthropic-style messages to Responses API input items.
+fn responses_input(messages: &[Value]) -> Vec<Value> {
+    let mut input = Vec::new();
+    for msg in messages {
+        let role = msg.get("role").and_then(Value::as_str).unwrap_or("user");
+        let content = msg.get("content");
+        let blocks = content.and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
+        if let Some(items) = blocks
+            .iter()
+            .find(|b| block_type(b) == OPENAI_ITEMS)
+            .and_then(|b| b.get("items"))
+            .and_then(Value::as_array)
+        {
+            input.extend(items.iter().cloned());
+            continue;
+        }
+        let text = flatten_text(content);
+        if !text.is_empty() {
+            input.push(json!({ "role": role, "content": text }));
+        }
+        for block in blocks {
+            match block_type(block) {
+                "tool_use" => input.push(json!({
+                    "type": "function_call",
+                    "call_id": block.get("id").cloned().unwrap_or(Value::Null),
+                    "name": block.get("name").cloned().unwrap_or(Value::Null),
+                    "arguments": block.get("input").map_or_else(|| "{}".to_owned(), Value::to_string),
+                })),
+                "tool_result" => input.push(json!({
+                    "type": "function_call_output",
+                    "call_id": block.get("tool_use_id").cloned().unwrap_or(Value::Null),
+                    "output": block.get("content").map_or_else(String::new, |v| {
+                        v.as_str().map_or_else(|| v.to_string(), ToOwned::to_owned)
+                    }),
+                })),
+                _ => {}
+            }
+        }
+    }
+    input
+}
+
+fn responses_usage(data: &Value) -> TokenUsage {
+    let tokens = |path: &str| data.pointer(path).and_then(Value::as_u64).unwrap_or(0);
+    let cached = tokens("/usage/input_tokens_details/cached_tokens");
+    let written = tokens("/usage/input_tokens_details/cache_write_tokens");
+    TokenUsage {
+        // `input_tokens` counts cache reads and writes too.
+        input_tokens: tokens("/usage/input_tokens").saturating_sub(cached + written),
+        output_tokens: tokens("/usage/output_tokens"),
+        cache_read_input_tokens: cached,
+        cache_creation_input_tokens: written,
+    }
+}
+
+fn parse_openai_responses(data: &Value, requested_model: &str) -> Result<ModelResponse, AiError> {
+    let status = data.get("status").and_then(Value::as_str).unwrap_or("");
+    if !matches!(status, "completed" | "incomplete") {
+        let code = data.pointer("/error/code").and_then(Value::as_str).unwrap_or("no code");
+        let message = data.pointer("/error/message").and_then(Value::as_str).unwrap_or("no message");
+        return Err(AiError::Failed {
+            message: format!(
+                "centinela: openai response ended with status \"{status}\": {code}: {message}"
+            ),
+            usage: responses_usage(data),
+        });
+    }
+
+    let items = data
+        .get("output")
+        .and_then(Value::as_array)
+        .map_or(&[][..], Vec::as_slice);
+    let mut answer = String::new();
+    let mut commentary = String::new();
+    let mut tool_uses = Vec::new();
+    let mut refused = false;
+    for item in items {
+        match block_type(item) {
+            "message" => {
+                // Preambles before a tool call are not part of the answer.
+                let text = if item.get("phase").and_then(Value::as_str) == Some("commentary") {
+                    &mut commentary
+                } else {
+                    &mut answer
+                };
+                for part in item.get("content").and_then(Value::as_array).into_iter().flatten() {
+                    match block_type(part) {
+                        "output_text" => {
+                            text.push_str(part.get("text").and_then(Value::as_str).unwrap_or(""));
+                        }
+                        "refusal" => refused = true,
+                        _ => {}
+                    }
+                }
+            }
+            "function_call" => {
+                let args = item.get("arguments").and_then(Value::as_str).unwrap_or("{}");
+                tool_uses.push(json!({
+                    "type": "tool_use",
+                    "id": item.get("call_id").cloned().unwrap_or(Value::Null),
+                    "name": item.get("name").cloned().unwrap_or(Value::Null),
+                    "input": serde_json::from_str::<Value>(args).unwrap_or_else(|_| json!({})),
+                }));
+            }
+            _ => {}
+        }
+    }
+
+    let incomplete = data
+        .pointer("/incomplete_details/reason")
+        .and_then(Value::as_str);
+    let stop_reason = if refused || incomplete == Some("content_filter") {
+        "refusal"
+    } else if status == "incomplete" {
+        "max_tokens"
+    } else if !tool_uses.is_empty() {
+        "tool_use"
+    } else {
+        "end_turn"
+    };
+
+    let text = if answer.is_empty() { commentary } else { answer };
+    let mut content = Vec::new();
+    if !text.is_empty() {
+        content.push(json!({ "type": "text", "text": text }));
+    }
+    if !tool_uses.is_empty() {
+        content.extend(tool_uses);
+        // Reasoning models need their reasoning items back together with the tool results.
+        content.push(json!({ "type": OPENAI_ITEMS, "items": items }));
+    }
+
+    Ok(ModelResponse {
+        model: data
+            .get("model")
+            .and_then(Value::as_str)
+            .unwrap_or(requested_model)
+            .to_owned(),
+        stop_reason: stop_reason.to_owned(),
+        content,
+        usage: responses_usage(data),
+    })
+}
+
 #[derive(Debug, Clone)]
 pub enum ModelAuth {
     ApiKey(String),
@@ -808,19 +1015,32 @@ pub struct ModelClient {
     base_url: String,
     auth: ModelAuth,
     http: reqwest::Client,
+    timeout: Duration,
+    responses_api: bool,
 }
 
 impl ModelClient {
     pub fn new(provider: ProviderKind, base_url: impl Into<String>, auth: ModelAuth) -> Self {
-        let http = reqwest::Client::builder()
-            .build()
-            .expect("ai reqwest client");
+        let base_url = base_url.into().trim_end_matches('/').to_owned();
         Self {
             provider,
-            base_url: base_url.into().trim_end_matches('/').to_owned(),
+            responses_api: provider == ProviderKind::OpenAi && is_openai_url(&base_url),
+            base_url,
             auth,
-            http,
+            http: http_client().expect("ai reqwest client"),
+            timeout: Duration::from_secs(REQUEST_TIMEOUT_SECS),
         }
+    }
+
+    /// Overrides the API chosen from the base URL.
+    pub fn with_responses_api(mut self, on: bool) -> Self {
+        self.responses_api = on;
+        self
+    }
+
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
     }
 
     /// Instantiates a provider client from environment variables and config pin.
@@ -829,6 +1049,9 @@ impl ModelClient {
         env: &ProviderEnv,
         config_provider: Option<&str>,
     ) -> Result<Self, AiError> {
+        if let Some(message) = retired_provider_setting(env, config_provider) {
+            return Err(AiError::UnsupportedProvider(message));
+        }
         let provider = resolve_provider(env, config_provider).ok_or(AiError::NotConfigured)?;
         match provider {
             ProviderKind::Anthropic => Ok(Self::new(
@@ -837,11 +1060,7 @@ impl ModelClient {
                 ModelAuth::ApiKey(env.anthropic_api_key.clone().unwrap_or_default()),
             )),
             ProviderKind::AnthropicWif => {
-                // No redirects: neither the JWT nor the access token may reach another host.
-                let http = reqwest::Client::builder()
-                    .redirect(reqwest::redirect::Policy::none())
-                    .build()
-                    .map_err(|e| AiError::Transport(e.to_string()))?;
+                let http = http_client().map_err(|e| AiError::Transport(e.to_string()))?;
                 let jwt = if let Some(path) = env
                     .anthropic_identity_token_file
                     .as_deref()
@@ -878,6 +1097,8 @@ impl ModelClient {
                     base_url: format!("{root}/v1"),
                     auth: ModelAuth::AnthropicWif { access_token },
                     http,
+                    timeout: Duration::from_secs(REQUEST_TIMEOUT_SECS),
+                    responses_api: false,
                 })
             }
             ProviderKind::OpenAi => Ok(Self::new(
@@ -889,13 +1110,6 @@ impl ModelClient {
                 ProviderKind::Gemini,
                 env.gemini_base_url.as_deref().unwrap_or(GEMINI_API),
                 ModelAuth::ApiKey(env.gemini_api_key.clone().unwrap_or_default()),
-            )),
-            ProviderKind::GithubModels => Ok(Self::new(
-                ProviderKind::GithubModels,
-                env.github_models_base_url
-                    .as_deref()
-                    .unwrap_or(GITHUB_MODELS_API),
-                ModelAuth::ApiKey(env.github_models_token.clone().unwrap_or_default()),
             )),
         }
     }
@@ -913,7 +1127,7 @@ impl ModelClient {
             ProviderKind::Anthropic | ProviderKind::AnthropicWif => {
                 self.anthropic_request(req, false).await
             }
-            ProviderKind::OpenAi | ProviderKind::GithubModels => self.openai_request(req).await,
+            ProviderKind::OpenAi => self.openai_request(req).await,
             ProviderKind::Gemini => self.gemini_request(req).await,
         }
     }
@@ -923,7 +1137,7 @@ impl ModelClient {
             ProviderKind::Anthropic | ProviderKind::AnthropicWif => {
                 self.anthropic_request(req, true).await
             }
-            ProviderKind::OpenAi | ProviderKind::GithubModels => self.openai_request(req).await,
+            ProviderKind::OpenAi => self.openai_request(req).await,
             ProviderKind::Gemini => self.gemini_request(req).await,
         }
     }
@@ -978,7 +1192,7 @@ impl ModelClient {
             .post(format!("{}{}", self.base_url, endpoint))
             .header("anthropic-version", "2023-06-01")
             .header("content-type", "application/json")
-            .timeout(Duration::from_secs(REQUEST_TIMEOUT_SECS));
+            .timeout(self.timeout);
 
         let mut betas = betas.to_vec();
         match &self.auth {
@@ -1056,10 +1270,103 @@ impl ModelClient {
         }
     }
 
+    pub fn uses_responses_api(&self) -> bool {
+        self.responses_api
+    }
+
     async fn openai_request(&self, req: &ModelRequest) -> Result<ModelResponse, AiError> {
+        if self.responses_api {
+            self.openai_responses_request(req).await
+        } else {
+            self.openai_chat_request(req).await
+        }
+    }
+
+    async fn openai_post(&self, path: &str, body: Map<String, Value>) -> Result<Value, AiError> {
+        let key = match &self.auth {
+            ModelAuth::ApiKey(k) => k.as_str(),
+            ModelAuth::AnthropicWif { access_token } => access_token.as_str(),
+        };
+        let resp = self
+            .http
+            .post(format!("{}/{path}", self.base_url))
+            .header("authorization", format!("Bearer {key}"))
+            .header("content-type", "application/json")
+            .json(&Value::Object(body))
+            .timeout(self.timeout)
+            .send()
+            .await
+            .map_err(|e| AiError::Transport(e.to_string()))?;
+        let status = resp.status().as_u16();
+        if !(200..300).contains(&status) {
+            let text = resp.text().await.unwrap_or_default();
+            return Err(AiError::Api(format!(
+                "centinela: {} API failed with {status}: {text}",
+                self.provider.as_str()
+            )));
+        }
+        resp.json()
+            .await
+            .map_err(|e| AiError::Decode(e.to_string()))
+    }
+
+    async fn openai_responses_request(
+        &self,
+        req: &ModelRequest,
+    ) -> Result<ModelResponse, AiError> {
+        let model = resolve_model_for_provider(Some(&req.model), Some(self.provider), None);
+        let max_out = output_token_limit(self.provider, &model, true, req.max_tokens);
+        let mut body = Map::new();
+        body.insert("model".to_owned(), Value::String(model.clone()));
+        body.insert("store".to_owned(), Value::Bool(false));
+        if let Some(effort) = &req.effort
+            && is_gpt_5_6_or_later(&model)
+        {
+            body.insert("reasoning".to_owned(), json!({ "effort": effort }));
+        }
+        let instructions = flatten_text(req.system.as_ref());
+        if !instructions.is_empty() {
+            body.insert("instructions".to_owned(), Value::String(instructions));
+        }
+        body.insert("input".to_owned(), Value::Array(responses_input(&req.messages)));
+        body.insert("max_output_tokens".to_owned(), json!(max_out));
+        if !req.tools.is_empty() {
+            let tools: Vec<Value> = req
+                .tools
+                .iter()
+                .map(|t| {
+                    json!({
+                        "type": "function",
+                        "name": t.get("name").cloned().unwrap_or(Value::Null),
+                        "description": t.get("description").cloned().unwrap_or(Value::Null),
+                        "parameters": t.get("input_schema").cloned().unwrap_or_else(|| json!({})),
+                        // Responses defaults to strict, which rejects optional parameters.
+                        "strict": false,
+                    })
+                })
+                .collect();
+            body.insert("tools".to_owned(), Value::Array(tools));
+        }
+        if let Some(schema) = &req.output_schema {
+            body.insert(
+                "text".to_owned(),
+                json!({
+                    "format": {
+                        "type": "json_schema",
+                        "name": "centinela_output",
+                        "strict": true,
+                        "schema": sanitize_openai_strict_schema(schema),
+                    }
+                }),
+            );
+        }
+        let data = self.openai_post("responses", body).await?;
+        parse_openai_responses(&data, &model)
+    }
+
+    async fn openai_chat_request(&self, req: &ModelRequest) -> Result<ModelResponse, AiError> {
         let caps = self.capabilities();
         let model = resolve_model_for_provider(Some(&req.model), Some(self.provider), None);
-        let endpoint = format!("{}/chat/completions", self.base_url);
 
         let mut msgs = Vec::new();
         let sys_text = flatten_text(req.system.as_ref());
@@ -1160,6 +1467,10 @@ impl ModelClient {
                 })
                 .collect();
             body.insert("tools".to_owned(), Value::Array(tools));
+            // Over chat completions this model rejects tools at any other effort.
+            if model.starts_with("gpt-6-luna") {
+                body.insert("reasoning_effort".to_owned(), json!("none"));
+            }
         }
         if let Some(schema) = &req.output_schema {
             body.insert(
@@ -1175,32 +1486,7 @@ impl ModelClient {
             );
         }
 
-        let key = match &self.auth {
-            ModelAuth::ApiKey(k) => k.as_str(),
-            ModelAuth::AnthropicWif { access_token } => access_token.as_str(),
-        };
-        let resp = self
-            .http
-            .post(&endpoint)
-            .header("authorization", format!("Bearer {key}"))
-            .header("content-type", "application/json")
-            .json(&Value::Object(body))
-            .timeout(Duration::from_secs(REQUEST_TIMEOUT_SECS))
-            .send()
-            .await
-            .map_err(|e| AiError::Transport(e.to_string()))?;
-        let status = resp.status().as_u16();
-        if !(200..300).contains(&status) {
-            let text = resp.text().await.unwrap_or_default();
-            return Err(AiError::Api(format!(
-                "centinela: {} API failed with {status}: {text}",
-                self.provider.as_str()
-            )));
-        }
-        let data: Value = resp
-            .json()
-            .await
-            .map_err(|e| AiError::Decode(e.to_string()))?;
+        let data = self.openai_post("chat/completions", body).await?;
         let choice = data.pointer("/choices/0");
         let message = choice.and_then(|c| c.get("message"));
         let mut content = Vec::new();
@@ -1255,6 +1541,10 @@ impl ModelClient {
             .pointer("/usage/prompt_tokens_details/cached_tokens")
             .and_then(Value::as_u64)
             .unwrap_or(0);
+        let written_tokens = data
+            .pointer("/usage/prompt_tokens_details/cache_write_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
         let completion_tokens = data
             .pointer("/usage/completion_tokens")
             .and_then(Value::as_u64)
@@ -1269,10 +1559,10 @@ impl ModelClient {
             stop_reason: stop_reason.to_owned(),
             content,
             usage: TokenUsage {
-                input_tokens: prompt_tokens.saturating_sub(cached_tokens),
+                input_tokens: prompt_tokens.saturating_sub(cached_tokens + written_tokens),
                 output_tokens: completion_tokens,
                 cache_read_input_tokens: cached_tokens,
-                cache_creation_input_tokens: 0,
+                cache_creation_input_tokens: written_tokens,
             },
         })
     }
@@ -1322,14 +1612,15 @@ impl ModelClient {
                     {
                         tool_names.insert(id.to_owned(), name.clone());
                     }
+                    let mut call = json!({
+                        "name": name,
+                        "args": block.get("input").cloned().unwrap_or_else(|| json!({})),
+                    });
+                    if let Some(id) = gemini_call_id(block.get("id")) {
+                        call["id"] = json!(id);
+                    }
                     let mut part = Map::new();
-                    part.insert(
-                        "functionCall".to_owned(),
-                        json!({
-                            "name": name,
-                            "args": block.get("input").cloned().unwrap_or_else(|| json!({})),
-                        }),
-                    );
+                    part.insert("functionCall".to_owned(), call);
                     if let Some(sig) = block.get("thoughtSignature") {
                         part.insert("thoughtSignature".to_owned(), sig.clone());
                     }
@@ -1351,12 +1642,11 @@ impl ModelClient {
                             .map(ToOwned::to_owned)
                             .unwrap_or_else(|| v.to_string())
                     });
-                    parts.push(json!({
-                        "functionResponse": {
-                            "name": name,
-                            "response": { "output": output },
-                        }
-                    }));
+                    let mut response = json!({ "name": name, "response": { "output": output } });
+                    if let Some(id) = gemini_call_id(block.get("tool_use_id")) {
+                        response["id"] = json!(id);
+                    }
+                    parts.push(json!({ "functionResponse": response }));
                 }
             }
             if !parts.is_empty() {
@@ -1417,7 +1707,7 @@ impl ModelClient {
             .header("x-goog-api-key", key)
             .header("content-type", "application/json")
             .json(&Value::Object(body))
-            .timeout(Duration::from_secs(REQUEST_TIMEOUT_SECS))
+            .timeout(self.timeout)
             .send()
             .await
             .map_err(|e| AiError::Transport(e.to_string()))?;
@@ -1450,10 +1740,12 @@ impl ModelClient {
                     tool_idx += 1;
                     let mut block = Map::new();
                     block.insert("type".to_owned(), Value::String("tool_use".to_owned()));
-                    block.insert(
-                        "id".to_owned(),
-                        Value::String(format!("gemini-call-{tool_idx}")),
-                    );
+                    let id = fc
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map_or_else(|| format!("{GEMINI_CALL_PREFIX}{tool_idx}"), ToOwned::to_owned);
+                    block.insert("id".to_owned(), Value::String(id));
                     block.insert(
                         "name".to_owned(),
                         fc.get("name").cloned().unwrap_or(Value::Null),

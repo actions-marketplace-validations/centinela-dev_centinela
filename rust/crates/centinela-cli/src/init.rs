@@ -1,5 +1,6 @@
 //! Native `centinela init` onboarding CLI matching `src/cli-init.mjs`.
 
+use centinela_core::config::{RETIRED_AI_PROVIDER, retired_provider_message};
 use crate::args::parse_args;
 use crate::doctor::EVENT_POLICY_DOCS;
 use centinela_core::config::resolve_config;
@@ -14,7 +15,7 @@ use std::sync::OnceLock;
 pub const SCHEMA_URL: &str =
     "https://raw.githubusercontent.com/centinela-dev/centinela/v1/schema/centinela.schema.json";
 
-const INIT_USAGE: &str = "Usage:\n  centinela init [--dir .] [--mode external|team|all] [--provider auto|anthropic|openai|gemini|github-models|wif|none]\n                 [--formality usted|tu] [--output auto|en|es] [--maintainer <login>]\n                 [--shared <owner/repo@ref>] [--extends <owner/repo/path.json@ref>] [--schedule] [--write]";
+const INIT_USAGE: &str = "Usage:\n  centinela init [--dir .] [--mode external|team|all] [--provider auto|anthropic|openai|gemini|wif|none]\n                 [--formality usted|tu] [--output auto|en|es] [--maintainer <login>]\n                 [--shared <owner/repo@ref>] [--extends <owner/repo/path.json@ref>] [--schedule] [--write]";
 
 pub fn event_policy_warning() -> String {
     format!(
@@ -107,7 +108,7 @@ pub fn suggest_custom_rules_from_markdown(markdown: &str) -> Vec<Value> {
     rules
 }
 
-fn build_workflow(mode: &str, provider: &str, schedule: bool) -> String {
+fn build_workflow(mode: &str, schedule: bool) -> String {
     let pr_event = if mode == "team" {
         "pull_request"
     } else {
@@ -128,17 +129,6 @@ fn build_workflow(mode: &str, provider: &str, schedule: bool) -> String {
     let trigger_block = format!(
         "name: Centinela\n{policy_comment}\non:\n  {pr_event}:\n    types: [opened, reopened, synchronize, edited, ready_for_review, labeled, unlabeled]\n  issues:\n    types: [opened, reopened, edited, labeled, unlabeled]\n  issue_comment:\n    types: [created]\n  pull_request_review_comment:\n    types: [created]\n  pull_request_review:\n    types: [submitted]\n{schedule_block}  workflow_dispatch:\n\npermissions: {{}}"
     );
-
-    if provider == "github-models" {
-        let pr_condition = if mode == "team" {
-            "(github.event_name == 'pull_request' &&\n      github.event.pull_request.head.repo.full_name == github.repository)"
-        } else {
-            "github.event_name == 'pull_request_target'"
-        };
-        return format!(
-            "{trigger_block}\n\njobs:\n  centinela:\n    if: >-\n      github.event_name == 'schedule' ||\n      github.event_name == 'workflow_dispatch' ||\n      (github.event_name == 'issue_comment' &&\n      github.event.comment.user.type != 'Bot' &&\n      (startsWith(github.event.comment.body, '/centinela') ||\n      contains(github.event.comment.body, '@centinela'))) ||\n      (github.event_name == 'pull_request_review_comment' &&\n      github.event.comment.user.type != 'Bot') ||\n      (github.event_name == 'pull_request_review' &&\n      github.event.review.state == 'approved' &&\n      github.event.review.user.type != 'Bot') ||\n      (({pr_condition} ||\n      github.event_name == 'issues') &&\n      ((github.event.action != 'labeled' && github.event.action != 'unlabeled') ||\n      contains(fromJSON('[\"triage\", \"triage: approved\", \"bug\"]'), github.event.label.name) ||\n      (github.event.action == 'labeled' &&\n      contains(fromJSON('[\"centinela: ai-review\", \"centinela: triage\", \"centinela: learn\"]'), github.event.label.name))))\n    concurrency:\n      group: centinela-${{{{ github.event.pull_request.number || github.event.issue.number }}}}\n      cancel-in-progress: \"${{{{ github.event_name != 'issue_comment' && github.event_name != 'pull_request_review_comment' && !contains(fromJSON('[\\\"centinela: ai-review\\\", \\\"centinela: triage\\\", \\\"centinela: learn\\\"]'), github.event.label.name) }}}}\"\n    runs-on: ubuntu-latest\n    timeout-minutes: 12\n    permissions:\n      contents: write\n      issues: write\n      pull-requests: write\n      statuses: write\n      checks: read\n      id-token: write\n      models: read\n    steps:\n      - uses: centinela-dev/centinela@v1\n        with:\n          cloud-url: ${{{{ vars.CENTINELA_CLOUD_URL }}}}\n          ai-provider: github-models\n          github-models-token: ${{{{ secrets.GITHUB_TOKEN }}}}\n"
-        );
-    }
 
     format!(
         "{trigger_block}\n\njobs:\n  centinela:\n    permissions:\n      contents: write\n      issues: write\n      pull-requests: write\n      statuses: write\n      checks: read\n      id-token: write\n    uses: centinela-dev/centinela/.github/workflows/reusable-centinela.yml@v1\n    secrets:\n      CENTINELA_APP_PRIVATE_KEY: ${{{{ secrets.CENTINELA_APP_PRIVATE_KEY }}}}\n      ANTHROPIC_API_KEY: ${{{{ secrets.ANTHROPIC_API_KEY }}}}\n      OPENAI_API_KEY: ${{{{ secrets.OPENAI_API_KEY }}}}\n      GEMINI_API_KEY: ${{{{ secrets.GEMINI_API_KEY }}}}\n"
@@ -171,12 +161,18 @@ pub fn scaffold_for_repo(opts: &InitOptions) -> Result<InitPlan, String> {
             opts.mode
         ));
     }
+    if opts.provider == RETIRED_AI_PROVIDER {
+        return Err(format!(
+            "centinela init: {}, wif, none",
+            retired_provider_message("--provider \"github-models\"")
+        ));
+    }
     if !matches!(
         opts.provider.as_str(),
-        "auto" | "anthropic" | "openai" | "gemini" | "github-models" | "wif" | "none"
+        "auto" | "anthropic" | "openai" | "gemini" | "wif" | "none"
     ) {
         return Err(format!(
-            r#"centinela init: invalid --provider "{}" (expected auto, anthropic, openai, gemini, github-models, wif, or none)"#,
+            r#"centinela init: invalid --provider "{}" (expected auto, anthropic, openai, gemini, wif, or none)"#,
             opts.provider
         ));
     }
@@ -295,7 +291,7 @@ pub fn scaffold_for_repo(opts: &InitOptions) -> Result<InitPlan, String> {
         format!("centinela init: {stripped}")
     })?;
 
-    let workflow = build_workflow(&opts.mode, &opts.provider, opts.schedule);
+    let workflow = build_workflow(&opts.mode, opts.schedule);
     Ok(InitPlan {
         packs,
         config,

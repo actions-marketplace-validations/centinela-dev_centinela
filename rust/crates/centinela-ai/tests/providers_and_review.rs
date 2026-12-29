@@ -226,7 +226,7 @@ async fn multi_provider_http_adapters_use_header_auth_sse_and_strict_schemas() {
     // counts thoughtsTokenCount in output, passes thoughtSignature on tool calls.
     let gem_srv = MockServer::start().await;
     Mock::given(method("POST"))
-        .and(path("/models/gemini-2.5-flash:generateContent"))
+        .and(path("/models/gemini-3.5-flash-lite:generateContent"))
         .and(header("x-goog-api-key", "gem-secret"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "candidates": [{
@@ -286,7 +286,7 @@ async fn multi_provider_http_adapters_use_header_auth_sse_and_strict_schemas() {
     assert!(resolve_provider(&bad_env, None).is_none());
     assert_eq!(
         resolve_model_for_provider(Some("claude-opus-5-5"), Some(ProviderKind::Gemini), None),
-        "gemini-2.5-pro"
+        "gemini-3.8-flash"
     );
 }
 
@@ -409,9 +409,7 @@ async fn explorer_verifier_budgets_and_ai_comment_render_contracts() {
     });
     assert!(prompt.user.contains("[redacted-tag]"));
 
-    let explored = explore_context(&ai, &prompt, &gh, &pr, &[], &cfg, "deep")
-        .await
-        .unwrap();
+    let explored = explore_context(&ai, &prompt, &gh, &pr, &[], &cfg, "deep").await;
     assert_eq!(explored.steps, 1);
     assert_eq!(explored.usages.len(), 2);
     assert!(explored.context.contains("src/auth.ts:1"));
@@ -487,6 +485,7 @@ async fn explorer_verifier_budgets_and_ai_comment_render_contracts() {
         prompt_tokens: 10_000,
         config: &cap_cfg,
         provider: Some(ProviderKind::Anthropic),
+        responses_api: false,
         tier: "deep",
         agentic: true,
         max_input_tokens: 180_000,

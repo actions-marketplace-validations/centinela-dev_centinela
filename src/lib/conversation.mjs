@@ -1,3 +1,4 @@
+import { escapeProse } from './core.mjs';
 import { resolveReviewLanguage } from './ai.mjs';
 import { resolveModelForProvider } from './providers.mjs';
 
@@ -107,12 +108,7 @@ export async function answerThread({
 }
 
 export function renderThreadReply({ result, parentFp }) {
-  const clean = String(result.reply ?? '')
-    .slice(0, 1200)
-    .replace(/@(?=\w)/g, '@\u200b')
-    .replace(/!\[/g, '[')
-    .replace(/</g, '&lt;')
-    .trim();
+  const clean = escapeProse(result.reply, 1200);
   const meta = [
     `outcome=${result.outcome}`,
     ...(parentFp ? [`fp=${parentFp}`] : []),
@@ -383,12 +379,7 @@ async function verifyThreadBatch({
   for (const t of threads) {
     const decision = byId.get(t.id);
     if (decision?.status === 'addressed') {
-      const reason = String(decision.reason ?? '')
-        .slice(0, 200)
-        .replace(/@(?=\w)/g, '@\u200b')
-        .replace(/!\[/g, '[')
-        .replace(/</g, '&lt;')
-        .trim();
+      const reason = escapeProse(decision.reason, 200);
       resolved.push({ ...t, reason });
     } else {
       stillOpen.push(t);

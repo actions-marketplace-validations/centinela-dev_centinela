@@ -3,7 +3,7 @@
 use crate::providers::{AiError, ModelClient, ModelRequest, TokenUsage, resolve_model_for_provider};
 use crate::review::{RuleDoc, resolve_review_language};
 use centinela_core::hash::sha256_hex;
-use centinela_core::learnings::escape_prose;
+use centinela_core::learnings::{escape_prose, inline_code};
 use centinela_github::client::GitHubClient;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -689,14 +689,15 @@ pub fn render_issue_ai_comment(
         });
         out.push(String::new());
         out.push(escape_prose(&result.contribution_brief, 1200));
-        if !result.relevant_files.is_empty() {
-            let files = result
-                .relevant_files
-                .iter()
-                .take(6)
-                .map(|f| format!("`{}`", f.replace('`', "'")))
-                .collect::<Vec<_>>()
-                .join(", ");
+        let files = result
+            .relevant_files
+            .iter()
+            .take(6)
+            .map(|f| inline_code(f, usize::MAX))
+            .filter(|f| !f.is_empty())
+            .collect::<Vec<_>>()
+            .join(", ");
+        if !files.is_empty() {
             out.push(String::new());
             out.push(if es {
                 format!("Archivos clave: {files}")

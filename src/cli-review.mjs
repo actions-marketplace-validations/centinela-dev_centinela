@@ -528,6 +528,7 @@ export async function reviewLocalRepo({
           rules: projectRules,
           config: effective,
         });
+        if (audit.unusable) warn(`verifier answer was ${audit.unusable}, keeping every finding`);
         verified = audit.findings;
       }
       aiFindings = verified.map(f => ({ ...f, source: 'ai' }));

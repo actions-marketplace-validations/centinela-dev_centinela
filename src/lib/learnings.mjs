@@ -1,4 +1,12 @@
-import { escapeGlob, highestSeverity, matcher, regexRisk, sha256 } from './core.mjs';
+import {
+  escapeGlob,
+  highestSeverity,
+  inlineCode,
+  matcher,
+  regexRisk,
+  sanitizeProse,
+  sha256,
+} from './core.mjs';
 import { parseRemoteRef } from './config.mjs';
 
 export const EMPTY_LEARNINGS = {
@@ -385,24 +393,6 @@ const IGNORED_REGRESSION_PATHS = matcher([
 const prNumberFromUrl = url => Number(String(url ?? '').match(/\/pulls\/(\d+)/)?.[1]) || 0;
 const byteLength = text => UTF8.encode(String(text ?? '')).length;
 
-/** Neutralizes mentions, images and raw HTML in rendered Markdown prose outside code spans. */
-function sanitizeProse(text = '', max = 400) {
-  return String(text ?? '')
-    .slice(0, max)
-    .replace(/\s*\n\s*/g, ' ')
-    .split(/(`[^`]*`)/)
-    .map(part =>
-      part.startsWith('`') && part.endsWith('`') && part.length > 1
-        ? part
-        : part
-            .replace(/@(?=\w)/g, '@\u200b')
-            .replace(/!\[/g, '[')
-            .replace(/</g, '&lt;')
-    )
-    .join('')
-    .trim();
-}
-
 const PROMPT_XML_TAGS =
   /<\s*\/?\s*(?:existing_learnings|existing_ast_grep|existing_path_instructions|maintainer_comments|regression|regressed_pr|revert_or_hotfix_pr|pr_body|diff)\b[^>]*>/gi;
 
@@ -412,17 +402,6 @@ function sanitizeXmlText(value = '', max = 8_000) {
     .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, '')
     .replace(PROMPT_XML_TAGS, '[redacted-tag]')
     .slice(0, max);
-}
-
-/** Wraps text in an inline code span whose fence is longer than any backtick run inside it. */
-function inlineCode(text = '', max = 200) {
-  const clean = String(text ?? '')
-    .replace(/[\x00-\x1f\x7f]/g, ' ')
-    .slice(0, max)
-    .trim();
-  const fence = '`'.repeat(Math.max(0, ...[...clean.matchAll(/`+/g)].map(m => m[0].length)) + 1);
-  const pad = clean.startsWith('`') || clean.endsWith('`') ? ' ' : '';
-  return `${fence}${pad}${clean}${pad}${fence}`;
 }
 
 function safeJsonFence(value) {
@@ -1077,6 +1056,12 @@ export async function distillSignalsWithAi({
   const usage = {
     input: response.usage?.input_tokens ?? 0,
     output: response.usage?.output_tokens ?? 0,
+    ...(response.usage?.cache_read_input_tokens
+      ? { cacheRead: response.usage.cache_read_input_tokens }
+      : {}),
+    ...(response.usage?.cache_creation_input_tokens
+      ? { cacheWrite: response.usage.cache_creation_input_tokens }
+      : {}),
   };
   const text = (response.content?.find(b => b.type === 'text')?.text ?? '')
     .trim()
@@ -1352,6 +1337,12 @@ export async function distillRegressionsWithAi({
   const usage = {
     input: response.usage?.input_tokens ?? 0,
     output: response.usage?.output_tokens ?? 0,
+    ...(response.usage?.cache_read_input_tokens
+      ? { cacheRead: response.usage.cache_read_input_tokens }
+      : {}),
+    ...(response.usage?.cache_creation_input_tokens
+      ? { cacheWrite: response.usage.cache_creation_input_tokens }
+      : {}),
   };
   const text = (response.content?.find(b => b.type === 'text')?.text ?? '')
     .trim()

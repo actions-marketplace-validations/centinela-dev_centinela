@@ -1,0 +1,333 @@
+name: Centinela AI Code Review
+description: Zero-checkout PR & issue reviewer with deterministic checks and $0/seat BYOK AI (Anthropic, OpenAI, Gemini).
+author: centinela-dev
+branding:
+  icon: shield
+  color: orange
+
+# Native Rust v2 composite action template (fail-closed SHA-256 binary verification).
+# To release it:
+#   1. Bump the versions, copy this file to action.yml and run release.yml by hand without publishing.
+#   2. Take SHA256SUMS.txt from that run's bundle, then pin and commit:
+#      node scripts/pin-action-checksums.mjs --checksums SHA256SUMS.txt --action action.yml
+#   3. Tag that commit. The binaries are uploaded only if the tag builds the same digests. A release
+#      created by hand is public before that check, and the Action cannot install until it passes.
+inputs:
+  app-client-id:
+    description: Client ID of the GitHub App that posts as Centinela. Leave empty to post as github-actions.
+    required: false
+    default: ''
+  app-private-key:
+    description: Private key of that GitHub App.
+    required: false
+    default: ''
+  github-token:
+    description: Token used when no GitHub App is configured.
+    required: false
+    default: ${{ github.token }}
+  typos:
+    description: Check added lines for typos with crate-ci/typos.
+    required: false
+    default: 'true'
+  ast-grep:
+    description: Install ast-grep (0.51.3, SHA256-verified) to evaluate optional rules.astGrep structural rules.
+    required: false
+    default: 'false'
+  shared-memory-repo:
+    description: Optional repo name (same owner) holding shared Centinela config/learnings (e.g. centinela-memory).
+    required: false
+    default: ''
+  allow-learning-prs:
+    description: Grant contents write so lifecycle/learn runs can open learning PRs.
+    required: false
+    default: 'false'
+  anthropic-federation-rule-id:
+    description: Federation rule for the Claude API (workload identity). Enables /centinela review; the job needs id-token write.
+    required: false
+    default: ''
+  anthropic-organization-id:
+    description: Anthropic organization ID for the federation rule.
+    required: false
+    default: ''
+  anthropic-service-account-id:
+    description: Service account the federation rule maps to.
+    required: false
+    default: ''
+  anthropic-workspace-id:
+    description: Workspace the AI review bills to.
+    required: false
+    default: ''
+  run-events-file:
+    description: Optional path where each published run is appended as one JSON line of metadata (no code, prose or logins).
+    required: false
+    default: ''
+  cloud-url:
+    description: Optional Centinela Cloud URL that receives each published run's metadata (no code, prose or logins). The job's identity token, sent with it, names the repository, branch and actor. Needs id-token write permission.
+    required: false
+    default: ''
+  ai-provider:
+    description: AI provider override (auto, anthropic, openai, gemini). github-models is retired in v2 and turns AI off.
+    required: false
+    default: ''
+  anthropic-api-key:
+    description: Anthropic API key (zero-SDK BYOK alternative to Workload Identity Federation).
+    required: false
+    default: ''
+  openai-api-key:
+    description: OpenAI or OpenAI-compatible (OpenRouter, Ollama) API key.
+    required: false
+    default: ''
+  openai-base-url:
+    description: Optional base URL for OpenAI-compatible endpoints (e.g. https://openrouter.ai/api/v1).
+    required: false
+    default: ''
+  gemini-api-key:
+    description: Google Gemini API key (sent strictly via x-goog-api-key header).
+    required: false
+    default: ''
+  github-models-token:
+    description: Retired in v2, which has no GitHub Models support. As the only AI credential it leaves AI off with a warning; remove it.
+    required: false
+    default: ''
+
+runs:
+  using: composite
+  steps:
+    - name: Install Centinela
+      id: centinela
+      shell: bash
+      env:
+        CENTINELA_RELEASE_VERSION: UNPINNED # pin:release-version
+        CENTINELA_SHA256_X86_64_UNKNOWN_LINUX_MUSL: UNPINNED # pin:sha256:x86_64-unknown-linux-musl
+        CENTINELA_SHA256_AARCH64_UNKNOWN_LINUX_MUSL: UNPINNED # pin:sha256:aarch64-unknown-linux-musl
+        CENTINELA_SHA256_AARCH64_APPLE_DARWIN: UNPINNED # pin:sha256:aarch64-apple-darwin
+        CENTINELA_SHA256_X86_64_APPLE_DARWIN: UNPINNED # pin:sha256:x86_64-apple-darwin
+        CENTINELA_SHA256_X86_64_PC_WINDOWS_MSVC: UNPINNED # pin:sha256:x86_64-pc-windows-msvc
+      run: |
+        set -euo pipefail
+        if [[ ! "$CENTINELA_RELEASE_VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+          echo "::error::Centinela release version is not pinned (got: $CENTINELA_RELEASE_VERSION)."
+          exit 1
+        fi
+        os="$(uname -s)"
+        arch="$(uname -m)"
+        case "${os}/${arch}" in
+          Linux/x86_64)
+            target="x86_64-unknown-linux-musl"
+            ext="tar.gz"
+            bin="centinela"
+            expected="$CENTINELA_SHA256_X86_64_UNKNOWN_LINUX_MUSL"
+            ;;
+          Linux/aarch64|Linux/arm64)
+            target="aarch64-unknown-linux-musl"
+            ext="tar.gz"
+            bin="centinela"
+            expected="$CENTINELA_SHA256_AARCH64_UNKNOWN_LINUX_MUSL"
+            ;;
+          Darwin/arm64|Darwin/aarch64)
+            target="aarch64-apple-darwin"
+            ext="tar.gz"
+            bin="centinela"
+            expected="$CENTINELA_SHA256_AARCH64_APPLE_DARWIN"
+            ;;
+          Darwin/x86_64)
+            target="x86_64-apple-darwin"
+            ext="tar.gz"
+            bin="centinela"
+            expected="$CENTINELA_SHA256_X86_64_APPLE_DARWIN"
+            ;;
+          MINGW*/x86_64|MSYS*/x86_64|CYGWIN*/x86_64|MINGW*/AMD64|MSYS*/AMD64)
+            target="x86_64-pc-windows-msvc"
+            ext="zip"
+            bin="centinela.exe"
+            expected="$CENTINELA_SHA256_X86_64_PC_WINDOWS_MSVC"
+            ;;
+          *)
+            echo "::error::Unsupported runner platform (${os}/${arch}) for Centinela native binary."
+            exit 1
+            ;;
+        esac
+        if [[ ! "$expected" =~ ^[a-f0-9]{64}$ ]]; then
+          echo "::error::Missing pinned SHA-256 digest for ${target}; refusing unverified download."
+          exit 1
+        fi
+        archive_name="centinela-${target}.${ext}"
+        archive="$RUNNER_TEMP/${archive_name}"
+        url="https://github.com/centinela-dev/centinela/releases/download/${CENTINELA_RELEASE_VERSION}/centinela-${CENTINELA_RELEASE_VERSION}-${target}.${ext}"
+        curl -fsSL -o "$archive" "$url"
+        if command -v sha256sum >/dev/null 2>&1; then
+          (cd "$RUNNER_TEMP" && echo "${expected}  ${archive_name}" | sha256sum --check --strict)
+        elif command -v shasum >/dev/null 2>&1; then
+          (cd "$RUNNER_TEMP" && echo "${expected}  ${archive_name}" | shasum -a 256 -c)
+        else
+          echo "::error::Neither sha256sum nor shasum is available to verify Centinela binary."
+          exit 1
+        fi
+        dest="$RUNNER_TEMP/centinela"
+        rm -rf "$dest"
+        mkdir -p "$dest"
+        if [ "$ext" = "tar.gz" ]; then
+          tar -xzf "$archive" -C "$dest" "$bin"
+          chmod +x "$dest/$bin"
+        else
+          unzip -o -q "$archive" "$bin" -d "$dest"
+        fi
+        rm -f "$archive"
+        echo "bin=$dest/$bin" >> "$GITHUB_OUTPUT"
+
+    # Learning runs still use the Node engine; every other run uses the binary.
+    - name: Read Node.js version
+      id: node
+      shell: bash
+      run: echo "version=$(cat "$GITHUB_ACTION_PATH/.nvmrc")" >> "$GITHUB_OUTPUT"
+
+    - name: Setup Node.js
+      uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      with:
+        node-version: ${{ steps.node.outputs.version }}
+        check-latest: true
+
+    - name: Install the Claude SDK
+      if: ${{ inputs.anthropic-federation-rule-id != '' }}
+      shell: bash
+      working-directory: ${{ github.action_path }}
+      run: npm ci --ignore-scripts --omit=dev --no-audit --no-fund
+
+    - name: Install typos
+      id: typos
+      if: ${{ inputs.typos == 'true' }}
+      shell: bash
+      env:
+        TYPOS_VERSION: v1.51.1
+      run: |
+        os="$(uname -s)"
+        arch="$(uname -m)"
+        case "${os}/${arch}" in
+          Linux/x86_64)
+            target="x86_64-unknown-linux-musl"
+            expected="93c301fd4120ff076e2cc2a6d6a61cab4a4bdb81899287c0938b452e56d1f454"
+            ;;
+          Linux/aarch64|Linux/arm64)
+            target="aarch64-unknown-linux-musl"
+            expected="2ac5e37b3236b3c07dec5cdf1527acf143aec4674a6089b0bf424d021b35e099"
+            ;;
+          Darwin/arm64|Darwin/aarch64)
+            target="aarch64-apple-darwin"
+            expected="316d50a32c3726a80ab39c6d12141b70080498973c5e8a9b068b12cde78b10c1"
+            ;;
+          Darwin/x86_64)
+            target="x86_64-apple-darwin"
+            expected="f3451079971633a7f769fb958fe06b0d64b5f1dc46df0854aa1ddb9a6f4031d6"
+            ;;
+          *)
+            echo "::warning::Skipping typos install on unsupported runner platform (${os}/${arch}); spelling check will be skipped."
+            echo "installed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+            ;;
+        esac
+        archive="$RUNNER_TEMP/typos.tar.gz"
+        curl -fsSL -o "$archive" "https://github.com/crate-ci/typos/releases/download/${TYPOS_VERSION}/typos-${TYPOS_VERSION}-${target}.tar.gz"
+        if command -v sha256sum >/dev/null 2>&1; then
+          echo "${expected}  $archive" | sha256sum --check --strict
+        else
+          echo "${expected}  $archive" | shasum -a 256 -c
+        fi
+        mkdir -p "$RUNNER_TEMP/typos"
+        tar -xzf "$archive" -C "$RUNNER_TEMP/typos" ./typos
+        echo "TYPOS_BIN=$RUNNER_TEMP/typos/typos" >> "$GITHUB_ENV"
+        echo "installed=true" >> "$GITHUB_OUTPUT"
+
+    - name: Install ast-grep
+      id: ast_grep
+      if: ${{ inputs.ast-grep == 'true' }}
+      shell: bash
+      env:
+        AST_GREP_VERSION: 0.51.3
+      run: |
+        os="$(uname -s)"
+        arch="$(uname -m)"
+        case "${os}/${arch}" in
+          Linux/x86_64)
+            target="x86_64-unknown-linux-musl"
+            expected="eb8eb81d91cc7a90284068bc69ed0c2427174ba6d3ac60139cf4018d7641e6c6"
+            ;;
+          Linux/aarch64|Linux/arm64)
+            target="aarch64-unknown-linux-musl"
+            expected="9398d5c057aa9638a67f9fbe75ebe2c68ebce7bce90e65db288e9b11ba6a7b59"
+            ;;
+          Darwin/arm64|Darwin/aarch64)
+            target="aarch64-apple-darwin"
+            expected="7954eab1e2803d1485f263377be7f359db6d3915312b5d773cd575eb009330b1"
+            ;;
+          Darwin/x86_64)
+            target="x86_64-apple-darwin"
+            expected="af04ed50179e51316a0139b8bb39502a3841d6c8e9fd9a4bac40987a8c7c3acd"
+            ;;
+          *)
+            echo "::error::Unsupported runner platform (${os}/${arch}) for opt-in ast-grep install."
+            exit 1
+            ;;
+        esac
+        archive="$RUNNER_TEMP/ast-grep.zip"
+        curl -fsSL -o "$archive" "https://github.com/ast-grep/ast-grep/releases/download/${AST_GREP_VERSION}/app-${target}.zip"
+        if command -v sha256sum >/dev/null 2>&1; then
+          echo "${expected}  $archive" | sha256sum --check --strict
+        else
+          echo "${expected}  $archive" | shasum -a 256 -c
+        fi
+        rm -rf "$RUNNER_TEMP/ast-grep"
+        mkdir -p "$RUNNER_TEMP/ast-grep"
+        unzip -o -q "$archive" ast-grep -d "$RUNNER_TEMP/ast-grep"
+        rm -f "$archive"
+        chmod +x "$RUNNER_TEMP/ast-grep/ast-grep"
+        echo "bin=$RUNNER_TEMP/ast-grep/ast-grep" >> "$GITHUB_OUTPUT"
+        echo "installed=true" >> "$GITHUB_OUTPUT"
+
+    - name: Repository name
+      id: repo
+      shell: bash
+      run: echo "name=${GITHUB_REPOSITORY#*/}" >> "$GITHUB_OUTPUT"
+
+    - name: Mint Centinela app token
+      id: app
+      if: ${{ inputs.app-client-id != '' }}
+      uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+      with:
+        client-id: ${{ inputs.app-client-id }}
+        private-key: ${{ inputs.app-private-key }}
+        repositories: ${{ inputs.shared-memory-repo != '' && format('{0},{1}', steps.repo.outputs.name, inputs.shared-memory-repo) || steps.repo.outputs.name }}
+        permission-contents: ${{ (inputs.allow-learning-prs == 'true' || github.event_name == 'pull_request' || github.event_name == 'pull_request_target' || github.event_name == 'pull_request_review' || github.event_name == 'pull_request_review_comment' || (github.event_name == 'issue_comment' && github.event.issue.pull_request != null)) && 'write' || 'read' }}
+        permission-checks: read
+        permission-issues: write
+        permission-pull-requests: write
+        permission-statuses: write
+
+    - name: Review
+      shell: bash
+      env:
+        CENTINELA_BIN: ${{ steps.centinela.outputs.bin }}
+        CENTINELA_ENGINE: rust
+        GITHUB_TOKEN: ${{ steps.app.outputs.token || inputs.github-token }}
+        CENTINELA_BOT_LOGIN: ${{ steps.app.outputs.app-slug && format('{0}[bot]', steps.app.outputs.app-slug) || 'github-actions[bot]' }}
+        CENTINELA_REQUIRE_TYPOS: ${{ steps.typos.outputs.installed == 'true' && '1' || '0' }}
+        CENTINELA_AST_GREP_INSTALLED_BIN: ${{ steps.ast_grep.outputs.bin }}
+        CENTINELA_REQUIRE_AST_GREP: ${{ steps.ast_grep.outputs.installed == 'true' && '1' || '0' }}
+        CENTINELA_AI_PROVIDER: ${{ inputs.ai-provider }}
+        CENTINELA_RUN_EVENTS_FILE_INPUT: ${{ inputs.run-events-file }}
+        CENTINELA_CLOUD_URL_INPUT: ${{ inputs.cloud-url }}
+        ANTHROPIC_API_KEY: ${{ inputs.anthropic-api-key }}
+        OPENAI_API_KEY: ${{ inputs.openai-api-key }}
+        OPENAI_BASE_URL: ${{ inputs.openai-base-url }}
+        GEMINI_API_KEY: ${{ inputs.gemini-api-key }}
+        GITHUB_MODELS_TOKEN: ${{ inputs.github-models-token }}
+        ANTHROPIC_FEDERATION_RULE_ID: ${{ inputs.anthropic-federation-rule-id }}
+        ANTHROPIC_ORGANIZATION_ID: ${{ inputs.anthropic-organization-id }}
+        ANTHROPIC_SERVICE_ACCOUNT_ID: ${{ inputs.anthropic-service-account-id }}
+        ANTHROPIC_WORKSPACE_ID: ${{ inputs.anthropic-workspace-id }}
+      run: |
+        set -euo pipefail
+        export CENTINELA_NODE_CLI="$GITHUB_ACTION_PATH/src/cli.mjs"
+        if [ -n "$CENTINELA_AST_GREP_INSTALLED_BIN" ]; then export AST_GREP_BIN="$CENTINELA_AST_GREP_INSTALLED_BIN"; fi
+        if [ -n "$CENTINELA_RUN_EVENTS_FILE_INPUT" ]; then export CENTINELA_RUN_EVENTS_FILE="$CENTINELA_RUN_EVENTS_FILE_INPUT"; fi
+        if [ -n "$CENTINELA_CLOUD_URL_INPUT" ]; then export CENTINELA_CLOUD_URL="$CENTINELA_CLOUD_URL_INPUT"; fi
+        "$CENTINELA_BIN" action
