@@ -99,12 +99,12 @@ runs:
       id: centinela
       shell: bash
       env:
-        CENTINELA_RELEASE_VERSION: UNPINNED # pin:release-version
-        CENTINELA_SHA256_X86_64_UNKNOWN_LINUX_MUSL: UNPINNED # pin:sha256:x86_64-unknown-linux-musl
-        CENTINELA_SHA256_AARCH64_UNKNOWN_LINUX_MUSL: UNPINNED # pin:sha256:aarch64-unknown-linux-musl
-        CENTINELA_SHA256_AARCH64_APPLE_DARWIN: UNPINNED # pin:sha256:aarch64-apple-darwin
-        CENTINELA_SHA256_X86_64_APPLE_DARWIN: UNPINNED # pin:sha256:x86_64-apple-darwin
-        CENTINELA_SHA256_X86_64_PC_WINDOWS_MSVC: UNPINNED # pin:sha256:x86_64-pc-windows-msvc
+        CENTINELA_RELEASE_VERSION: v2.0.0 # pin:release-version
+        CENTINELA_SHA256_X86_64_UNKNOWN_LINUX_MUSL: cc8db7d599f5edef1824e9a93e8366a8444d384e55caa07b85deedc54d7da630 # pin:sha256:x86_64-unknown-linux-musl
+        CENTINELA_SHA256_AARCH64_UNKNOWN_LINUX_MUSL: bdb59e679dd65ceabdda0048ed65c91625aff6b86f1f8345d4375a265b21b54b # pin:sha256:aarch64-unknown-linux-musl
+        CENTINELA_SHA256_AARCH64_APPLE_DARWIN: deec12055d70d5dd76c94248378a3e6a9d38a92b7455602d91770b2668ff24e1 # pin:sha256:aarch64-apple-darwin
+        CENTINELA_SHA256_X86_64_APPLE_DARWIN: a59438d29e616b44112b2ae5c739b3e5cc7afa096d2862783059cb1efdd71863 # pin:sha256:x86_64-apple-darwin
+        CENTINELA_SHA256_X86_64_PC_WINDOWS_MSVC: e0cd5b3d95cbdf0080016b716aac6c1c35a772f505c50ee82a6265f96ea503f0 # pin:sha256:x86_64-pc-windows-msvc
       run: |
         set -euo pipefail
         if [[ ! "$CENTINELA_RELEASE_VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
