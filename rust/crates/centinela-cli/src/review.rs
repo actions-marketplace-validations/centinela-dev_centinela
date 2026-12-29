@@ -2,6 +2,7 @@
 
 use crate::args::parse_args;
 use crate::external_tools::{find_ast_grep_findings, find_typos};
+use crate::git;
 use crate::process::capture;
 use centinela_ai::budget::{CHARS_PER_TOKEN, MAX_RULES_CHARS};
 use centinela_ai::providers::{
@@ -31,7 +32,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode};
+use std::process::ExitCode;
 use std::time::Duration;
 
 const REVIEW_USAGE: &str = "Usage:\n  centinela review [--dir .] [--staged | --base <ref>] [--format text|json|prompt]\n                   [--ai] [--config <path>] [--no-fail]";
@@ -68,7 +69,7 @@ fn is_safe_ref(r: &str) -> bool {
 }
 
 fn run_git(dir: &Path, args: &[&str]) -> Result<String, String> {
-    let out = capture(Command::new("git").args(args).current_dir(dir), GIT_TIMEOUT)
+    let out = capture(&mut git::command(dir, args, None)?, GIT_TIMEOUT)
         .map_err(|e| format!("git failed: {e}"))?;
     if out.status.is_none() {
         return Err(format!("git {} timed out", args.join(" ")));
@@ -112,6 +113,10 @@ impl GitLocalSource {
             && !is_safe_ref(b)
         {
             return Err(format!(r#"centinela review: invalid --base ref "{b}""#));
+        }
+        // Checked here too, so a refusal is reported instead of reading as "not a repository".
+        if let Some(error) = git::refusal(&start_dir, std::env::var_os("GIT_DIR").is_some()) {
+            return Err(error);
         }
         let root = git_root(&start_dir)?.unwrap_or(start_dir);
         let has_head = run_git(&root, &["rev-parse", "--verify", "HEAD"]).is_ok();
@@ -205,7 +210,6 @@ impl GitLocalSource {
             "--dst-prefix=b/",
             "--unified=3",
             "--no-color",
-            "--no-ext-diff",
         ];
         let range: String;
         if self.staged {
