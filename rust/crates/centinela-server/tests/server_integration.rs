@@ -627,3 +627,70 @@ async fn without_a_token_the_api_ignores_requests_from_web_pages() {
     let request = post("centinela.example", Some("https://dash.example"), Some("t"));
     assert_eq!(send(&with_token, request).await.0, StatusCode::CREATED);
 }
+
+#[cfg(unix)]
+#[test]
+fn sigterm_shuts_down_server_gracefully() {
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    let probe = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+    let addr = probe.local_addr().unwrap();
+    drop(probe);
+
+    let tmp_dir = std::env::temp_dir().join(format!("centinela-sigterm-{}", std::process::id()));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let db_path = tmp_dir.join("events.db");
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_centinela-server"))
+        .env("CENTINELA_SERVER_ADDR", addr.to_string())
+        .env("CENTINELA_DB_PATH", &db_path)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn centinela-server");
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut ready = false;
+    while Instant::now() < deadline {
+        if let Ok(mut stream) = TcpStream::connect(addr) {
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
+            let req = format!("GET /healthz HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+            if stream.write_all(req.as_bytes()).is_ok() {
+                let mut resp = String::new();
+                if stream.read_to_string(&mut resp).is_ok() && resp.contains("200 OK") {
+                    ready = true;
+                    break;
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(ready, "centinela-server did not become ready on {addr}");
+
+    let kill_status = Command::new("kill")
+        .args(["-TERM", &child.id().to_string()])
+        .status()
+        .expect("send SIGTERM");
+    assert!(kill_status.success());
+
+    let exit_deadline = Instant::now() + Duration::from_secs(5);
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("poll child") {
+            break status;
+        }
+        if Instant::now() >= exit_deadline {
+            let _ = child.kill();
+            panic!("centinela-server did not exit cleanly after SIGTERM");
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    assert!(status.success(), "expected exit 0 on SIGTERM, got {status:?}");
+
+    // Verify SQLite database reopens cleanly after graceful shutdown.
+    let reopened = Store::open_file(&db_path).expect("reopen sqlite after SIGTERM");
+    reopened.ping().expect("ping reopened sqlite");
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
