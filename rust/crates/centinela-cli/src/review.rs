@@ -84,7 +84,7 @@ fn safe_git_show(dir: &Path, spec: &str) -> Option<String> {
 }
 
 /// Root of the git repository that contains `dir`, or `None` outside one.
-pub fn git_root(dir: &Path) -> Result<Option<PathBuf>, String> {
+fn git_root(dir: &Path) -> Result<Option<PathBuf>, String> {
     match run_git(dir, &["rev-parse", "--show-toplevel"]) {
         Ok(out) if !out.trim().is_empty() => {
             let p = PathBuf::from(out.trim());
@@ -264,11 +264,29 @@ impl GitLocalSource {
     }
 }
 
+/// Where a review or diagnosis takes its config from.
+pub enum ConfigInput<'a> {
+    /// A file the caller named, or the repository's own when `None`.
+    Path(Option<&'a str>),
+    /// A file already read and checked; it is not opened again.
+    Read { path: PathBuf, text: String },
+    /// The caller found no config file; nothing is opened.
+    Absent,
+    /// The caller would not read the config file, for this reason.
+    Refused(String),
+}
+
 fn load_local_config(
     root: &Path,
-    config_file: Option<&str>,
+    config: &ConfigInput,
     warn: &mut dyn FnMut(String),
 ) -> Result<Value, String> {
+    let config_file = match config {
+        ConfigInput::Path(path) => *path,
+        ConfigInput::Read { text, .. } => return parse_config_with_warn(text, warn),
+        ConfigInput::Absent => return resolve_config_with_warn(&json!({}), warn),
+        ConfigInput::Refused(error) => return Err(error.clone()),
+    };
     let target = match config_file {
         Some(cf) => PathBuf::from(cf),
         None => root.join(".github/centinela.json"),
@@ -362,10 +380,10 @@ pub fn review_local_repo(
     dir: &Path,
     staged: bool,
     base: Option<&str>,
-    config_file: Option<&str>,
+    config: ConfigInput,
     warn: &mut dyn FnMut(String),
 ) -> Result<LocalReviewResult, String> {
-    review_local_repo_with_ai(dir, staged, base, config_file, false, warn)
+    review_local_repo_with_ai(dir, staged, base, config, false, warn)
 }
 
 /// Runs local repository review with optional native `--ai` review and verification.
@@ -373,12 +391,12 @@ pub fn review_local_repo_with_ai(
     dir: &Path,
     staged: bool,
     base: Option<&str>,
-    config_file: Option<&str>,
+    config: ConfigInput,
     ai: bool,
     warn: &mut dyn FnMut(String),
 ) -> Result<LocalReviewResult, String> {
     let source = GitLocalSource::open(dir, staged, base)?;
-    let config = load_local_config(&source.root, config_file, warn)?;
+    let config = load_local_config(&source.root, &config, warn)?;
     let diff_files = source.pull_files()?;
     if diff_files.is_empty() {
         return Ok(LocalReviewResult {
@@ -868,7 +886,7 @@ pub fn run_review(args: &[String]) -> ExitCode {
         Path::new(parsed.non_empty("dir").unwrap_or(".")),
         staged,
         base,
-        parsed.value("config"),
+        ConfigInput::Path(parsed.value("config")),
         parsed.flag("ai"),
         &mut |w| eprintln!("{w}"),
     ) {
