@@ -16,6 +16,7 @@ const RULE_SOURCES: &[(&str, &str)] = embed![
     "centinela-ai/src/budget.rs",
     "centinela-ai/src/conversation.rs",
     "centinela-ai/src/issues.rs",
+    "centinela-ai/src/learnings.rs",
     "centinela-ai/src/lib.rs",
     "centinela-ai/src/providers.rs",
     "centinela-ai/src/review.rs",

@@ -103,37 +103,390 @@ fn command_event(body: &str, association: &str) -> Value {
 }
 
 #[tokio::test]
-async fn learning_runs_and_the_kill_switch_go_to_the_node_orchestrator() {
+async fn the_kill_switch_still_routes_to_the_node_orchestrator() {
     let srv = repo(json!({})).await;
     let cli = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../src/cli.mjs");
     // `echo` stands in for Node, so the output is the command that would have run.
-    let node = [
+    let killed = [
         ("CENTINELA_NODE_BIN", "echo"),
         ("CENTINELA_NODE_CLI", cli.to_str().unwrap()),
+        ("CENTINELA_ENGINE", "node"),
     ];
-
-    let learn = action(&srv, &["--learn", "--dry-run"], &node);
-    assert!(
-        text(&learn).contains("src/centinela.mjs --learn --dry-run"),
-        "{}",
-        text(&learn)
-    );
-
-    let mut killed = node.to_vec();
-    killed.push(("CENTINELA_ENGINE", "node"));
     let pr = action(&srv, &["--pr", "3"], &killed);
     assert!(
         text(&pr).contains("src/centinela.mjs --pr 3"),
         "{}",
         text(&pr)
     );
-
-    let comment = command_event("/centinela learn", "OWNER");
-    let out = event(&srv, "learn", "issue_comment", comment, &node);
-    assert!(text(&out).contains("src/centinela.mjs"), "{}", text(&out));
     assert!(
         writes(&srv).await.is_empty(),
         "Node must start before any write"
+    );
+}
+
+#[tokio::test]
+async fn native_learn_distills_comments_and_regressions_and_opens_local_and_shared_prs() {
+    let srv = MockServer::start().await;
+    route(
+        &srv,
+        "GET",
+        "/repos/o/r",
+        200,
+        json!({ "default_branch": "trunk", "private": true }),
+    )
+    .await;
+    route(
+        &srv,
+        "GET",
+        "/repos/o/r/contents/.github/centinela.json",
+        200,
+        json!({
+            "learnings": {
+                "shared": "o/shared-memory/learnings@main",
+                "shareScope": "all"
+            },
+            "ai": {
+                "provider": "openai",
+                "fastModel": "gpt-4.1-mini"
+            }
+        }),
+    )
+    .await;
+    route(
+        &srv,
+        "GET",
+        "/repos/o/r/contents/.github/centinela/learnings.json",
+        404,
+        json!({}),
+    )
+    .await;
+    route(
+        &srv,
+        "GET",
+        "/repos/o/r/git/trees/trunk",
+        200,
+        json!({ "tree": [{ "type": "blob", "path": "src/app.ts" }] }),
+    )
+    .await;
+    route(
+        &srv,
+        "GET",
+        "/repos/o/shared-memory/contents/learnings/global.json",
+        404,
+        json!({}),
+    )
+    .await;
+    route(
+        &srv,
+        "GET",
+        "/repos/o/shared-memory/contents/learnings/stacks/typescript.json",
+        404,
+        json!({}),
+    )
+    .await;
+    route(&srv, "GET", "/repos/o/r/commits", 200, json!([])).await;
+    let recent_iso = centinela_core::time_util::epoch_ms_to_iso8601(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64
+            - 86_400_000,
+    )
+    .unwrap();
+    // Closed PRs for regression harvesting, plus open-PR lookup (empty -> create new PR).
+    Mock::given(method("GET"))
+        .and(path("/repos/o/r/pulls"))
+        .and(query_param("state", "closed"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            {
+                "number": 20,
+                "title": "Revert \"Add query cache\" (#19)",
+                "body": "Reverts #19",
+                "merged_at": recent_iso,
+                "merge_commit_sha": "1111111111"
+            },
+            {
+                "number": 19,
+                "title": "Add query cache",
+                "body": "Cache queries",
+                "merged_at": recent_iso,
+                "merge_commit_sha": "2222222222"
+            }
+        ])))
+        .mount(&srv)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/o/r/pulls"))
+        .and(query_param("state", "open"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .mount(&srv)
+        .await;
+    route(
+        &srv,
+        "GET",
+        "/repos/o/r/pulls/20/files",
+        200,
+        json!([{ "filename": "src/cache.ts", "status": "modified", "patch": "@@ -1 +1 @@\n-bad\n+good" }]),
+    )
+    .await;
+    route(
+        &srv,
+        "GET",
+        "/repos/o/r/pulls/19/files",
+        200,
+        json!([{ "filename": "src/cache.ts", "status": "modified", "patch": "@@ -1 +1 @@\n+bad" }]),
+    )
+    .await;
+    route(
+        &srv,
+        "GET",
+        "/repos/o/r/pulls/comments",
+        200,
+        json!([
+            {
+                "id": 100,
+                "pull_request_url": "https://api.github.com/repos/o/r/pulls/18",
+                "path": "src/db.ts",
+                "body": "Always scope queries by tenantId and never skip transaction guards here.",
+                "author_association": "OWNER",
+                "user": { "login": "alice", "type": "User" }
+            },
+            {
+                "id": 101,
+                "pull_request_url": "https://api.github.com/repos/o/r/pulls/18",
+                "path": "src/ui.ts",
+                "body": "Never use left accent bars in any component across the app.",
+                "author_association": "OWNER",
+                "user": { "login": "alice", "type": "User" }
+            }
+        ]),
+    )
+    .await;
+
+    // Mock branch/file/PR creation for local and shared repos.
+    route(&srv, "GET", "/repos/o/r/git/ref/heads/chore%2Fcentinela-learnings", 404, json!({})).await;
+    route(
+        &srv,
+        "GET",
+        "/repos/o/r/git/ref/heads/trunk",
+        200,
+        json!({ "object": { "sha": "base-sha-1" } }),
+    )
+    .await;
+    route(&srv, "POST", "/repos/o/r/git/refs", 201, json!({ "ref": "refs/heads/chore/centinela-learnings" })).await;
+    route(&srv, "PUT", "/repos/o/r/contents/.github/centinela/learnings.json", 201, json!({ "content": {} })).await;
+    route(
+        &srv,
+        "POST",
+        "/repos/o/r/pulls",
+        201,
+        json!({ "html_url": "https://github.com/o/r/pull/91" }),
+    )
+    .await;
+
+    let private_hash = &centinela_core::hash::sha256_hex("o/r")[..8];
+    let shared_branch_enc = format!("chore%2Fcentinela-learnings-private-{private_hash}");
+    route(
+        &srv,
+        "GET",
+        &format!("/repos/o/shared-memory/git/ref/heads/{shared_branch_enc}"),
+        404,
+        json!({}),
+    )
+    .await;
+    route(
+        &srv,
+        "GET",
+        "/repos/o/shared-memory/git/ref/heads/main",
+        200,
+        json!({ "object": { "sha": "shared-base-1" } }),
+    )
+    .await;
+    route(&srv, "POST", "/repos/o/shared-memory/git/refs", 201, json!({})).await;
+    route(
+        &srv,
+        "PUT",
+        "/repos/o/shared-memory/contents/learnings/global.json",
+        201,
+        json!({}),
+    )
+    .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/o/shared-memory/pulls"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .mount(&srv)
+        .await;
+    route(
+        &srv,
+        "POST",
+        "/repos/o/shared-memory/pulls",
+        201,
+        json!({ "html_url": "https://github.com/o/shared-memory/pull/12" }),
+    )
+    .await;
+
+    // Mock AI distiller responses: first call distills maintainer comments, second distills regressions.
+    let signal_reply = json!({
+        "candidates": [
+            {
+                "id": "scope-tenant-queries",
+                "scope": "repo",
+                "stacks": [],
+                "paths": ["src/**"],
+                "category": "security",
+                "severity": "maintainer",
+                "rule": "Always scope queries by tenantId.",
+                "pattern": "(a+)+$",
+                "sourcePr": 18
+            },
+            {
+                "id": "no-left-accent-bars",
+                "scope": "global",
+                "stacks": [],
+                "paths": ["src/**"],
+                "category": "convention",
+                "severity": "maintainer",
+                "rule": "Never use left accent bars in UI components.",
+                "pattern": "",
+                "sourcePr": 18
+            }
+        ]
+    });
+    let regression_reply = json!({
+        "learnings": [],
+        "astGrepCandidates": [
+            {
+                "id": "no-unbounded-cache",
+                "severity": "maintainer",
+                "language": "typescript",
+                "pattern": "new Map()",
+                "message": "Bound cache size before merging.",
+                "paths": ["src/**"],
+                "sourcePr": 20,
+                "regressedPr": 19
+            }
+        ],
+        "pathInstructionCandidates": []
+    });
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "choices": [{ "message": { "content": signal_reply.to_string() }, "finish_reason": "stop" }],
+            "usage": { "prompt_tokens": 110, "completion_tokens": 60 }
+        })))
+        .up_to_n_times(1)
+        .mount(&srv)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "choices": [{ "message": { "content": regression_reply.to_string() }, "finish_reason": "stop" }],
+            "usage": { "prompt_tokens": 140, "completion_tokens": 50 }
+        })))
+        .up_to_n_times(1)
+        .mount(&srv)
+        .await;
+
+    let out = action(
+        &srv,
+        &["--learn"],
+        &[
+            ("OPENAI_API_KEY", "sk-test"),
+            ("OPENAI_BASE_URL", &srv.uri()),
+        ],
+    );
+    let output = text(&out);
+    assert!(out.status.success(), "{output}");
+    assert!(output.contains("learn distiller usage: 110 input, 60 output tokens"), "{output}");
+    assert!(output.contains("regression distiller usage: 140 input, 50 output tokens"), "{output}");
+    assert!(output.contains("learn: pattern of \"scope-tenant-queries\" not used:"), "{output}");
+    assert!(
+        output.contains("+1 local, +1 shared, -0 retired, 0 promotable, 1 ast-grep, 0 path-instruction"),
+        "{output}"
+    );
+    assert_eq!(model_calls(&srv).await, 2);
+
+    let all_writes = writes(&srv).await;
+    let local_pr = all_writes
+        .iter()
+        .find(|r| r.method.as_str() == "POST" && r.url.path() == "/repos/o/r/pulls")
+        .expect("local learnings PR created");
+    let local_pr_body: Value = serde_json::from_slice(&local_pr.body).unwrap();
+    assert_eq!(local_pr_body["head"], "chore/centinela-learnings");
+    assert!(local_pr_body["body"].as_str().unwrap().contains("no-unbounded-cache"));
+
+    let shared_pr = all_writes
+        .iter()
+        .find(|r| r.method.as_str() == "POST" && r.url.path() == "/repos/o/shared-memory/pulls")
+        .expect("shared learnings PR created");
+    let shared_pr_body: Value = serde_json::from_slice(&shared_pr.body).unwrap();
+    assert_eq!(
+        shared_pr_body["head"],
+        format!("chore/centinela-learnings-private-{private_hash}")
+    );
+    assert!(
+        shared_pr_body["body"]
+            .as_str()
+            .unwrap()
+            .contains("private repository")
+    );
+}
+
+#[tokio::test]
+async fn learn_command_and_label_run_natively_without_node() {
+    let srv = repo(json!({})).await;
+    route(&srv, "GET", "/repos/o/r/contents/.github/centinela/learnings.json", 404, json!({})).await;
+    route(&srv, "GET", "/repos/o/r/git/trees/trunk", 200, json!({ "tree": [] })).await;
+    route(&srv, "GET", "/repos/o/r/commits", 200, json!([])).await;
+    route(&srv, "GET", "/repos/o/r/pulls", 200, json!([])).await;
+    route(&srv, "GET", "/repos/o/r/pulls/comments", 200, json!([])).await;
+
+    // Deliberately point CENTINELA_NODE_BIN at `false` to prove Node is never spawned.
+    let no_node = [("CENTINELA_NODE_BIN", "false")];
+    let cmd_out = event(
+        &srv,
+        "learn-cmd",
+        "issue_comment",
+        command_event("/centinela learn", "OWNER"),
+        &no_node,
+    );
+    assert!(cmd_out.status.success(), "{}", text(&cmd_out));
+    assert!(text(&cmd_out).contains("learn: scanned 0 PRs"), "{}", text(&cmd_out));
+
+    let all_writes = writes(&srv).await;
+    assert!(
+        all_writes.iter().any(|r| {
+            r.method.as_str() == "POST"
+                && r.url.path() == "/repos/o/r/issues/5/comments"
+                && String::from_utf8_lossy(&r.body).contains("No new learnings")
+        }),
+        "expected /centinela learn reply comment"
+    );
+    assert!(
+        all_writes.iter().any(|r| {
+            r.method.as_str() == "POST"
+                && r.url.path() == "/repos/o/r/issues/comments/50/reactions"
+                && String::from_utf8_lossy(&r.body).contains("\"+1\"")
+        }),
+        "expected +1 reaction on /centinela learn"
+    );
+
+    // Label `centinela: learn` on an issue runs natively and removes the label.
+    let label_payload = json!({
+        "action": "labeled",
+        "label": { "name": "centinela: learn" },
+        "issue": { "number": 8, "user": { "login": "contrib" } }
+    });
+    let label_out = event(&srv, "learn-label", "issues", label_payload, &no_node);
+    assert!(label_out.status.success(), "{}", text(&label_out));
+    assert!(text(&label_out).contains("learn: scanned 0 PRs"), "{}", text(&label_out));
+    let label_writes = writes(&srv).await;
+    assert!(
+        label_writes.iter().any(|r| {
+            r.method.as_str() == "DELETE"
+                && r.url.path().starts_with("/repos/o/r/issues/8/labels/")
+        }),
+        "expected centinela: learn label to be removed after running"
     );
 }
 
@@ -772,18 +1125,15 @@ echo '{"type":"typo","path":"./src/util.js","line_num":1,"typo":"teh","correctio
         let srv = repo(json!({ "ai": { "provider": "github-models" } })).await;
         let cli = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../src/cli.mjs");
         let node = script("node-env", "echo \"node token=[$GITHUB_MODELS_TOKEN]\"");
-        let mut envs = vec![
+        let envs = [
             MODELS_TOKEN,
             ("CENTINELA_NODE_BIN", node.to_str().unwrap()),
             ("CENTINELA_NODE_CLI", cli.to_str().unwrap()),
+            ("CENTINELA_ENGINE", "node"),
         ];
-        let learn = action(&srv, &["--learn", "--dry-run"], &envs);
-        envs.push(("CENTINELA_ENGINE", "node"));
         let killed = action(&srv, &["--pr", "3"], &envs);
         let _ = std::fs::remove_file(&node);
-        for out in [learn, killed] {
-            assert!(text(&out).contains("node token=[]"), "{}", text(&out));
-        }
+        assert!(text(&killed).contains("node token=[]"), "{}", text(&killed));
     }
 
     #[tokio::test]
