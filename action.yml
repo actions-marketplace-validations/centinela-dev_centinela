@@ -177,10 +177,11 @@ runs:
         rm -f "$archive"
         echo "bin=$dest/$bin" >> "$GITHUB_OUTPUT"
 
-    # Only learning runs (or an explicit Node kill-switch) delegate to the Node engine.
+    # Only learning runs (or an explicit Node kill-switch) delegate to the Node engine. The learn
+    # label can be renamed in the config, which is not read yet, so any added label counts.
     - name: Read Node.js version
       id: node
-      if: ${{ env.CENTINELA_ENGINE == 'node' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || (github.event_name == 'issue_comment' && contains(github.event.comment.body, '/centinela') && contains(github.event.comment.body, 'learn')) || (github.event.action == 'labeled' && contains(github.event.label.name, 'learn')) }}
+      if: ${{ env.CENTINELA_ENGINE == 'node' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || (github.event_name == 'issue_comment' && contains(github.event.comment.body, '/centinela') && contains(github.event.comment.body, 'learn')) || github.event.action == 'labeled' }}
       shell: bash
       run: |
         echo "needed=true" >> "$GITHUB_OUTPUT"
