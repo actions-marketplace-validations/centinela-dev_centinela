@@ -713,7 +713,21 @@ impl GitHubClient {
             .await
     }
 
-    /// Like `external_file_at`, but only a missing file is `None`: a denied read is an error.
+    /// Errors unless the repository and ref can be read. GitHub also answers 404 for a private
+    /// repository the token cannot see, so a missing file alone proves nothing.
+    pub async fn check_external_ref(&self, owner_repo: &str, git_ref: &str) -> Result<(), GitHubError> {
+        let parsed = RepoRef::parse(owner_repo)?;
+        let url = format!(
+            "{}/repos/{}/contents?ref={}",
+            self.api_base,
+            parsed.full_name(),
+            encode_uri_component(git_ref)
+        );
+        self.request(Method::GET, &url, RequestOptions::default()).await?;
+        Ok(())
+    }
+
+    /// Like `external_file_at`, but a denied read is an error and only a 404 is `None`.
     pub async fn external_file_to_update(
         &self,
         owner_repo: &str,

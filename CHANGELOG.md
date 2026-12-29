@@ -9,9 +9,11 @@ All notable changes to Centinela are documented in this file.
 
 ### Security
 - **Private repositories in shared memory (Rust engine):** a learning run stops when it cannot read the repository, and unknown visibility counts as private. Rules shared from a private repository no longer carry its name in `stats.byRepo` or `id`, and a rule whose `pattern` names the repository stays local. Entries already in a shared store are not rewritten, so remove old names by hand.
+- **Other spellings of private names (Rust engine):** a rule from a private repository also stays local when its text or paths still name the repository after redaction, such as `SecretBillingTable` or `src/secret_billing/**` for `secret-billing`, or when a quantifier in its `pattern` splits the name. In rule text and paths, a one-word repository name counts only as whole words. `learnings.privatePatterns` now also checks a rule's `id` and `pattern`.
 
 ### Fixed
 - **Learning runs never write over rules they could not read (Rust engine):** an unreadable or invalid local or shared store, or unreadable review comments, now stops the run before any write. Rules routed to a stack the repository does not use are added to that stack's shared file instead of replacing it, and a stack rule stays in the repository when no stack is active.
+- **Stores and hubs that would lose data (Rust engine):** a store whose `learnings` or `suppressions` is not a list, or holds an entry that would be dropped, stops the run before any write. So does a missing shared file when the hub repository or ref cannot be read, which GitHub also reports as 404.
 
 ## [2.0.1] - 2026-12-29
 

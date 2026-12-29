@@ -186,6 +186,7 @@ async fn native_learn_distills_comments_and_regressions_and_opens_local_and_shar
         json!({}),
     )
     .await;
+    route(&srv, "GET", "/repos/o/shared-memory/contents", 200, json!([])).await;
     route(&srv, "GET", "/repos/o/r/commits", 200, json!([])).await;
     let recent_iso = centinela_core::time_util::epoch_ms_to_iso8601(
         std::time::SystemTime::now()
@@ -436,6 +437,7 @@ async fn native_learn_distills_comments_and_regressions_and_opens_local_and_shar
 
 const LOCAL_STORE: &str = "/repos/o/r/contents/.github/centinela/learnings.json";
 const HUB_GLOBAL: &str = "/repos/o/hub/contents/learnings/global.json";
+const HUB_ROOT: &str = "/repos/o/hub/contents";
 const HUB_GO: &str = "/repos/o/hub/contents/learnings/stacks/go.json";
 
 fn public_repo() -> Value {
@@ -476,6 +478,7 @@ async fn learning_repo() -> MockServer {
         "stats": { "byRepo": { "api": { "shown": 5, "accepted": 1, "dismissed": 0 } } }
     }] });
     route(&srv, "GET", HUB_GO, 200, go_store).await;
+    route(&srv, "GET", HUB_ROOT, 200, json!([])).await;
     for at in [LOCAL_STORE, HUB_GLOBAL, "/repos/o/hub/contents/learnings/stacks/javascript.json",
         "/repos/o/hub/contents/learnings/stacks/typescript.json"] {
         route(&srv, "GET", at, 404, json!({})).await;
@@ -496,6 +499,9 @@ async fn learning_keeps_the_shared_rules_of_a_stack_the_repository_does_not_use(
     let stored = stored(&all, HUB_GO).expect("hub file written");
     assert!(stored.contains("close-channels") && stored.contains("mutex"), "{stored}");
     assert!(stored.contains("\"shown\": 5,"), "{stored}");
+    let requests = srv.received_requests().await.unwrap();
+    let checks = requests.iter().filter(|r| r.url.path() == HUB_ROOT).count();
+    assert_eq!(checks, 1, "several hub files are missing, the hub is checked once");
 }
 
 #[tokio::test]
@@ -505,6 +511,13 @@ async fn learning_writes_nothing_when_its_inputs_cannot_be_read() {
         (LOCAL_STORE, 200, "{ \"learnings\": ["),
         (HUB_GLOBAL, 403, "{}"),
         (HUB_GO, 500, "{}"),
+        // A hidden hub or a missing ref answers 404 to the file and to the hub itself.
+        (HUB_ROOT, 404, "{}"),
+        (LOCAL_STORE, 200, "{ \"learnings\": { \"a\": { \"rule\": \"r\" } } }"),
+        (LOCAL_STORE, 200, "{ \"learnings\": [{ \"rule\": \"no id\" }] }"),
+        (LOCAL_STORE, 200, "{ \"suppressions\": [{ \"ruleId\": \"no-id\" }] }"),
+        (HUB_GLOBAL, 200, "{ \"learnings\": null }"),
+        (HUB_GO, 200, "{ \"learnings\": [{ \"id\": \"no-rule\" }] }"),
         ("/repos/o/r/pulls/comments", 500, "{}"),
     ] {
         let srv = learning_repo().await;
@@ -545,15 +558,98 @@ async fn learning_shares_nothing_when_the_repository_may_be_private() {
     }
 }
 
+const PRIVATE_STORE: &str = "/repos/acme/secret-billing/contents/.github/centinela/learnings.json";
+
+fn candidate(id: &str, rule: &str, pattern: &str) -> Value {
+    json!({
+        "id": id, "scope": "global", "stacks": [], "paths": ["src/**"], "category": "convention",
+        "severity": "maintainer", "rule": rule, "pattern": pattern, "sourcePr": 18
+    })
+}
+
+/// Runs `--learn` in the private repository `acme/secret-billing`, with the model answering
+/// `reply` and the hub holding `hub`, and returns every write.
+async fn learn_in_private_repo(reply: &Value, private: Value, hub: Option<&Value>) -> Vec<Request> {
+    const REPO: &str = "/repos/acme/secret-billing";
+    let label = format!("private-{}", &centinela_core::hash::sha256_hex("acme/secret-billing")[..8]);
+    let srv = MockServer::start().await;
+    let config = json!({
+        "learnings": { "shared": "o/hub/learnings@main", "shareScope": "all", "privatePatterns": private },
+        "ai": { "provider": "openai", "fastModel": "gpt-4.1-mini" }
+    });
+    let comment = json!({
+        "id": 1, "path": "src/a.ts", "author_association": "OWNER",
+        "body": "Never use left accent bars in any part of the interface.",
+        "user": { "login": "alice", "type": "User" }
+    });
+    let model = json!({
+        "choices": [{ "message": { "content": reply.to_string() }, "finish_reason": "stop" }]
+    });
+    let hub_status = if hub.is_some() { 200 } else { 404 };
+    let branch = json!({ "object": { "sha": "base" } });
+    for (verb, at, status, body) in [
+        ("GET", REPO.to_owned(), 200, json!({ "default_branch": "trunk", "private": true })),
+        ("GET", format!("{REPO}/contents/.github/centinela.json"), 200, config),
+        ("GET", PRIVATE_STORE.to_owned(), 404, json!({})),
+        ("PUT", PRIVATE_STORE.to_owned(), 200, json!({})),
+        ("GET", format!("{REPO}/git/trees/trunk"), 200, json!({ "tree": [] })),
+        ("GET", format!("{REPO}/commits"), 200, json!([])),
+        ("GET", format!("{REPO}/pulls"), 200, json!([])),
+        ("POST", format!("{REPO}/pulls"), 200, json!({})),
+        ("GET", format!("{REPO}/pulls/comments"), 200, json!([comment])),
+        ("GET", format!("{REPO}/git/ref/heads/chore%2Fcentinela-learnings"), 200, branch.clone()),
+        ("GET", HUB_ROOT.to_owned(), 200, json!([])),
+        ("GET", HUB_GLOBAL.to_owned(), hub_status, hub.cloned().unwrap_or(json!({}))),
+        ("PUT", HUB_GLOBAL.to_owned(), 200, json!({})),
+        ("GET", format!("/repos/o/hub/git/ref/heads/chore%2Fcentinela-learnings-{label}"), 200, branch),
+        ("GET", "/repos/o/hub/pulls".to_owned(), 200, json!([])),
+        ("POST", "/repos/o/hub/pulls".to_owned(), 200, json!({})),
+        ("POST", "/chat/completions".to_owned(), 200, model),
+    ] {
+        route(&srv, verb, &at, status, body).await;
+    }
+    let uri = srv.uri();
+    let envs = [
+        ("GITHUB_REPOSITORY", "acme/secret-billing"),
+        ("OPENAI_API_KEY", "sk-test"),
+        ("OPENAI_BASE_URL", uri.as_str()),
+    ];
+    let out = action(&srv, &["--learn"], &envs);
+    assert!(out.status.success(), "{}", text(&out));
+    writes(&srv).await
+}
+
+#[tokio::test]
+async fn rules_that_name_private_things_in_other_ways_stay_in_the_repository() {
+    let mut table = candidate("table-rows", "Lock rows of SecretBillingTable first.", "");
+    table["paths"] = json!(["db/**"]);
+    let mut folder = candidate("folder-rule", "Keep handlers thin.", "");
+    folder["paths"] = json!(["src/secret_billing/**"]);
+    let kept = [
+        candidate("quantifier", "Name the client consistently.", "secret[-_]{0,1}billing"),
+        table,
+        folder,
+        candidate("zebra-client", "Close every client.", ""),
+        candidate("client-timeout", "Set a client timeout.", "Zebra\\.Internal\\("),
+    ];
+    let shared = candidate("observer-cleanup", "Disconnect every observer on teardown.", "");
+    let mut candidates = kept.to_vec();
+    candidates.push(shared);
+
+    let private = json!(["zebra-client", "zebra\\.internal"]);
+    let all = learn_in_private_repo(&json!({ "candidates": candidates }), private, None).await;
+
+    let hub: Value = serde_json::from_str(&stored(&all, HUB_GLOBAL).expect("hub written")).unwrap();
+    let ids: Vec<&str> = hub["learnings"].as_array().unwrap().iter().filter_map(|l| l["id"].as_str()).collect();
+    assert_eq!(ids, ["observer-cleanup"], "{hub}");
+    let local = stored(&all, PRIVATE_STORE).expect("local store written");
+    for rule in &kept {
+        assert!(local.contains(rule["id"].as_str().unwrap()), "{rule} is not in {local}");
+    }
+}
+
 #[tokio::test]
 async fn a_private_repository_is_never_named_in_the_shared_store() {
-    const REPO: &str = "/repos/acme/secret-billing";
-    let candidate = |id: &str, rule: &str, pattern: &str| {
-        json!({
-            "id": id, "scope": "global", "stacks": [], "paths": ["src/**"], "category": "convention",
-            "severity": "maintainer", "rule": rule, "pattern": pattern, "sourcePr": 18
-        })
-    };
     let reply = json!({ "candidates": [
         candidate("secret-billing-no-accent", "Never use left accent bars.", ""),
         candidate("real-assertions", "Never write a hollow test.", "assert\\(true\\)"),
@@ -571,52 +667,8 @@ async fn a_private_repository_is_never_named_in_the_shared_store() {
         if run == "old form" {
             hub = Some(old_form.clone());
         }
-        let srv = MockServer::start().await;
-        let store = format!("{REPO}/contents/.github/centinela/learnings.json");
-        let config = json!({
-            "learnings": { "shared": "o/hub/learnings@main", "shareScope": "all" },
-            "ai": { "provider": "openai", "fastModel": "gpt-4.1-mini" }
-        });
-        let comment = json!({
-            "id": 1, "path": "src/a.ts", "author_association": "OWNER",
-            "body": "Never use left accent bars in any part of the interface.",
-            "user": { "login": "alice", "type": "User" }
-        });
-        let model = json!({
-            "choices": [{ "message": { "content": reply.to_string() }, "finish_reason": "stop" }]
-        });
-        let hub_status = if hub.is_some() { 200 } else { 404 };
-        let branch = json!({ "object": { "sha": "base" } });
-        for (verb, at, status, body) in [
-            ("GET", REPO.to_owned(), 200, json!({ "default_branch": "trunk", "private": true })),
-            ("GET", format!("{REPO}/contents/.github/centinela.json"), 200, config),
-            ("GET", store.clone(), 404, json!({})),
-            ("PUT", store.clone(), 200, json!({})),
-            ("GET", format!("{REPO}/git/trees/trunk"), 200, json!({ "tree": [] })),
-            ("GET", format!("{REPO}/commits"), 200, json!([])),
-            ("GET", format!("{REPO}/pulls"), 200, json!([])),
-            ("POST", format!("{REPO}/pulls"), 200, json!({})),
-            ("GET", format!("{REPO}/pulls/comments"), 200, json!([comment])),
-            ("GET", format!("{REPO}/git/ref/heads/chore%2Fcentinela-learnings"), 200, branch.clone()),
-            ("GET", HUB_GLOBAL.to_owned(), hub_status, hub.clone().unwrap_or(json!({}))),
-            ("PUT", HUB_GLOBAL.to_owned(), 200, json!({})),
-            ("GET", format!("/repos/o/hub/git/ref/heads/chore%2Fcentinela-learnings-{label}"), 200, branch),
-            ("GET", "/repos/o/hub/pulls".to_owned(), 200, json!([])),
-            ("POST", "/repos/o/hub/pulls".to_owned(), 200, json!({})),
-            ("POST", "/chat/completions".to_owned(), 200, model),
-        ] {
-            route(&srv, verb, &at, status, body).await;
-        }
-        let uri = srv.uri();
-        let envs = [
-            ("GITHUB_REPOSITORY", "acme/secret-billing"),
-            ("OPENAI_API_KEY", "sk-test"),
-            ("OPENAI_BASE_URL", uri.as_str()),
-        ];
-        let out = action(&srv, &["--learn"], &envs);
-        assert!(out.status.success(), "{run}: {}", text(&out));
-        let all = writes(&srv).await;
-        let local = stored(&all, &store);
+        let all = learn_in_private_repo(&reply, json!([]), hub.as_ref()).await;
+        let local = stored(&all, PRIVATE_STORE);
         if run == "old form" {
             assert!(local.is_none(), "{run}: a rule already in the hub was added again");
         } else {

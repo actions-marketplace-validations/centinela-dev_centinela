@@ -1236,7 +1236,7 @@ fn shared_learning_keys(stacks: &[String]) -> Vec<String> {
 }
 
 /// A store about to be rewritten. Only a missing or empty file is an empty store: writing over one
-/// that could not be read would delete its rules.
+/// that could not be read, or parsed whole, would delete its rules.
 fn learnings_to_update(
     file: &str,
     text: Result<Option<String>, GitHubError>,
@@ -1248,7 +1248,14 @@ fn learnings_to_update(
     serde_json::from_str::<Value>(&text)
         .ok()
         .filter(Value::is_object)
-        .map(|doc| parse_learnings_doc(Some(&doc)))
+        .and_then(|doc| {
+            let parsed = parse_learnings_doc(Some(&doc));
+            let len = |value: &Value| value.as_array().map(Vec::len);
+            let whole = ["learnings", "suppressions"]
+                .iter()
+                .all(|key| doc.get(key).is_none_or(|raw| len(raw) == len(&parsed[*key])));
+            whole.then_some(parsed)
+        })
         .ok_or_else(|| format!("{file} is not a valid learnings store; fix it and run again"))
 }
 
@@ -1257,10 +1264,18 @@ async fn load_shared_to_update(
     shared: &RemoteRef,
     keys: Vec<String>,
     docs: &mut Map<String, Value>,
+    hub_checked: &mut bool,
 ) -> Result<(), String> {
     for key in keys {
         let file = format!("{}/{key}", shared_learnings_dir(shared));
         let text = client.external_file_to_update(&shared.repo, &file, &shared.r#ref).await;
+        if !*hub_checked && matches!(text, Ok(None)) {
+            client
+                .check_external_ref(&shared.repo, &shared.r#ref)
+                .await
+                .map_err(|e| format!("could not read {}@{}: {e}", shared.repo, shared.r#ref))?;
+            *hub_checked = true;
+        }
         docs.insert(key, learnings_to_update(&format!("{}/{file}", shared.repo), text)?);
     }
     Ok(())
@@ -4335,9 +4350,10 @@ pub async fn run_learn(
         .and_then(parse_remote_ref);
     let active_stacks = learning_stacks_for(&packs, &tracked);
     let mut current_shared = Map::new();
+    let mut hub_checked = false;
     if let Some(ref sr) = shared_ref {
         let keys = shared_learning_keys(&active_stacks);
-        load_shared_to_update(client, sr, keys, &mut current_shared).await?;
+        load_shared_to_update(client, sr, keys, &mut current_shared, &mut hub_checked).await?;
     }
 
     let mut distilled: Option<Value> = None;
@@ -4473,7 +4489,7 @@ pub async fn run_learn(
             .cloned()
             .collect();
         if !unread.is_empty() {
-            load_shared_to_update(client, sr, unread, &mut current_shared).await?;
+            load_shared_to_update(client, sr, unread, &mut current_shared, &mut hub_checked).await?;
             plan_input["currentShared"] = Value::Object(current_shared);
             plan = plan_learning_updates(&plan_input);
         }

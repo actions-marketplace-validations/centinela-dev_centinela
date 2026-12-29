@@ -585,6 +585,9 @@ fn identifier_words(text: &str) -> Vec<String> {
     static CASE_CLASS: OnceLock<Regex> = OnceLock::new();
     static ESCAPE: OnceLock<Regex> = OnceLock::new();
     static HUMP: OnceLock<Regex> = OnceLock::new();
+    static QUANTIFIER: OnceLock<Regex> = OnceLock::new();
+    let quantifier =
+        QUANTIFIER.get_or_init(|| Regex::new(r"([A-Za-z])?\{([0-9]+)(?:,[0-9]*)?\}").unwrap());
     let case_class = CASE_CLASS.get_or_init(|| Regex::new(r"\[([A-Za-z])([A-Za-z])\]").unwrap());
     let escape = ESCAPE.get_or_init(|| Regex::new(r"\\[A-Za-z0-9]").unwrap());
     let hump = HUMP.get_or_init(|| Regex::new(r"([a-z0-9])([A-Z])|([A-Z])([A-Z][a-z])").unwrap());
@@ -593,12 +596,30 @@ fn identifier_words(text: &str) -> Vec<String> {
     let folded = case_class.replace_all(text, |c: &regex::Captures| {
         if c[1].eq_ignore_ascii_case(&c[2]) { c[2].to_owned() } else { c[0].to_owned() }
     });
-    let plain = escape.replace_all(&folded, " ");
+    let unescaped = escape.replace_all(&folded, " ");
+    // `l{2}` spells two letters; any other quantifier only separates.
+    let plain = quantifier.replace_all(&unescaped, |c: &regex::Captures| {
+        let times = c[2].parse::<usize>().unwrap_or(1).clamp(1, 8);
+        c.get(1).map_or_else(|| " ".to_owned(), |letter| letter.as_str().repeat(times))
+    });
     hump.replace_all(&plain, "$1$3 $2$4")
         .split(|c: char| !c.is_ascii_alphanumeric())
         .filter(|word| !word.is_empty())
         .map(str::to_ascii_lowercase)
         .collect()
+}
+
+/// Whether consecutive whole words join into `name`.
+fn words_spell(words: &[String], name: &str) -> bool {
+    (0..words.len()).any(|start| {
+        let mut joined = String::new();
+        words[start..].iter().any(|word| {
+            if joined.len() < name.len() {
+                joined.push_str(word);
+            }
+            joined == name
+        })
+    })
 }
 
 /// Whether an id or a regex names the repository, whatever the case and separators.
@@ -610,9 +631,17 @@ fn names_repo(text: &str, repo_name: &str) -> bool {
     if name.len() >= DISTINCTIVE_LEN {
         return words.concat().contains(&name);
     }
-    !name.is_empty()
-        && (0..words.len())
-            .any(|start| (start..words.len()).any(|end| words[start..=end].concat() == name))
+    !name.is_empty() && words_spell(&words, &name)
+}
+
+/// `names_repo` for rule text and paths, where a one-word name inside a longer word is usually
+/// a coincidence, such as `server` in `observer`.
+fn prose_names_repo(text: &str, repo_name: &str) -> bool {
+    let parts = identifier_words(repo_name);
+    if parts.len() > 1 {
+        return names_repo(text, repo_name);
+    }
+    parts.first().is_some_and(|name| words_spell(&identifier_words(text), name))
 }
 
 /// How a repository is named in shared memory: a private one only by a stable hash.
@@ -702,6 +731,13 @@ pub fn classify_scope(
         .unwrap_or_default();
     let text = format!("{rule_text} {paths_joined}");
 
+    // Neither field is redacted on the way out; a regex may also escape what a pattern names.
+    let field = |key: &str| candidate.get(key).and_then(Value::as_str).unwrap_or("");
+    let unescaped = field("pattern").replace('\\', "");
+    let private_key = [field("id"), field("pattern"), &unescaped]
+        .into_iter()
+        .any(|value| matches_private_patterns(value, private_patterns, None));
+
     let can_share =
         share_scope == "all" || (share_scope == "public-only" && (!is_private || !shared_is_public));
     let private_repo = is_private.then_some(repo_name).flatten();
@@ -709,6 +745,7 @@ pub fn classify_scope(
     if !can_share
         || repo_specific.is_match(&text)
         || matches_private_patterns(&text, private_patterns, private_repo)
+        || private_key
     {
         return ScopeClassification {
             scope: "repo".into(),
@@ -791,6 +828,16 @@ pub fn sanitize_shared_candidate(
         }
     }
     out
+}
+
+/// Whether a private rule's text or paths still name the repository once redacted.
+fn still_names_repo(candidate: &Value, private_patterns: &[String], repo_name: &str) -> bool {
+    let shared = sanitize_shared_candidate(candidate, true, private_patterns, Some(repo_name));
+    let paths = shared["paths"].as_array().into_iter().flatten();
+    std::iter::once(&shared["rule"])
+        .chain(paths)
+        .filter_map(Value::as_str)
+        .any(|value| prose_names_repo(value, repo_name))
 }
 
 /// Trims what JS `trim()` trims, so both engines cut the same text.
@@ -1808,12 +1855,20 @@ pub fn plan_learning_updates(input: &Value) -> Value {
             raw.get("pattern").and_then(Value::as_str),
             prior_risk.as_deref(),
         );
-        // Redacting a regex would change what it matches, so the rule stays in the repository.
+        // Hashing the id, not the rule, keeps it stable when the wording changes.
+        let shared_id = if is_private && names_repo(&id, repo_short) {
+            learning_id(&id)
+        } else {
+            id.clone()
+        };
+        // Redacting a regex would change what it matches, and other spellings of the name survive
+        // redaction, so either keeps the rule in the repository.
         if is_private
             && routed.scope != "repo"
-            && pattern.as_deref().is_some_and(|p| names_repo(p, repo_short))
+            && (pattern.as_deref().is_some_and(|p| names_repo(p, repo_short))
+                || still_names_repo(&raw, &private_patterns, repo_short))
         {
-            if existing_all.iter().any(|l| l["id"] == json!(id)) {
+            if existing_all.iter().any(|l| l["id"] == json!(id) || l["id"] == json!(shared_id)) {
                 continue;
             }
             routed = ScopeClassification {
@@ -1882,12 +1937,6 @@ pub fn plan_learning_updates(input: &Value) -> Value {
                 .unwrap_or_else(|| {
                     parse_learnings_doc(current_shared_map.and_then(|m| m.get(&target_key)))
                 });
-            // Hashing the id, not the rule, keeps it stable when the wording changes.
-            let shared_id = if is_private && names_repo(&id, repo_short) {
-                learning_id(&id)
-            } else {
-                id.clone()
-            };
             // Rules stored before ids were redacted still have the original one.
             let dup = doc
                 .get("learnings")
@@ -2353,6 +2402,9 @@ mod tests {
             r"SECRET[-_]?BILLING",
             r"[Ss]ecret[Bb]illing",
             "secretbilling",
+            "secret[-_]{0,1}billing",
+            r"SECRET\W{1,}BILLING",
+            r"secret_{2}bil{2}ing",
         ] {
             assert!(names_repo(text, "secret-billing"), "{text}");
         }
@@ -2360,6 +2412,17 @@ mod tests {
         assert!(names_repo(r"\bapi\.get", "api"));
         assert!(names_repo("useAPIClient", "api"));
         assert!(!names_repo("rapid-capitals", "api"));
+    }
+
+    #[test]
+    fn prose_names_a_one_word_repository_only_as_whole_words() {
+        for text in ["SecretBillingTable", "src/secret_billing/**", "the secretbillings table"] {
+            assert!(prose_names_repo(text, "secret-billing"), "{text}");
+        }
+        assert!(prose_names_repo("Start the HttpServer last.", "server"));
+        assert!(prose_names_repo("src/portavoz_core/**", "portavoz"));
+        assert!(!prose_names_repo("Disconnect every observer.", "server"));
+        assert!(!prose_names_repo("Capitalize rapid replies.", "api"));
     }
 
     #[test]
