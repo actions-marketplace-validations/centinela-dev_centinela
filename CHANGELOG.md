@@ -4,6 +4,17 @@ All notable changes to Centinela are documented in this file.
 
 ## [Unreleased]
 
+## [2.0.1] - 2026-12-29
+
+### Security
+- **Upgraded bundled SQLite (`rusqlite 0.44.0` / `libsqlite3-sys 0.41.0`):** addresses `RUSTSEC-2026-0459` (`CVE-2026-119375`) in `centinela-server` with SQLite `>= 3.54.0`.
+- **Confined MCP config reads and capped stdio frames (`rust/crates/centinela-cli/src/mcp.rs`):** `centinela_check_config` now rejects paths or symlinks escaping the containing git repository/workspace root and enforces a `256 KiB` file cap; `stdin` JSON-RPC line buffering is capped at `1 MiB` (returning `-32600` and draining cleanly through `\n`).
+
+### Fixed
+- **Graceful `SIGTERM` shutdown (`rust/crates/centinela-server/src/main.rs`):** handles `SIGTERM` alongside `SIGINT` with bounded request draining so Docker, Kubernetes, and systemd shut down cleanly without cutting SQLite WAL checkpoints short.
+- **MCP protocol negotiation & `doctor` deduplication (`rust/crates/centinela-cli/src/mcp.rs`, `rust/crates/centinela-cli/src/doctor.rs`):** negotiates `2025-11-25`, `2025-06-18`, and `2024-11-05` (omitting `structuredContent` for `2024-11-05` clients), reuses `centinela_ai::providers` in `doctor`, and fixes the stale Node requirement notice.
+- **Conditional Node/SDK setup in `action.yml` and reusable workflow cleanup (`action.yml`, `.github/workflows/reusable-centinela.yml`):** skips `actions/setup-node` and `npm ci` on native Rust PR/issue/WIF runs (running them only for learning runs or `CENTINELA_ENGINE=node`), hides `GITHUB_MODELS_TOKEN` from delegated Node runs, and removes `github-models-token` forwarding from `reusable-centinela.yml`.
+
 ## [2.0.0] - 2026-12-29
 
 ### Added

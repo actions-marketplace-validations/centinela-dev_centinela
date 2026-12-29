@@ -180,7 +180,7 @@ dependencies = [
 
 [[package]]
 name = "centinela-ai"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "base64 0.22.1",
  "centinela-core",
@@ -197,7 +197,7 @@ dependencies = [
 
 [[package]]
 name = "centinela-cli"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "centinela-ai",
  "centinela-context",
@@ -213,7 +213,7 @@ dependencies = [
 
 [[package]]
 name = "centinela-context"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "serde",
  "tree-sitter",
@@ -226,7 +226,7 @@ dependencies = [
 
 [[package]]
 name = "centinela-core"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "regex",
  "serde",
@@ -237,7 +237,7 @@ dependencies = [
 
 [[package]]
 name = "centinela-github"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "base64 0.22.1",
  "centinela-core",
@@ -254,7 +254,7 @@ dependencies = [
 
 [[package]]
 name = "centinela-server"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "axum",
  "base64 0.22.1",
