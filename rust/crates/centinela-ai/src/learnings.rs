@@ -1,16 +1,15 @@
 //! Self-learning signal/regression harvesting and AI distillation matching `src/lib/learnings.mjs`.
 
-use crate::providers::{AiError, ModelClient, ModelRequest, TokenUsage, resolve_model_for_provider};
+use crate::providers::{
+    AiError, ModelClient, ModelRequest, TokenUsage, resolve_model_for_provider,
+};
 use centinela_core::core::{slice_utf16, utf16_len};
 use centinela_core::glob::GlobMatcher;
-use centinela_core::learnings::{
-    ValidatedRegressions, checked_pattern, detect_regression_pulls, learning_id, sanitize_xml_text,
-    validate_regression_candidates,
-};
+use centinela_core::learnings::{detect_regression_pulls, learning_id, sanitize_xml_text};
 use centinela_core::time_util::{epoch_ms_to_iso8601, parse_iso8601_ms};
 use centinela_github::client::GitHubClient;
 use regex::Regex;
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
@@ -72,8 +71,10 @@ fn ignored_regression_paths() -> &'static GlobMatcher {
 fn rule_signal_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"(?i)\b(please|never|always|must|avoid|prefer|store|scope|drop|use|do not|don't)\b")
-            .expect("rule signal re")
+        Regex::new(
+            r"(?i)\b(please|never|always|must|avoid|prefer|store|scope|drop|use|do not|don't)\b",
+        )
+        .expect("rule signal re")
     })
 }
 
@@ -338,10 +339,7 @@ pub async fn harvest_regressions(
         .and_then(Value::as_i64)
         .unwrap_or(DEFAULT_REGRESSION_LOOKBACK_DAYS);
 
-    let closed = client
-        .closed_pulls(bounded_pulls)
-        .await
-        .unwrap_or_default();
+    let closed = client.closed_pulls(bounded_pulls).await.unwrap_or_default();
     if closed.is_empty() {
         return Vec::new();
     }
@@ -394,13 +392,18 @@ pub async fn harvest_regressions(
                     .is_some_and(|s| !s.is_empty())
                     || t.get("merged").and_then(Value::as_bool) == Some(true))
             {
-                let t_num = t.get("number").and_then(Value::as_u64).unwrap_or(target_num);
+                let t_num = t
+                    .get("number")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(target_num);
                 let target_files_raw = client.pull_files(t_num).await.unwrap_or_default();
                 let (t_names, t_diff) =
                     summarize_pr_diff(&target_files_raw, bounded_files, bounded_bytes);
                 regressed_names = t_names.clone();
-                let t_title =
-                    slice_utf16(t.get("title").and_then(Value::as_str).unwrap_or("").trim(), 200);
+                let t_title = slice_utf16(
+                    t.get("title").and_then(Value::as_str).unwrap_or("").trim(),
+                    200,
+                );
                 let t_body =
                     slice_utf16(t.get("body").and_then(Value::as_str).unwrap_or(""), 1_500);
                 regressed_pr = json!({
@@ -528,9 +531,14 @@ pub async fn harvest_signals(
         }
     }
 
-    let regressions =
-        harvest_regressions(client, config, repo, now_ms, HarvestRegressionsOptions::default())
-            .await;
+    let regressions = harvest_regressions(
+        client,
+        config,
+        repo,
+        now_ms,
+        HarvestRegressionsOptions::default(),
+    )
+    .await;
 
     let all_comments = client
         .repo_review_comments(Some(&since_iso), 500)
@@ -610,8 +618,8 @@ pub async fn harvest_signals(
         } else {
             let lower_login = user_login.unwrap_or("").to_lowercase();
             let assoc = c.get("author_association").and_then(Value::as_str);
-            let is_maintainer = maintainers.contains(&lower_login)
-                || matches!(assoc, Some("OWNER" | "MEMBER"));
+            let is_maintainer =
+                maintainers.contains(&lower_login) || matches!(assoc, Some("OWNER" | "MEMBER"));
             if is_maintainer && utf16_len(body) >= 35 && rule_signal_re().is_match(body) {
                 maintainer_comments.push(json!({
                     "pr": pr_number,
@@ -623,8 +631,8 @@ pub async fn harvest_signals(
         }
     }
 
-    let harvested_at = epoch_ms_to_iso8601(now_ms)
-        .unwrap_or_else(|| "1970-01-01T00:00:00.000Z".to_owned());
+    let harvested_at =
+        epoch_ms_to_iso8601(now_ms).unwrap_or_else(|| "1970-01-01T00:00:00.000Z".to_owned());
     json!({
         "maintainerComments": maintainer_comments,
         "feedback": feedback,
@@ -637,14 +645,12 @@ pub async fn harvest_signals(
     })
 }
 
-#[derive(Debug, Clone)]
-pub struct DistillSignalsOutcome {
-    /// Validated candidates with risky regex patterns cleared to `null`.
-    pub candidates: Option<Vec<Value>>,
-    /// Candidates carrying the raw trimmed pattern so `plan_learning_updates` can record `droppedPatterns`.
-    pub plan_candidates: Option<Vec<Value>>,
+/// Unchecked model output: `plan_learning_updates` validates it and records why a pattern was dropped.
+#[derive(Debug, Clone, Default)]
+pub struct Distilled {
+    /// `None` when there was nothing to distill or the reply was unreadable.
+    pub candidates: Option<Value>,
     pub usage: TokenUsage,
-    pub error: Option<String>,
 }
 
 fn distill_model_name(model: &ModelClient, config: &Value) -> String {
@@ -668,19 +674,14 @@ pub async fn distill_signals_with_ai(
     existing_learnings: &[Value],
     stacks: &[String],
     config: &Value,
-) -> Result<DistillSignalsOutcome, AiError> {
+) -> Result<Distilled, AiError> {
     let comments = signals
         .get("maintainerComments")
         .and_then(Value::as_array)
         .map(Vec::as_slice)
         .unwrap_or(&[]);
     if comments.is_empty() {
-        return Ok(DistillSignalsOutcome {
-            candidates: None,
-            plan_candidates: None,
-            usage: TokenUsage::default(),
-            error: None,
-        });
+        return Ok(Distilled::default());
     }
 
     let comments_block = comments
@@ -742,88 +743,49 @@ pub async fn distill_signals_with_ai(
 
     let cleaned = strip_code_fences(resp.first_text().unwrap_or(""));
     let Ok(parsed) = serde_json::from_str::<Value>(cleaned) else {
-        return Ok(DistillSignalsOutcome {
+        return Ok(Distilled {
             candidates: None,
-            plan_candidates: None,
             usage: resp.usage,
-            error: Some("unreadable".to_owned()),
         });
     };
 
-    let mut safe_candidates = Vec::new();
-    let mut plan_candidates = Vec::new();
-    if let Some(arr) = parsed.get("candidates").and_then(Value::as_array) {
-        for c in arr {
-            let Some(obj) = c.as_object() else {
-                continue;
-            };
-            let rule = obj
-                .get("rule")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .unwrap_or("");
-            if rule.is_empty() {
-                continue;
-            }
-            let raw_id = obj.get("id").and_then(Value::as_str).unwrap_or("");
-            let id = if distill_id_re().is_match(raw_id) {
-                raw_id.to_owned()
-            } else {
-                learning_id(rule)
-            };
-            let raw_pattern = obj
-                .get("pattern")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-            let (checked_pat, _) = checked_pattern(raw_pattern, None);
-            let source_pr = obj.get("sourcePr").and_then(Value::as_u64).unwrap_or(0);
-            let origin = if source_pr > 0 {
-                json!({ "pr": source_pr })
-            } else {
-                Value::Null
-            };
-            let base = |pat: Option<&str>| {
-                let mut m = Map::new();
-                m.insert("id".into(), json!(id));
-                m.insert(
-                    "scope".into(),
-                    obj.get("scope").cloned().unwrap_or(Value::Null),
-                );
-                m.insert(
-                    "stacks".into(),
-                    obj.get("stacks").cloned().unwrap_or_else(|| json!([])),
-                );
-                m.insert(
-                    "paths".into(),
-                    obj.get("paths").cloned().unwrap_or_else(|| json!([])),
-                );
-                m.insert(
-                    "category".into(),
-                    obj.get("category").cloned().unwrap_or(Value::Null),
-                );
-                m.insert(
-                    "severity".into(),
-                    obj.get("severity").cloned().unwrap_or(Value::Null),
-                );
-                m.insert("rule".into(), json!(rule));
-                m.insert(
-                    "pattern".into(),
-                    pat.map(|s| json!(s)).unwrap_or(Value::Null),
-                );
-                m.insert("origin".into(), origin.clone());
-                Value::Object(m)
-            };
-            safe_candidates.push(base(checked_pat.as_deref()));
-            plan_candidates.push(base(raw_pattern));
+    let mut candidates = Vec::new();
+    for c in parsed
+        .get("candidates")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let rule = c.get("rule").and_then(Value::as_str).unwrap_or("").trim();
+        if rule.is_empty() {
+            continue;
         }
+        let id = c
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|id| distill_id_re().is_match(id))
+            .map_or_else(|| learning_id(rule), str::to_owned);
+        let origin = c
+            .get("sourcePr")
+            .and_then(Value::as_u64)
+            .filter(|&pr| pr > 0)
+            .map(|pr| json!({ "pr": pr }));
+        candidates.push(json!({
+            "id": id,
+            "scope": c["scope"],
+            "stacks": c["stacks"],
+            "paths": c["paths"],
+            "category": c["category"],
+            "severity": c["severity"],
+            "rule": rule,
+            "pattern": c["pattern"],
+            "origin": origin,
+        }));
     }
 
-    Ok(DistillSignalsOutcome {
-        candidates: Some(safe_candidates),
-        plan_candidates: Some(plan_candidates),
+    Ok(Distilled {
+        candidates: Some(Value::Array(candidates)),
         usage: resp.usage,
-        error: None,
     })
 }
 
@@ -852,7 +814,8 @@ pub fn build_regression_prompt(
         .map(|r| {
             let id = r.get("id").and_then(Value::as_str).unwrap_or("");
             let lang = r.get("language").and_then(Value::as_str).unwrap_or("");
-            let pat = sanitize_xml_text(r.get("pattern").and_then(Value::as_str).unwrap_or(""), 200);
+            let pat =
+                sanitize_xml_text(r.get("pattern").and_then(Value::as_str).unwrap_or(""), 200);
             format!("- {id} ({lang}): {pat}")
         })
         .collect::<Vec<_>>()
@@ -947,8 +910,15 @@ pub fn build_regression_prompt(
                 "<pr_body>\n{}\n</pr_body>",
                 sanitize_xml_text(o.get("body").and_then(Value::as_str).unwrap_or(""), 1_500)
             ));
-            if let Some(diff) = o.get("diff").and_then(Value::as_str).filter(|s| !s.is_empty()) {
-                parts.push(format!("<diff>\n{}\n</diff>", sanitize_xml_text(diff, 8_000)));
+            if let Some(diff) = o
+                .get("diff")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                parts.push(format!(
+                    "<diff>\n{}\n</diff>",
+                    sanitize_xml_text(diff, 8_000)
+                ));
             }
             parts.push("</regressed_pr>".to_owned());
         }
@@ -989,7 +959,10 @@ pub fn build_regression_prompt(
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
         {
-            parts.push(format!("<diff>\n{}\n</diff>", sanitize_xml_text(diff, 8_000)));
+            parts.push(format!(
+                "<diff>\n{}\n</diff>",
+                sanitize_xml_text(diff, 8_000)
+            ));
         }
         parts.push("</revert_or_hotfix_pr>".to_owned());
         parts.push("</regression>".to_owned());
@@ -999,17 +972,7 @@ pub fn build_regression_prompt(
     (REGRESSION_DISTILL_SYSTEM.to_owned(), sections.join("\n\n"))
 }
 
-#[derive(Debug, Clone)]
-pub struct DistillRegressionsOutcome {
-    pub validated: ValidatedRegressions,
-    /// Raw parsed model JSON so `plan_learning_updates` validates once and preserves dropped-pattern reasons.
-    pub raw_candidates: Option<Value>,
-    pub usage: TokenUsage,
-    pub error: Option<String>,
-}
-
 /// Synthesizes prevention candidates (learnings, ast-grep rules, pathInstructions) from regressions.
-#[allow(clippy::too_many_arguments)]
 pub async fn distill_regressions_with_ai(
     model: &ModelClient,
     regressions: &[Value],
@@ -1018,20 +981,9 @@ pub async fn distill_regressions_with_ai(
     existing_path_instructions: &[Value],
     stacks: &[String],
     config: &Value,
-    repo: &str,
-) -> Result<DistillRegressionsOutcome, AiError> {
-    let empty_validated = ValidatedRegressions {
-        learnings: Vec::new(),
-        ast_grep_candidates: Vec::new(),
-        path_instruction_candidates: Vec::new(),
-    };
+) -> Result<Distilled, AiError> {
     if regressions.is_empty() {
-        return Ok(DistillRegressionsOutcome {
-            validated: empty_validated,
-            raw_candidates: None,
-            usage: TokenUsage::default(),
-            error: None,
-        });
+        return Ok(Distilled::default());
     }
 
     let (system, user) = build_regression_prompt(
@@ -1055,30 +1007,9 @@ pub async fn distill_regressions_with_ai(
         .await?;
 
     let cleaned = strip_code_fences(resp.first_text().unwrap_or(""));
-    let Ok(parsed) = serde_json::from_str::<Value>(cleaned) else {
-        return Ok(DistillRegressionsOutcome {
-            validated: empty_validated,
-            raw_candidates: None,
-            usage: resp.usage,
-            error: Some("unreadable".to_owned()),
-        });
-    };
-
-    let repo_short = repo.rsplit('/').next().unwrap_or("");
-    let validated = validate_regression_candidates(
-        Some(&parsed),
-        regressions,
-        existing_learnings,
-        existing_ast_grep,
-        existing_path_instructions,
-        repo_short,
-    );
-
-    Ok(DistillRegressionsOutcome {
-        validated,
-        raw_candidates: Some(parsed),
+    Ok(Distilled {
+        candidates: serde_json::from_str(cleaned).ok(),
         usage: resp.usage,
-        error: None,
     })
 }
 
@@ -1221,7 +1152,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn distill_signals_clears_redos_patterns_and_tracks_usage() {
+    async fn distill_signals_keeps_raw_patterns_for_the_plan_and_tracks_usage() {
         let srv = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/chat/completions"))
@@ -1273,10 +1204,10 @@ mod tests {
         .unwrap();
         assert_eq!(out.usage.input_tokens, 120);
         assert_eq!(out.usage.output_tokens, 45);
-        let safe = out.candidates.unwrap();
-        assert_eq!(safe.len(), 1);
-        assert_eq!(safe[0]["pattern"], Value::Null);
-        let raw = out.plan_candidates.unwrap();
-        assert_eq!(raw[0]["pattern"], "(a+)+$");
+        let candidates = out.candidates.unwrap();
+        assert_eq!(candidates[0]["id"], "require-fetch-timeout");
+        assert_eq!(candidates[0]["origin"], json!({ "pr": 18 }));
+        // The plan drops it and reports the reason.
+        assert_eq!(candidates[0]["pattern"], "(a+)+$");
     }
 }

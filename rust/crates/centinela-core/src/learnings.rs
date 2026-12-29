@@ -974,10 +974,7 @@ pub fn learning_id(text: &str) -> String {
 }
 
 /// Checks a candidate pattern against length cap and static ReDoS analyzer.
-pub fn checked_pattern(
-    pattern: Option<&str>,
-    prior_risk: Option<&str>,
-) -> (Option<String>, Option<String>) {
+fn checked_pattern(pattern: Option<&str>, prior_risk: Option<&str>) -> (Option<String>, Option<String>) {
     let trimmed = pattern.map(str::trim).filter(|s| !s.is_empty());
     let Some(pat) = trimmed else {
         return (None, prior_risk.map(str::to_owned));

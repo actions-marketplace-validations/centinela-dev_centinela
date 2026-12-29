@@ -42,7 +42,7 @@ use centinela_core::commands::{
     wants_again, wants_all, wants_full,
 };
 use centinela_core::config::{
-    RETIRED_AI_PROVIDER, merge, parse_config_with_warn, parse_remote_ref, resolve_config,
+    RETIRED_AI_PROVIDER, RemoteRef, merge, parse_config_with_warn, parse_remote_ref, resolve_config,
 };
 use centinela_core::core::{
     Finding, ParsedMarker, compare_findings, is_first_timer, parse_marker, read_marker,
@@ -1212,6 +1212,41 @@ struct Learned {
     glossary: BTreeMap<String, Vec<GlossaryEntry>>,
 }
 
+fn local_learnings_path(config: &Value) -> &str {
+    config
+        .pointer("/learnings/localPath")
+        .and_then(Value::as_str)
+        .filter(|p| !p.is_empty())
+        .unwrap_or(".github/centinela/learnings.json")
+}
+
+fn shared_learnings_dir(shared: &RemoteRef) -> &str {
+    match shared.path.trim_end_matches('/') {
+        "" => "learnings",
+        path => path,
+    }
+}
+
+/// The readable shared documents, keyed by their path under the shared directory.
+async fn shared_learning_texts(
+    client: &GitHubClient,
+    shared: &RemoteRef,
+    stacks: &[String],
+) -> Vec<(String, String)> {
+    let dir = shared_learnings_dir(shared);
+    let mut keys = vec!["global.json".to_owned()];
+    keys.extend(stacks.iter().map(|id| format!("stacks/{id}.json")));
+    let mut texts = Vec::new();
+    for key in keys {
+        let file = format!("{dir}/{key}");
+        let text = client.external_file_at(&shared.repo, &file, &shared.r#ref);
+        if let Some(text) = text.await.ok().flatten() {
+            texts.push((key, text));
+        }
+    }
+    texts
+}
+
 /// Merges shared (global and per-stack) and repository learnings.
 async fn load_learnings(
     client: &GitHubClient,
@@ -1234,22 +1269,10 @@ async fn load_learnings(
         .and_then(Value::as_str)
         .and_then(parse_remote_ref)
     {
-        let prefix = match shared.path.trim_end_matches('/') {
-            "" => "learnings",
-            path => path,
-        };
-        let mut files = vec![format!("{prefix}/global.json")];
-        files.extend(stacks.iter().map(|id| format!("{prefix}/stacks/{id}.json")));
-        for file in files {
-            let text = client.external_file_at(&shared.repo, &file, &shared.r#ref);
-            texts.extend(text.await.ok().flatten());
-        }
+        let docs = shared_learning_texts(client, &shared, &stacks).await;
+        texts.extend(docs.into_iter().map(|(_, text)| text));
     }
-    let local_path = config
-        .pointer("/learnings/localPath")
-        .and_then(Value::as_str)
-        .filter(|p| !p.is_empty())
-        .unwrap_or(".github/centinela/learnings.json");
+    let local_path = local_learnings_path(config);
     texts.extend(client.file_at(local_path, git_ref).await.ok().flatten());
 
     let layers: Vec<Value> = texts
@@ -3591,17 +3614,7 @@ pub async fn run_command(
             react(if ok { "+1" } else { "confused" }).await?;
         }
         "learn" => {
-            let learn_lang = match config.pointer("/language/output").and_then(Value::as_str) {
-                Some("en") => "en",
-                Some("es") => "es",
-                _ => {
-                    if command.language == "es" {
-                        "es"
-                    } else {
-                        "en"
-                    }
-                }
-            };
+            let learn_lang = learn_language(config, Some(&command.language));
             let learned = match run_learn(
                 options,
                 !options.dry_run,
@@ -4235,6 +4248,16 @@ pub struct LearnOutcome {
     pub shared_pr_url: Option<String>,
 }
 
+/// The configured output language, else the language of the request.
+fn learn_language(config: &Value, requested: Option<&str>) -> &'static str {
+    match config.pointer("/language/output").and_then(Value::as_str) {
+        Some("en") => "en",
+        Some("es") => "es",
+        _ if requested == Some("es") => "es",
+        _ => "en",
+    }
+}
+
 /// Native self-learning pass matching `src/centinela.mjs:runLearn`.
 pub async fn run_learn(
     options: &RunOptions,
@@ -4245,17 +4268,7 @@ pub async fn run_learn(
 ) -> Result<LearnOutcome, String> {
     let client = &options.client;
     let config = &options.config;
-    let ui_language = match config.pointer("/language/output").and_then(Value::as_str) {
-        Some("en") => "en",
-        Some("es") => "es",
-        _ => {
-            if language == Some("es") {
-                "es"
-            } else {
-                "en"
-            }
-        }
-    };
+    let ui_language = learn_language(config, language);
     let formality = if config.pointer("/language/formality").and_then(Value::as_str) == Some("tu") {
         "tu"
     } else {
@@ -4271,11 +4284,7 @@ pub async fn run_learn(
         .and_then(Value::as_str)
         .unwrap_or("main");
     let is_private = repo_info.get("private").and_then(Value::as_bool) == Some(true);
-    let local_path = config
-        .pointer("/learnings/localPath")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(".github/centinela/learnings.json");
+    let local_path = local_learnings_path(config);
 
     let (local_text, (packs, tracked)) = tokio::join!(
         async { client.file_at(local_path, base_branch).await.ok().flatten() },
@@ -4303,25 +4312,12 @@ pub async fn run_learn(
     let active_stacks = learning_stacks_for(&packs, &tracked);
     let mut current_shared = Map::new();
     if let Some(ref sr) = shared_ref {
-        let trimmed = sr.path.trim_end_matches('/');
-        let prefix = if trimmed.is_empty() {
-            "learnings/".to_owned()
-        } else {
-            format!("{trimmed}/")
-        };
-        let mut keys = vec!["global.json".to_owned()];
-        keys.extend(active_stacks.iter().map(|s| format!("stacks/{s}.json")));
-        for key in keys {
-            if let Ok(Some(text)) = client
-                .external_file_at(&sr.repo, &format!("{prefix}{key}"), &sr.r#ref)
-                .await
-            {
-                current_shared.insert(key, parse_learnings_doc(Some(&Value::String(text))));
-            }
+        for (key, text) in shared_learning_texts(client, sr, &active_stacks).await {
+            current_shared.insert(key, parse_learnings_doc(Some(&Value::String(text))));
         }
     }
 
-    let mut distilled: Option<Vec<Value>> = None;
+    let mut distilled: Option<Value> = None;
     let mut regression_candidates: Option<Value> = None;
     let comment_count = signals
         .get("maintainerComments")
@@ -4366,9 +4362,7 @@ pub async fn run_learn(
                                     res.usage.input_tokens, res.usage.output_tokens
                                 ));
                             }
-                            if let Some(cands) = res.plan_candidates {
-                                distilled = Some(cands);
-                            }
+                            distilled = res.candidates;
                         }
                         Err(err) => {
                             log(format!(
@@ -4396,7 +4390,6 @@ pub async fn run_learn(
                         &existing_pi,
                         &active_stacks,
                         config,
-                        &options.repo,
                     )
                     .await
                     {
@@ -4407,9 +4400,7 @@ pub async fn run_learn(
                                     res.usage.input_tokens, res.usage.output_tokens
                                 ));
                             }
-                            if res.error.is_none() {
-                                regression_candidates = res.raw_candidates;
-                            }
+                            regression_candidates = res.candidates;
                         }
                         Err(err) => {
                             log(format!(
@@ -4431,8 +4422,8 @@ pub async fn run_learn(
         "currentLocal": current_local,
         "currentShared": Value::Object(current_shared),
         "signals": signals,
-        "candidates": distilled.map(Value::Array).unwrap_or(Value::Null),
-        "regressionCandidates": regression_candidates.unwrap_or(Value::Null),
+        "candidates": distilled,
+        "regressionCandidates": regression_candidates,
         "stacks": active_stacks,
         "repo": options.repo,
         "isPrivate": is_private,
@@ -4533,12 +4524,7 @@ pub async fn run_learn(
                 .to_owned()
         };
         let shared_branch = format!("chore/centinela-learnings-{source_label}");
-        let trimmed = sr.path.trim_end_matches('/');
-        let prefix = if trimmed.is_empty() {
-            "learnings/".to_owned()
-        } else {
-            format!("{trimmed}/")
-        };
+        let dir = shared_learnings_dir(sr);
         client
             .ensure_branch(Some(&sr.repo), &shared_branch, &sr.r#ref)
             .await
@@ -4548,7 +4534,7 @@ pub async fn run_learn(
             client
                 .upsert_repo_file(
                     Some(&sr.repo),
-                    &format!("{prefix}{key}"),
+                    &format!("{dir}/{key}"),
                     &format!("{doc_json}\n"),
                     &shared_branch,
                     &format!("chore(centinela): update {key} from {source_label}"),
@@ -4676,8 +4662,7 @@ pub fn run_action(args: &[String]) -> ExitCode {
             .unwrap_or("centinela");
         let client = GitHubClient::with_base_url(&token, &repo, status_ctx, api_base)
             .map_err(|e| e.to_string())?;
-        if target.kind != "lifecycle" && target.kind != "learn" && !relevant_event(&target, &config)
-        {
+        if target.kind != "lifecycle" && !relevant_event(&target, &config) {
             println!(
                 "label {} does not affect the review",
                 target.event_label.as_deref().unwrap_or("")
@@ -4748,7 +4733,7 @@ pub fn run_action(args: &[String]) -> ExitCode {
                 && let Err(err) =
                     run_learn(&options, !options.dry_run, None, now_ms, &mut log).await
             {
-                log(format!("weekly learning run failed: {err}"));
+                log(format!("weekly learning pass failed: {err}"));
             }
             return Ok(());
         }

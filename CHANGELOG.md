@@ -4,6 +4,9 @@ All notable changes to Centinela are documented in this file.
 
 ## [Unreleased]
 
+### Changed
+- **Native learning runs (`rust/crates/centinela-cli`, `rust/crates/centinela-ai`, `action.yml`):** `--learn`, the weekly learning PR, `/centinela learn` and the `centinela: learn` label now run in the Rust binary. The Action sets up Node.js and the Claude SDK only with `CENTINELA_ENGINE=node`.
+
 ## [2.0.1] - 2026-12-29
 
 ### Security
