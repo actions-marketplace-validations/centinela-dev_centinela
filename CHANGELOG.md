@@ -4,6 +4,8 @@ All notable changes to Centinela are documented in this file.
 
 ## [Unreleased]
 
+## [1.16.4] - 2026-12-28
+
 ### Security
 - **Images, HTML and mentions in comments (`src/lib/core.mjs`, `src/lib/ai.mjs`, `src/lib/conversation.mjs`, `src/lib/issues.mjs`, `src/lib/learnings.mjs`, `src/lib/render.mjs`):** fixed several ways in which text written by a model, or a file name, could still show an image, raw HTML or a mention in a comment. Code spans are now found the way GitHub finds them, a backtick without a pair or a link left open is escaped so it cannot affect the text after it, and a file name stays in one code span. The native engine gets the same fix.
 
