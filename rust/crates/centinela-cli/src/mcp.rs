@@ -4,8 +4,9 @@
 //! config validation, and repository diagnostics directly to coding agents.
 
 use crate::doctor::{diagnose_repo, is_valid_repo_arg};
+use crate::git::repo_root_of;
 use crate::process::unicode_env;
-use crate::review::{GitLocalSource, format_review_output, git_root, review_local_repo};
+use crate::review::{ConfigInput, GitLocalSource, format_review_output, review_local_repo};
 use centinela_context::{ChangedFileLines, ContextGraph, LanguageId, TouchedLines};
 use centinela_core::config::parse_config_with_warn;
 use centinela_core::core::{added_lines, deletion_gaps};
@@ -36,7 +37,7 @@ fn tool_definitions() -> Value {
                     "dir": { "type": "string", "description": "Repository directory (defaults to current working directory)." },
                     "staged": { "type": "boolean", "description": "Review only staged index changes." },
                     "base": { "type": "string", "description": "Review changes against a base git ref (e.g. main)." },
-                    "config": { "type": "string", "description": "Optional path to a centinela.json config file." },
+                    "config": { "type": "string", "description": "Optional config file inside the git repository that contains dir, relative to dir, at most 256 KiB." },
                     "format": { "type": "string", "enum": ["json", "text", "prompt"], "description": "Output format (defaults to json)." }
                 },
                 "additionalProperties": false
@@ -82,7 +83,7 @@ fn tool_definitions() -> Value {
                 "type": "object",
                 "properties": {
                     "dir": { "type": "string", "description": "Repository directory (defaults to current working directory)." },
-                    "config": { "type": "string", "description": "Optional config file path." },
+                    "config": { "type": "string", "description": "Optional config file inside the git repository that contains dir, relative to dir, at most 256 KiB." },
                     "repo": { "type": "string", "description": "Optional owner/name override for event policy checks." },
                     "offline": { "type": "boolean", "description": "Skip GitHub API checks (defaults to true in MCP mode)." }
                 },
@@ -273,10 +274,11 @@ fn build_context_graph_for_repo(args: &Value) -> Result<Value, String> {
     Ok(report)
 }
 
-/// Reads a config file of at most `MAX_CONFIG_BYTES` inside the git repository that contains `dir`.
-/// Missing and outside paths get the same error, so callers cannot probe which files exist elsewhere.
-fn read_repo_config(dir: &str, path: Option<&str>) -> Result<String, String> {
-    let root = git_root(Path::new(dir))?.ok_or_else(|| {
+/// Reads a config file of at most `MAX_CONFIG_BYTES` inside the git repository that contains `dir`,
+/// returning its real path and contents. A missing path and one that resolves outside get the same
+/// error; a path that leaves and comes back still shows whether the outside directories exist.
+fn read_repo_config(dir: &str, path: Option<&str>) -> Result<(PathBuf, String), String> {
+    let root = repo_root_of(dir).ok_or_else(|| {
         format!("centinela: no git repository contains {dir}: pass dir with a directory inside one")
     })?;
     let target = match path {
@@ -298,7 +300,35 @@ fn read_repo_config(dir: &str, path: Option<&str>) -> Result<String, String> {
     if raw.len() as u64 > MAX_CONFIG_BYTES {
         return Err(format!("centinela: config file exceeds {MAX_CONFIG_BYTES} bytes: {path}"));
     }
-    String::from_utf8(raw).map_err(|e| format!("centinela: {e}"))
+    let text = String::from_utf8(raw).map_err(|e| format!("centinela: {e}"))?;
+    Ok((real, text))
+}
+
+/// Whether something stands where the default config goes, counting a dangling or outside link so
+/// that it is reported instead of silently replaced by the defaults.
+fn has_default_config(dir: &str) -> bool {
+    let root = repo_root_of(dir)
+        .or_else(|| fs::canonicalize(dir).ok())
+        .unwrap_or_else(|| PathBuf::from(dir));
+    let parent = root.join(".github");
+    let parent_leaves = parent.is_symlink()
+        && !fs::canonicalize(&parent).is_ok_and(|real| real.starts_with(&root));
+    parent_leaves || root.join(DEFAULT_CONFIG_PATH).symlink_metadata().is_ok()
+}
+
+fn config_arg(args: &Value) -> Option<&str> {
+    args.get("config")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+}
+
+/// The config of review and doctor, read here so nothing opens a path again.
+fn config_input(dir: &str, args: &Value) -> Result<ConfigInput<'static>, String> {
+    let path = config_arg(args);
+    if path.is_none() && !has_default_config(dir) {
+        return Ok(ConfigInput::Absent);
+    }
+    read_repo_config(dir, path).map(|(path, text)| ConfigInput::Read { path, text })
 }
 
 /// Clients may show only the text, so warnings must be there too.
@@ -324,10 +354,7 @@ fn call_tool(name: &str, args: &Value) -> Result<Value, String> {
             if staged && base.is_some() {
                 return Err("pass either staged or base, not both".into());
             }
-            let config = args
-                .get("config")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty());
+            let config = config_input(dir_str, args)?;
             let format = args
                 .get("format")
                 .and_then(Value::as_str)
@@ -371,7 +398,7 @@ fn call_tool(name: &str, args: &Value) -> Result<Value, String> {
                 .get("path")
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty());
-            let raw = read_repo_config(dir, path)?;
+            let (_, raw) = read_repo_config(dir, path)?;
             let path = path.unwrap_or(DEFAULT_CONFIG_PATH);
             let mut warnings = Vec::new();
             let config = parse_config_with_warn(&raw, &mut |w| warnings.push(w))?;
@@ -393,10 +420,6 @@ fn call_tool(name: &str, args: &Value) -> Result<Value, String> {
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
                 .unwrap_or(".");
-            let config = args
-                .get("config")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty());
             let repo = args
                 .get("repo")
                 .and_then(Value::as_str)
@@ -407,6 +430,11 @@ fn call_tool(name: &str, args: &Value) -> Result<Value, String> {
                 return Err(format!(r#"invalid repo "{r}" (expected owner/name)"#));
             }
             let offline = args.get("offline").and_then(Value::as_bool).unwrap_or(true);
+            // A bad default is a finding to report; a bad `config` argument is a bad request.
+            let config = match config_input(dir, args) {
+                Err(error) if config_arg(args).is_none() => ConfigInput::Refused(error),
+                config => config?,
+            };
             let report = diagnose_repo(dir, config, repo, offline, &unicode_env());
             let text = serde_json::to_string_pretty(&report).unwrap_or_default();
             Ok(json!({

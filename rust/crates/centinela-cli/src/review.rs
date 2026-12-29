@@ -2,6 +2,7 @@
 
 use crate::args::parse_args;
 use crate::external_tools::{find_ast_grep_findings, find_typos};
+use crate::git;
 use crate::process::capture;
 use centinela_ai::budget::{CHARS_PER_TOKEN, MAX_RULES_CHARS};
 use centinela_ai::providers::{
@@ -31,7 +32,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode};
+use std::process::ExitCode;
 use std::time::Duration;
 
 const REVIEW_USAGE: &str = "Usage:\n  centinela review [--dir .] [--staged | --base <ref>] [--format text|json|prompt]\n                   [--ai] [--config <path>] [--no-fail]";
@@ -68,7 +69,7 @@ fn is_safe_ref(r: &str) -> bool {
 }
 
 fn run_git(dir: &Path, args: &[&str]) -> Result<String, String> {
-    let out = capture(Command::new("git").args(args).current_dir(dir), GIT_TIMEOUT)
+    let out = capture(&mut git::command(dir, args, None)?, GIT_TIMEOUT)
         .map_err(|e| format!("git failed: {e}"))?;
     if out.status.is_none() {
         return Err(format!("git {} timed out", args.join(" ")));
@@ -84,7 +85,7 @@ fn safe_git_show(dir: &Path, spec: &str) -> Option<String> {
 }
 
 /// Root of the git repository that contains `dir`, or `None` outside one.
-pub fn git_root(dir: &Path) -> Result<Option<PathBuf>, String> {
+fn git_root(dir: &Path) -> Result<Option<PathBuf>, String> {
     match run_git(dir, &["rev-parse", "--show-toplevel"]) {
         Ok(out) if !out.trim().is_empty() => {
             let p = PathBuf::from(out.trim());
@@ -112,6 +113,10 @@ impl GitLocalSource {
             && !is_safe_ref(b)
         {
             return Err(format!(r#"centinela review: invalid --base ref "{b}""#));
+        }
+        // Checked here too, so a refusal is reported instead of reading as "not a repository".
+        if let Some(error) = git::refusal(&start_dir, std::env::var_os("GIT_DIR").is_some()) {
+            return Err(error);
         }
         let root = git_root(&start_dir)?.unwrap_or(start_dir);
         let has_head = run_git(&root, &["rev-parse", "--verify", "HEAD"]).is_ok();
@@ -205,7 +210,6 @@ impl GitLocalSource {
             "--dst-prefix=b/",
             "--unified=3",
             "--no-color",
-            "--no-ext-diff",
         ];
         let range: String;
         if self.staged {
@@ -264,11 +268,29 @@ impl GitLocalSource {
     }
 }
 
+/// Where a review or diagnosis takes its config from.
+pub enum ConfigInput<'a> {
+    /// A file the caller named, or the repository's own when `None`.
+    Path(Option<&'a str>),
+    /// A file already read and checked; it is not opened again.
+    Read { path: PathBuf, text: String },
+    /// The caller found no config file; nothing is opened.
+    Absent,
+    /// The caller would not read the config file, for this reason.
+    Refused(String),
+}
+
 fn load_local_config(
     root: &Path,
-    config_file: Option<&str>,
+    config: &ConfigInput,
     warn: &mut dyn FnMut(String),
 ) -> Result<Value, String> {
+    let config_file = match config {
+        ConfigInput::Path(path) => *path,
+        ConfigInput::Read { text, .. } => return parse_config_with_warn(text, warn),
+        ConfigInput::Absent => return resolve_config_with_warn(&json!({}), warn),
+        ConfigInput::Refused(error) => return Err(error.clone()),
+    };
     let target = match config_file {
         Some(cf) => PathBuf::from(cf),
         None => root.join(".github/centinela.json"),
@@ -362,10 +384,10 @@ pub fn review_local_repo(
     dir: &Path,
     staged: bool,
     base: Option<&str>,
-    config_file: Option<&str>,
+    config: ConfigInput,
     warn: &mut dyn FnMut(String),
 ) -> Result<LocalReviewResult, String> {
-    review_local_repo_with_ai(dir, staged, base, config_file, false, warn)
+    review_local_repo_with_ai(dir, staged, base, config, false, warn)
 }
 
 /// Runs local repository review with optional native `--ai` review and verification.
@@ -373,12 +395,12 @@ pub fn review_local_repo_with_ai(
     dir: &Path,
     staged: bool,
     base: Option<&str>,
-    config_file: Option<&str>,
+    config: ConfigInput,
     ai: bool,
     warn: &mut dyn FnMut(String),
 ) -> Result<LocalReviewResult, String> {
     let source = GitLocalSource::open(dir, staged, base)?;
-    let config = load_local_config(&source.root, config_file, warn)?;
+    let config = load_local_config(&source.root, &config, warn)?;
     let diff_files = source.pull_files()?;
     if diff_files.is_empty() {
         return Ok(LocalReviewResult {
@@ -868,7 +890,7 @@ pub fn run_review(args: &[String]) -> ExitCode {
         Path::new(parsed.non_empty("dir").unwrap_or(".")),
         staged,
         base,
-        parsed.value("config"),
+        ConfigInput::Path(parsed.value("config")),
         parsed.flag("ai"),
         &mut |w| eprintln!("{w}"),
     ) {

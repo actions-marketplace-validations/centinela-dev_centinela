@@ -1,7 +1,9 @@
 //! Native `centinela doctor` environment and repository diagnostics matching `src/cli-doctor.mjs`.
 
 use crate::args::parse_args;
+use crate::git;
 use crate::process::{Captured, capture, unicode_env};
+use crate::review::ConfigInput;
 use centinela_ai::providers::{
     ProviderEnv, invalid_provider_setting, resolve_provider, retired_provider_setting,
 };
@@ -78,7 +80,11 @@ fn probe_binary(bin: &str, args: &[&str], cwd: Option<&Path>, env: &HashMap<Stri
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
     }
-    match capture(&mut cmd, PROBE_TIMEOUT) {
+    probe(&mut cmd)
+}
+
+fn probe(cmd: &mut Command) -> ProbeResult {
+    match capture(cmd, PROBE_TIMEOUT) {
         Ok(out) => {
             let first_line = out
                 .stdout
@@ -505,7 +511,7 @@ fn check_event_policy(
 
 pub fn diagnose_repo(
     dir: &str,
-    config_file: Option<&str>,
+    config_input: ConfigInput,
     repo: Option<&str>,
     offline: bool,
     env: &HashMap<String, String>,
@@ -573,11 +579,14 @@ pub fn diagnose_repo(
 
     // 3. Git repository detection.
     let mut repo_root = resolved_dir.clone();
-    let git_probe = probe_binary(
-        "git",
-        &["rev-parse", "--show-toplevel"],
-        Some(&resolved_dir),
-        env,
+    let git_command = git::command(&resolved_dir, &["rev-parse", "--show-toplevel"], Some(env));
+    let refused = git_command.as_ref().err().cloned();
+    let git_probe = git_command.map_or_else(
+        |_| ProbeResult {
+            ok: false,
+            output: String::new(),
+        },
+        |mut cmd| probe(&mut cmd),
     );
     if git_probe.ok && !git_probe.output.is_empty() {
         let raw_root = PathBuf::from(&git_probe.output);
@@ -588,25 +597,34 @@ pub fn diagnose_repo(
             format!("repository root {}", repo_root.display()),
         ));
     } else {
-        checks.push(check(
-            "git",
-            "warn",
-            "not inside a git repository (`centinela review` requires git).",
-        ));
+        let detail = refused.clone().unwrap_or_else(|| {
+            "not inside a git repository (`centinela review` requires git).".into()
+        });
+        checks.push(check("git", "warn", detail));
     }
 
     // 4. Config validation.
     let mut config = resolve_config(&json!({})).expect("defaults valid");
-    if config_file.is_some_and(|cf| cf.trim().is_empty()) {
+    let (config_file, preread) = match &config_input {
+        ConfigInput::Path(path) => (*path, None),
+        ConfigInput::Read { path, text } => (None, Some((path, text))),
+        ConfigInput::Absent | ConfigInput::Refused(_) => (None, None),
+    };
+    if let ConfigInput::Refused(error) = &config_input {
+        checks.push(check("config", "fail", error.clone()));
+    } else if config_file.is_some_and(|cf| cf.trim().is_empty()) {
         checks.push(check("config", "fail", "config file path is empty"));
     } else {
-        let target = match config_file {
-            Some(cf) => PathBuf::from(cf),
-            None => repo_root.join(".github/centinela.json"),
+        let target = match (preread, config_file) {
+            (Some((path, _)), _) => path.clone(),
+            (None, Some(cf)) => PathBuf::from(cf),
+            (None, None) => repo_root.join(".github/centinela.json"),
         };
-        if target.is_file() {
+        let absent = matches!(config_input, ConfigInput::Absent);
+        if preread.is_some() || (!absent && target.is_file()) {
             let mut warnings = Vec::new();
-            let loaded = fs::read_to_string(&target)
+            let loaded = preread
+                .map_or_else(|| fs::read_to_string(&target), |(_, text)| Ok(text.clone()))
                 .map_err(|e| e.to_string())
                 .and_then(|text| parse_config_with_warn(&text, &mut |w| warnings.push(w)));
             match loaded {
@@ -767,6 +785,8 @@ pub fn diagnose_repo(
     // 9. Event policy check via `gh api` unless `--offline`.
     if let Some(ref wf) = wf_info
         && !offline
+        // `gh` runs git in this directory too.
+        && refused.is_none()
     {
         let mut gh_env = env.clone();
         if let Some(r) = repo {
@@ -856,7 +876,7 @@ pub fn run_doctor(args: &[String]) -> ExitCode {
 
     let report = diagnose_repo(
         parsed.non_empty("dir").unwrap_or("."),
-        parsed.value("config"),
+        ConfigInput::Path(parsed.value("config")),
         repo,
         parsed.flag("offline"),
         &unicode_env(),

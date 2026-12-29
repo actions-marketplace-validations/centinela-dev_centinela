@@ -4,6 +4,7 @@ mod check_config;
 mod doctor;
 mod engine;
 mod external_tools;
+mod git;
 mod init;
 mod mcp;
 mod process;

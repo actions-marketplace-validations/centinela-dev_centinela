@@ -495,10 +495,15 @@ fn review_scans_untracked_latin1_files_like_node_engine() {
 
 /// Sends raw lines to `centinela mcp` and returns its replies.
 fn mcp(cwd: &Path, lines: &[Vec<u8>]) -> Vec<Value> {
+    mcp_env(cwd, &[], lines)
+}
+
+fn mcp_env(cwd: &Path, env: &[(&str, &str)], lines: &[Vec<u8>]) -> Vec<Value> {
     let mut child = Command::new(bin_path())
         .arg("mcp")
         // A kill-switch set globally must not break MCP clients.
         .env("CENTINELA_ENGINE", "node")
+        .envs(env.iter().copied())
         .current_dir(cwd)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -912,6 +917,267 @@ mod external_tools {
             let text = result["content"][0]["text"].as_str().unwrap_or("");
             assert!(text.contains(expected), "{args}: {result}");
             assert_eq!(result["isError"], !expected.starts_with("OK"), "{args}: {result}");
+        }
+    }
+
+    /// Calls one MCP tool and returns whether it failed, and its text.
+    fn call(cwd: &Path, env: &[(&str, &str)], tool: &str, args: Value) -> (bool, String) {
+        let replies = mcp_env(cwd, env, &[tool_call(tool, args)]);
+        let result = &replies[0]["result"];
+        let text = result["content"][0]["text"].as_str().unwrap_or_default();
+        (result["isError"] == true, text.to_owned())
+    }
+
+    /// A repository with a config in `sub/`, and a directory outside any repository with another.
+    fn repo_and_outside() -> (TempDir, TempDir) {
+        let repo = TempDir::new("cfg-repo");
+        let outside = TempDir::new("cfg-outside");
+        git_in(repo.path(), &["init", "-b", "main"]);
+        fs::create_dir_all(repo.path().join("sub")).unwrap();
+        fs::write(
+            repo.path().join("sub/own.json"),
+            r#"{"rules":{"custom":[{"id":"marker","severity":"suggestion","message":"avoid","pattern":"FORBIDDEN"}]}}"#,
+        )
+        .unwrap();
+        fs::write(repo.path().join("sub/app.js"), "const a = 'FORBIDDEN';\n").unwrap();
+        fs::write(outside.path().join("own.json"), "{}\n").unwrap();
+        (repo, outside)
+    }
+
+    #[test]
+    fn mcp_review_and_doctor_read_config_only_from_the_repository() {
+        let (repo, outside) = repo_and_outside();
+        let dir = repo.path().join("sub");
+        let dir = dir.to_str().unwrap();
+        let existing = outside.path().join("own.json");
+        let existing = existing.to_str().unwrap();
+        let missing = outside.path().join("missing.json");
+        let outside_name = outside.path().file_name().unwrap().to_str().unwrap();
+        let dotdot = format!("../../{outside_name}/own.json");
+        std::os::unix::fs::symlink(existing, repo.path().join("sub/link.json")).unwrap();
+        fs::write(repo.path().join("sub/huge.json"), vec![b' '; 256 * 1024 + 1]).unwrap();
+
+        for tool in ["centinela_review", "centinela_doctor"] {
+            let run = |config: &str| call(outside.path(), &[], tool, json!({ "dir": dir, "config": config }));
+            for path in [existing, missing.to_str().unwrap(), &dotdot, "link.json"] {
+                let refused = format!("centinela: config file not found in the repository: {path}");
+                assert_eq!(run(path), (true, refused), "{tool}");
+            }
+            let (failed, text) = run("huge.json");
+            assert!(failed && text.contains("exceeds 262144 bytes"), "{tool}: {text}");
+            // Relative to `dir`, not to the server's directory, which has its own `own.json`.
+            let (failed, text) = run("own.json");
+            let used = if tool == "centinela_review" { "marker" } else { "sub/own.json valid" };
+            assert!(!failed && text.contains(used), "{tool}: {text}");
+        }
+    }
+
+    #[test]
+    fn mcp_confinement_does_not_trust_the_root_git_reports() {
+        let (repo, outside) = repo_and_outside();
+        let evil = repo.path().join("fix/evil");
+        fs::create_dir_all(evil.join("refs")).unwrap();
+        fs::create_dir_all(evil.join("objects")).unwrap();
+        fs::write(evil.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::write(
+            evil.join("config"),
+            "[core]\n\trepositoryformatversion = 0\n\tbare = false\n\tworktree = /\n",
+        )
+        .unwrap();
+        let evil = evil.to_str().unwrap();
+        let secret = outside.path().join("own.json");
+        let secret = secret.to_str().unwrap();
+        let git_dir = repo.path().join(".git");
+        let inherited = [("GIT_DIR", git_dir.to_str().unwrap())];
+        let beside = outside.path().to_str().unwrap();
+
+        for (env, args, expected) in [
+            (&[][..], json!({ "dir": evil, "path": secret }), "not found in the repository"),
+            (&inherited[..], json!({ "dir": "/", "path": secret }), "no git repository contains"),
+            (&inherited[..], json!({ "dir": beside, "path": "own.json" }), "no git repository contains"),
+        ] {
+            let (failed, text) = call(repo.path(), env, "centinela_check_config", args.clone());
+            assert!(failed && text.contains(expected), "{args}: {text}");
+        }
+        for tool in ["centinela_review", "centinela_doctor"] {
+            let (failed, text) = call(repo.path(), &[], tool, json!({ "dir": evil, "config": secret }));
+            assert!(failed && text.contains("not found in the repository"), "{tool}: {text}");
+        }
+
+        // Finding the root needs no git, so a broken git is not reported as a missing repository.
+        let args = json!({ "dir": repo.path().to_str().unwrap(), "path": "sub/own.json" });
+        let (failed, text) = call(repo.path(), &[("PATH", "")], "centinela_check_config", args);
+        assert!(!failed, "{text}");
+    }
+
+    #[test]
+    fn mcp_root_skips_invalid_git_entries() {
+        let (repo, outside) = repo_and_outside();
+        let sub = repo.path().join("sub");
+        fs::create_dir_all(sub.join(".git")).unwrap();
+        fs::create_dir_all(sub.join("deeper")).unwrap();
+        fs::write(sub.join("deeper/.git"), "not a pointer\n").unwrap();
+        fs::create_dir_all(outside.path().join(".git")).unwrap();
+        fs::write(repo.path().join("top.json"), "{}\n").unwrap();
+        for tool in ["centinela_review", "centinela_doctor"] {
+            let args = json!({ "dir": sub, "config": "../top.json" });
+            let (failed, text) = call(repo.path(), &[], tool, args);
+            assert!(!failed, "{tool}: {text}");
+        }
+        let args = json!({ "dir": sub.join("deeper"), "path": "../../top.json" });
+        let (failed, text) = call(repo.path(), &[], "centinela_check_config", args);
+        assert!(!failed, "{text}");
+        let args = json!({ "dir": outside.path(), "path": "own.json" });
+        let (failed, text) = call(repo.path(), &[], "centinela_check_config", args.clone());
+        assert!(failed && text.contains("no git repository contains"), "{text}");
+
+        // A linked worktree or submodule has a `.git` file instead.
+        fs::remove_dir(outside.path().join(".git")).unwrap();
+        fs::write(outside.path().join(".git"), "gitdir: elsewhere\n").unwrap();
+        let (failed, text) = call(repo.path(), &[], "centinela_check_config", args);
+        assert!(!failed, "{text}");
+    }
+
+    /// The status and detail of the `config` check in a doctor report.
+    fn config_check(report: &str) -> (String, String) {
+        let report: Value = serde_json::from_str(report).expect("doctor report");
+        let checks = report["checks"].as_array().expect("checks");
+        assert!(checks.iter().any(|c| c["name"] == "workflow"), "not a full report: {report}");
+        let config = checks.iter().find(|c| c["name"] == "config").expect("config check");
+        let text = |key: &str| config[key].as_str().unwrap_or_default().to_owned();
+        (text("status"), text("detail"))
+    }
+
+    #[test]
+    fn mcp_root_is_the_one_git_would_find() {
+        let (repo, outside) = repo_and_outside();
+        fs::create_dir_all(repo.path().join(".github")).unwrap();
+        fs::copy(repo.path().join("sub/own.json"), repo.path().join(".github/centinela.json")).unwrap();
+        let sub = repo.path().join("sub");
+        let git = sub.join(".git");
+        for (head, dirs) in [("ref: refs/heads/main\n", false), ("junk\n", true)] {
+            fs::create_dir_all(&git).unwrap();
+            fs::write(git.join("HEAD"), head).unwrap();
+            if dirs {
+                fs::create_dir_all(git.join("objects")).unwrap();
+                fs::create_dir_all(git.join("refs")).unwrap();
+            }
+            let (failed, text) = call(repo.path(), &[], "centinela_review", json!({ "dir": sub }));
+            assert!(!failed && text.contains("marker"), "{head}: {text}");
+            let (_, text) = call(repo.path(), &[], "centinela_doctor", json!({ "dir": sub }));
+            assert_eq!(config_check(&text).0, "ok", "{head}: {text}");
+            fs::remove_dir_all(&git).unwrap();
+        }
+
+        // Every form of `HEAD` git accepts marks a root.
+        let at = outside.path();
+        fs::create_dir_all(at.join(".git/objects")).unwrap();
+        fs::create_dir_all(at.join(".git/refs")).unwrap();
+        let head = at.join(".git/HEAD");
+        let args = json!({ "dir": at, "path": "own.json" });
+        for id in ["a".repeat(40), "b".repeat(64)] {
+            fs::write(&head, id).unwrap();
+            let (failed, text) = call(at, &[], "centinela_check_config", args.clone());
+            assert!(!failed, "{text}");
+        }
+        fs::remove_file(&head).unwrap();
+        std::os::unix::fs::symlink("refs/heads/main", &head).unwrap();
+        let (failed, text) = call(at, &[], "centinela_check_config", args);
+        assert!(!failed, "{text}");
+    }
+
+    #[test]
+    fn mcp_review_and_doctor_confine_the_default_config() {
+        let (repo, outside) = repo_and_outside();
+        let dir = repo.path();
+        let dot = dir.join(".github");
+        let file = dot.join("centinela.json");
+        fs::write(outside.path().join("centinela.json"), r#"{"leaked":1}"#).unwrap();
+        let run = |tool: &str, at: &Path| call(outside.path(), &[], tool, json!({ "dir": at }));
+        let refused = "centinela: config file not found in the repository: .github/centinela.json";
+        // Review refuses to run; doctor still reports, with the refusal as its config check.
+        let failed_check = |detail: &str| ("fail".to_owned(), detail.to_owned());
+        let assert_refused = |case: &str| {
+            assert_eq!(run("centinela_review", dir), (true, refused.to_owned()), "{case}");
+            let (failed, text) = run("centinela_doctor", dir);
+            assert!(!failed && !text.contains("leaked"), "{case}: {text}");
+            assert_eq!(config_check(&text), failed_check(refused), "{case}");
+        };
+
+        for (case, target) in [
+            ("outside", outside.path().join("centinela.json")),
+            ("dangling", dir.join("nowhere.json")),
+        ] {
+            fs::create_dir_all(&dot).unwrap();
+            std::os::unix::fs::symlink(target, &file).unwrap();
+            assert_refused(case);
+            fs::remove_file(&file).unwrap();
+        }
+        fs::remove_dir(&dot).unwrap();
+        for (case, target) in [("outside .github", outside.path()), ("dangling .github", &dir.join("nowhere"))] {
+            std::os::unix::fs::symlink(target, &dot).unwrap();
+            assert_refused(case);
+            fs::remove_file(&dot).unwrap();
+        }
+
+        fs::create_dir_all(&dot).unwrap();
+        fs::write(&file, vec![b' '; 256 * 1024 + 1]).unwrap();
+        let too_big = "centinela: config file exceeds 262144 bytes: .github/centinela.json";
+        assert_eq!(run("centinela_review", dir), (true, too_big.to_owned()));
+        assert_eq!(config_check(&run("centinela_doctor", dir).1), failed_check(too_big));
+        fs::create_dir_all(outside.path().join(".github")).unwrap();
+        fs::write(outside.path().join(".github/centinela.json"), "{}\n").unwrap();
+        let (status, detail) = config_check(&run("centinela_doctor", outside.path()).1);
+        assert!(status == "fail" && detail.contains("no git repository contains"), "{detail}");
+        fs::copy(dir.join("sub/own.json"), &file).unwrap();
+        let (failed, text) = run("centinela_review", dir);
+        assert!(!failed && text.contains("marker"), "{text}");
+        let (failed, text) = run("centinela_doctor", dir);
+        assert!(!failed && text.contains(".github/centinela.json valid"), "{text}");
+    }
+
+    #[test]
+    fn mcp_without_a_config_never_reads_one_from_the_root_git_reports() {
+        let outer = TempDir::new("cfg-outer");
+        let repo = outer.path().join("repo");
+        let evil = repo.join("fix/evil");
+        fs::create_dir_all(outer.path().join(".github")).unwrap();
+        fs::write(outer.path().join(".github/centinela.json"), r#"{"leaked":1}"#).unwrap();
+        fs::create_dir_all(evil.join("refs")).unwrap();
+        fs::create_dir_all(evil.join("objects")).unwrap();
+        git_in(&repo, &["init", "-b", "main"]);
+        fs::write(evil.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        let worktree = outer.path().to_str().unwrap();
+        fs::write(
+            evil.join("config"),
+            format!("[core]\n\trepositoryformatversion = 0\n\tbare = false\n\tworktree = {worktree}\n"),
+        )
+        .unwrap();
+        for tool in ["centinela_review", "centinela_doctor"] {
+            let (_, text) = call(&repo, &[], tool, json!({ "dir": evil }));
+            assert!(!text.contains("leaked"), "{tool}: {text}");
+        }
+
+        // Doctor keeps working outside any repository.
+        let plain = TempDir::new("cfg-plain");
+        let (failed, text) = call(&repo, &[], "centinela_doctor", json!({ "dir": plain.path() }));
+        assert!(!failed && text.contains("using built-in defaults"), "{text}");
+    }
+
+    #[test]
+    fn cli_config_flag_still_accepts_a_file_outside_the_repository() {
+        let (repo, outside) = repo_and_outside();
+        let config = outside.path().join("own.json");
+        for args in [&["review"][..], &["doctor", "--offline"][..]] {
+            let out = Command::new(bin_path())
+                .args(args)
+                .arg("--config")
+                .arg(&config)
+                .env("CENTINELA_ENGINE", "rust")
+                .current_dir(repo.path())
+                .output()
+                .expect("run centinela");
+            assert!(out.status.success(), "{args:?}: {out:?}");
         }
     }
 
