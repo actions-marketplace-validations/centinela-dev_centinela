@@ -270,6 +270,8 @@ pub enum ConfigInput<'a> {
     Path(Option<&'a str>),
     /// A file already read and checked; it is not opened again.
     Read { path: PathBuf, text: String },
+    /// The caller found no config file; nothing is opened.
+    Absent,
 }
 
 fn load_local_config(
@@ -280,6 +282,7 @@ fn load_local_config(
     let config_file = match config {
         ConfigInput::Path(path) => *path,
         ConfigInput::Read { text, .. } => return parse_config_with_warn(text, warn),
+        ConfigInput::Absent => return resolve_config_with_warn(&json!({}), warn),
     };
     let target = match config_file {
         Some(cf) => PathBuf::from(cf),

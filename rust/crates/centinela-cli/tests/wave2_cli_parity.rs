@@ -1011,6 +1011,107 @@ mod external_tools {
     }
 
     #[test]
+    fn mcp_root_skips_git_entries_that_git_would_skip() {
+        let (repo, outside) = repo_and_outside();
+        let sub = repo.path().join("sub");
+        fs::create_dir_all(sub.join(".git")).unwrap();
+        fs::create_dir_all(sub.join("deeper")).unwrap();
+        fs::write(sub.join("deeper/.git"), "not a pointer\n").unwrap();
+        fs::create_dir_all(outside.path().join(".git")).unwrap();
+        fs::write(repo.path().join("top.json"), "{}\n").unwrap();
+        for tool in ["centinela_review", "centinela_doctor"] {
+            let args = json!({ "dir": sub, "config": "../top.json" });
+            let (failed, text) = call(repo.path(), &[], tool, args);
+            assert!(!failed, "{tool}: {text}");
+        }
+        let args = json!({ "dir": sub.join("deeper"), "path": "../../top.json" });
+        let (failed, text) = call(repo.path(), &[], "centinela_check_config", args);
+        assert!(!failed, "{text}");
+        let args = json!({ "dir": outside.path(), "path": "own.json" });
+        let (failed, text) = call(repo.path(), &[], "centinela_check_config", args.clone());
+        assert!(failed && text.contains("no git repository contains"), "{text}");
+
+        // A linked worktree or submodule has a `.git` file instead.
+        fs::remove_dir(outside.path().join(".git")).unwrap();
+        fs::write(outside.path().join(".git"), "gitdir: elsewhere\n").unwrap();
+        let (failed, text) = call(repo.path(), &[], "centinela_check_config", args);
+        assert!(!failed, "{text}");
+    }
+
+    #[test]
+    fn mcp_review_and_doctor_confine_the_default_config() {
+        let (repo, outside) = repo_and_outside();
+        let dir = repo.path();
+        let dot = dir.join(".github");
+        let file = dot.join("centinela.json");
+        fs::write(outside.path().join("centinela.json"), r#"{"leaked":1}"#).unwrap();
+        let run = |tool: &str, at: &Path| call(outside.path(), &[], tool, json!({ "dir": at }));
+        let tools = ["centinela_review", "centinela_doctor"];
+        let refused = "centinela: config file not found in the repository: .github/centinela.json";
+        let assert_refused = |case: &str| {
+            for tool in tools {
+                assert_eq!(run(tool, dir), (true, refused.to_owned()), "{tool}: {case}");
+            }
+        };
+
+        for (case, target) in [
+            ("outside", outside.path().join("centinela.json")),
+            ("dangling", dir.join("nowhere.json")),
+        ] {
+            fs::create_dir_all(&dot).unwrap();
+            std::os::unix::fs::symlink(target, &file).unwrap();
+            assert_refused(case);
+            fs::remove_file(&file).unwrap();
+        }
+        fs::remove_dir(&dot).unwrap();
+        for (case, target) in [("outside .github", outside.path()), ("dangling .github", &dir.join("nowhere"))] {
+            std::os::unix::fs::symlink(target, &dot).unwrap();
+            assert_refused(case);
+            fs::remove_file(&dot).unwrap();
+        }
+
+        fs::create_dir_all(&dot).unwrap();
+        fs::write(&file, vec![b' '; 256 * 1024 + 1]).unwrap();
+        for tool in tools {
+            let (failed, text) = run(tool, dir);
+            assert!(failed && text.contains("exceeds 262144 bytes"), "{tool}: {text}");
+        }
+        fs::copy(dir.join("sub/own.json"), &file).unwrap();
+        let (failed, text) = run("centinela_review", dir);
+        assert!(!failed && text.contains("marker"), "{text}");
+        let (failed, text) = run("centinela_doctor", dir);
+        assert!(!failed && text.contains(".github/centinela.json valid"), "{text}");
+    }
+
+    #[test]
+    fn mcp_without_a_config_never_reads_one_from_the_root_git_reports() {
+        let outer = TempDir::new("cfg-outer");
+        let repo = outer.path().join("repo");
+        let evil = repo.join("fix/evil");
+        fs::create_dir_all(outer.path().join(".github")).unwrap();
+        fs::write(outer.path().join(".github/centinela.json"), r#"{"leaked":1}"#).unwrap();
+        fs::create_dir_all(evil.join("refs")).unwrap();
+        fs::create_dir_all(evil.join("objects")).unwrap();
+        git_in(&repo, &["init", "-b", "main"]);
+        fs::write(evil.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        let worktree = outer.path().to_str().unwrap();
+        fs::write(
+            evil.join("config"),
+            format!("[core]\n\trepositoryformatversion = 0\n\tbare = false\n\tworktree = {worktree}\n"),
+        )
+        .unwrap();
+        for tool in ["centinela_review", "centinela_doctor"] {
+            let (_, text) = call(&repo, &[], tool, json!({ "dir": evil }));
+            assert!(!text.contains("leaked"), "{tool}: {text}");
+        }
+
+        // Doctor keeps working outside any repository.
+        let plain = TempDir::new("cfg-plain");
+        let (failed, text) = call(&repo, &[], "centinela_doctor", json!({ "dir": plain.path() }));
+        assert!(!failed && text.contains("using built-in defaults"), "{text}");
+    }
+
+    #[test]
     fn cli_config_flag_still_accepts_a_file_outside_the_repository() {
         let (repo, outside) = repo_and_outside();
         let config = outside.path().join("own.json");

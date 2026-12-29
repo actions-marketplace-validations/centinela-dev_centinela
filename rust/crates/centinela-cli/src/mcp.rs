@@ -273,17 +273,32 @@ fn build_context_graph_for_repo(args: &Value) -> Result<Value, String> {
     Ok(report)
 }
 
-/// Nearest directory at or above `dir` with a `.git` entry. Git is not asked, because repository
+/// A `.git` directory with a `HEAD`, or a `gitdir:` file, so that a stray `.git` marks no root.
+fn has_git_entry(at: &Path) -> bool {
+    let git = at.join(".git");
+    let Ok(meta) = fs::metadata(&git) else {
+        return false;
+    };
+    if meta.is_dir() {
+        return git.join("HEAD").symlink_metadata().is_ok();
+    }
+    let mut start = [0; 7];
+    meta.is_file()
+        && fs::File::open(git).and_then(|mut file| file.read_exact(&mut start)).is_ok()
+        && &start == b"gitdir:"
+}
+
+/// Nearest directory at or above `dir` with a git entry. Git is not asked, because repository
 /// config and `GIT_DIR` can move the root it reports.
 fn repo_root_of(dir: &str) -> Option<PathBuf> {
     let dir = fs::canonicalize(dir).ok()?;
-    let root = dir.ancestors().find(|at| at.join(".git").exists())?;
+    let root = dir.ancestors().find(|at| has_git_entry(at))?;
     Some(root.to_path_buf())
 }
 
 /// Reads a config file of at most `MAX_CONFIG_BYTES` inside the git repository that contains `dir`,
-/// returning its real path and contents. Missing and outside paths get the same error, so callers
-/// cannot probe which files exist elsewhere.
+/// returning its real path and contents. A missing path and one that resolves outside get the same
+/// error; a path that leaves and comes back still shows whether the outside directories exist.
 fn read_repo_config(dir: &str, path: Option<&str>) -> Result<(PathBuf, String), String> {
     let root = repo_root_of(dir).ok_or_else(|| {
         format!("centinela: no git repository contains {dir}: pass dir with a directory inside one")
@@ -311,17 +326,28 @@ fn read_repo_config(dir: &str, path: Option<&str>) -> Result<(PathBuf, String), 
     Ok((real, text))
 }
 
-/// The `config` argument of review and doctor, read here so nothing opens the path again.
+/// Whether something stands where the default config goes, counting a dangling or outside link so
+/// that it is reported instead of silently replaced by the defaults.
+fn has_default_config(dir: &str) -> bool {
+    let root = repo_root_of(dir)
+        .or_else(|| fs::canonicalize(dir).ok())
+        .unwrap_or_else(|| PathBuf::from(dir));
+    let parent = root.join(".github");
+    let parent_leaves = parent.is_symlink()
+        && !fs::canonicalize(&parent).is_ok_and(|real| real.starts_with(&root));
+    parent_leaves || root.join(DEFAULT_CONFIG_PATH).symlink_metadata().is_ok()
+}
+
+/// The config of review and doctor, read here so nothing opens a path again.
 fn config_input(dir: &str, args: &Value) -> Result<ConfigInput<'static>, String> {
     let path = args
         .get("config")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty());
-    match path {
-        Some(path) => read_repo_config(dir, Some(path))
-            .map(|(path, text)| ConfigInput::Read { path, text }),
-        None => Ok(ConfigInput::Path(None)),
+    if path.is_none() && !has_default_config(dir) {
+        return Ok(ConfigInput::Absent);
     }
+    read_repo_config(dir, path).map(|(path, text)| ConfigInput::Read { path, text })
 }
 
 /// Clients may show only the text, so warnings must be there too.

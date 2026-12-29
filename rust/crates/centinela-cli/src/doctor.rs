@@ -601,6 +601,7 @@ pub fn diagnose_repo(
     let (config_file, preread) = match &config_input {
         ConfigInput::Path(path) => (*path, None),
         ConfigInput::Read { path, text } => (None, Some((path, text))),
+        ConfigInput::Absent => (None, None),
     };
     if config_file.is_some_and(|cf| cf.trim().is_empty()) {
         checks.push(check("config", "fail", "config file path is empty"));
@@ -610,7 +611,8 @@ pub fn diagnose_repo(
             (None, Some(cf)) => PathBuf::from(cf),
             (None, None) => repo_root.join(".github/centinela.json"),
         };
-        if preread.is_some() || target.is_file() {
+        let absent = matches!(config_input, ConfigInput::Absent);
+        if preread.is_some() || (!absent && target.is_file()) {
             let mut warnings = Vec::new();
             let loaded = preread
                 .map_or_else(|| fs::read_to_string(&target), |(_, text)| Ok(text.clone()))
