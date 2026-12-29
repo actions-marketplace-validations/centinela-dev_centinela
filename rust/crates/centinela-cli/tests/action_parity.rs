@@ -518,6 +518,8 @@ async fn learning_writes_nothing_when_its_inputs_cannot_be_read() {
         (LOCAL_STORE, 200, "{ \"suppressions\": [{ \"ruleId\": \"no-id\" }] }"),
         (HUB_GLOBAL, 200, "{ \"learnings\": null }"),
         (HUB_GO, 200, "{ \"learnings\": [{ \"id\": \"no-rule\" }] }"),
+        (LOCAL_STORE, 200, "{ \"rules\": [{ \"id\": \"kept\" }] }"),
+        (HUB_GLOBAL, 200, "{ \"learnings\": [], \"glossary\": [] }"),
         ("/repos/o/r/pulls/comments", 500, "{}"),
     ] {
         let srv = learning_repo().await;
@@ -568,8 +570,12 @@ fn candidate(id: &str, rule: &str, pattern: &str) -> Value {
 }
 
 /// Runs `--learn` in the private repository `acme/secret-billing`, with the model answering
-/// `reply` and the hub holding `hub`, and returns every write.
-async fn learn_in_private_repo(reply: &Value, private: Value, hub: Option<&Value>) -> Vec<Request> {
+/// `reply` and the hub holding `hub`, and returns the log and every write.
+async fn learn_in_private_repo(
+    reply: &Value,
+    private: Value,
+    hub: Option<&Value>,
+) -> (String, Vec<Request>) {
     const REPO: &str = "/repos/acme/secret-billing";
     let label = format!("private-{}", &centinela_core::hash::sha256_hex("acme/secret-billing")[..8]);
     let srv = MockServer::start().await;
@@ -616,7 +622,7 @@ async fn learn_in_private_repo(reply: &Value, private: Value, hub: Option<&Value
     ];
     let out = action(&srv, &["--learn"], &envs);
     assert!(out.status.success(), "{}", text(&out));
-    writes(&srv).await
+    (text(&out), writes(&srv).await)
 }
 
 #[tokio::test]
@@ -631,20 +637,83 @@ async fn rules_that_name_private_things_in_other_ways_stay_in_the_repository() {
         folder,
         candidate("zebra-client", "Close every client.", ""),
         candidate("client-timeout", "Set a client timeout.", "Zebra\\.Internal\\("),
+        candidate("word-boundary", "Batch the queries.", r"\bYak\b\.query\("),
+        candidate("ranged-letter", "Keep one factory.", "secret-bil{1,2}ing"),
+        candidate("optional-letter", "Keep one builder.", r"secrets?-billing\.build"),
+        candidate("windows-path", r"Keep src\SecretBilling\Api thin.", ""),
+        candidate("numbered-client", "Close every SecretBilling2Client.", ""),
     ];
-    let shared = candidate("observer-cleanup", "Disconnect every observer on teardown.", "");
-    let mut candidates = kept.to_vec();
-    candidates.push(shared);
+    let shared = [
+        candidate("observer-cleanup", "Disconnect every observer on teardown.", ""),
+        // A generated id is only a hash, whatever a ticket-shaped private pattern sees in it.
+        candidate("learned-3a2d000000", "Never use left accent bars.", ""),
+        candidate("list-guard", "Why retry? Check the list once.", r"items?\.length"),
+    ];
+    let reply = json!({ "candidates": kept.iter().chain(&shared).collect::<Vec<_>>() });
+    let private = json!(["zebra-client", r"zebra\.internal", r"\byak\b", r"\b[A-Z]{2,}-\d+"]);
 
-    let private = json!(["zebra-client", "zebra\\.internal"]);
-    let all = learn_in_private_repo(&json!({ "candidates": candidates }), private, None).await;
-
+    let (_, all) = learn_in_private_repo(&reply, private.clone(), None).await;
     let hub: Value = serde_json::from_str(&stored(&all, HUB_GLOBAL).expect("hub written")).unwrap();
     let ids: Vec<&str> = hub["learnings"].as_array().unwrap().iter().filter_map(|l| l["id"].as_str()).collect();
-    assert_eq!(ids, ["observer-cleanup"], "{hub}");
+    assert_eq!(ids, ["observer-cleanup", "learned-3a2d000000", "list-guard"], "{hub}");
     let local = stored(&all, PRIVATE_STORE).expect("local store written");
     for rule in &kept {
         assert!(local.contains(rule["id"].as_str().unwrap()), "{rule} is not in {local}");
+    }
+
+    // Rules the hub already holds are not copied into the repository once they must stay local.
+    let (_, again) = learn_in_private_repo(&reply, private, Some(&json!({ "learnings": kept }))).await;
+    let local = stored(&again, PRIVATE_STORE).unwrap_or_default();
+    for rule in &kept {
+        assert!(!local.contains(rule["id"].as_str().unwrap()), "{rule} was copied to {local}");
+    }
+}
+
+#[tokio::test]
+async fn a_private_pattern_that_does_not_compile_keeps_every_rule_local() {
+    let reply = json!({ "candidates": [candidate("zebra-teardown", "Close every Zebra client.", "")] });
+    let private = json!(["zebra(?!fish)"]);
+    let (log, all) = learn_in_private_repo(&reply, private, None).await;
+    assert!(log.contains("\"zebra(?!fish)\" does not compile"), "{log}");
+    assert!(stored(&all, HUB_GLOBAL).is_none(), "{log}");
+    let local = stored(&all, PRIVATE_STORE).expect("local store written");
+    assert!(local.contains("zebra-teardown"), "{local}");
+}
+
+#[tokio::test]
+async fn a_hub_the_run_cannot_share_to_is_not_read() {
+    for (private, share_scope) in [(true, "public-only"), (false, "off")] {
+        let srv = learning_repo().await;
+        let config = json!({ "learnings": { "shared": "o/hub/learnings@main", "shareScope": share_scope } });
+        let branch = json!({ "object": { "sha": "base" } });
+        for (verb, at, body) in [
+            ("GET", "/repos/o/r", json!({ "default_branch": "trunk", "private": private })),
+            ("GET", "/repos/o/r/contents/.github/centinela.json", config),
+            ("GET", LOCAL_STORE, json!({})),
+            ("PUT", LOCAL_STORE, json!({})),
+            ("GET", "/repos/o/r/git/ref/heads/chore%2Fcentinela-learnings", branch),
+        ] {
+            Mock::given(method(verb))
+                .and(path(at))
+                .respond_with(ResponseTemplate::new(200).set_body_json(body))
+                .with_priority(1)
+                .mount(&srv)
+                .await;
+        }
+        Mock::given(wiremock::matchers::path_regex("^/repos/o/hub"))
+            .respond_with(ResponseTemplate::new(404))
+            .with_priority(1)
+            .mount(&srv)
+            .await;
+        let out = action(&srv, &["--learn"], &[]);
+        assert!(out.status.success(), "{share_scope}: {}", text(&out));
+        let local = stored(&writes(&srv).await, LOCAL_STORE).expect("local store written");
+        assert!(local.contains("mutex"), "{share_scope}: {local}");
+        let requests = srv.received_requests().await.unwrap();
+        assert!(
+            !requests.iter().any(|r| r.url.path().starts_with("/repos/o/hub")),
+            "{share_scope}: the hub was read"
+        );
     }
 }
 
@@ -667,7 +736,7 @@ async fn a_private_repository_is_never_named_in_the_shared_store() {
         if run == "old form" {
             hub = Some(old_form.clone());
         }
-        let all = learn_in_private_repo(&reply, json!([]), hub.as_ref()).await;
+        let (_, all) = learn_in_private_repo(&reply, json!([]), hub.as_ref()).await;
         let local = stored(&all, PRIVATE_STORE);
         if run == "old form" {
             assert!(local.is_none(), "{run}: a rule already in the hub was added again");

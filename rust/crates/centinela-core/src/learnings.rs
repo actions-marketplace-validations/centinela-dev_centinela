@@ -580,33 +580,50 @@ fn replace_repo_boundary(text: &str, repo_name: &str, replacement: &str) -> Stri
     out
 }
 
-/// Lowercase words of an id or a regex: split at symbols, class escapes and camelCase humps.
-fn identifier_words(text: &str) -> Vec<String> {
-    static CASE_CLASS: OnceLock<Regex> = OnceLock::new();
-    static ESCAPE: OnceLock<Regex> = OnceLock::new();
+/// Lowercase words of a text: split at symbols, camelCase humps and digits.
+fn split_words(text: &str) -> Vec<String> {
     static HUMP: OnceLock<Regex> = OnceLock::new();
-    static QUANTIFIER: OnceLock<Regex> = OnceLock::new();
-    let quantifier =
-        QUANTIFIER.get_or_init(|| Regex::new(r"([A-Za-z])?\{([0-9]+)(?:,[0-9]*)?\}").unwrap());
-    let case_class = CASE_CLASS.get_or_init(|| Regex::new(r"\[([A-Za-z])([A-Za-z])\]").unwrap());
-    let escape = ESCAPE.get_or_init(|| Regex::new(r"\\[A-Za-z0-9]").unwrap());
+    static WORD: OnceLock<Regex> = OnceLock::new();
     let hump = HUMP.get_or_init(|| Regex::new(r"([a-z0-9])([A-Z])|([A-Z])([A-Z][a-z])").unwrap());
+    let word = WORD.get_or_init(|| Regex::new(r"[A-Za-z]+|[0-9]+").unwrap());
+    let spaced = hump.replace_all(text, "$1$3 $2$4");
+    word.find_iter(&spaced).map(|w| w.as_str().to_ascii_lowercase()).collect()
+}
 
+/// A regex with its class escapes, such as `\b` or `\s`, turned into spaces.
+fn without_class_escapes(pattern: &str) -> String {
+    static ESCAPE: OnceLock<Regex> = OnceLock::new();
+    let escape = ESCAPE.get_or_init(|| Regex::new(r"\\[A-Za-z0-9]").unwrap());
+    escape.replace_all(pattern, " ").into_owned()
+}
+
+/// What a regex may spell, with optional letters both kept and dropped. The flag says that a
+/// quantifier leaves open how many times a letter repeats.
+fn regex_readings(pattern: &str) -> ([String; 2], bool) {
+    static CASE_CLASS: OnceLock<Regex> = OnceLock::new();
+    static QUANTIFIER: OnceLock<Regex> = OnceLock::new();
+    let case_class = CASE_CLASS.get_or_init(|| Regex::new(r"\[([A-Za-z])([A-Za-z])\]").unwrap());
+    let quantifier = QUANTIFIER
+        .get_or_init(|| Regex::new(r"([A-Za-z])?(?:([?*])|\+|\{([0-9]+)(?:,[0-9]*)?\})").unwrap());
     // `[Ss]` is one letter in either case.
-    let folded = case_class.replace_all(text, |c: &regex::Captures| {
+    let folded = case_class.replace_all(pattern, |c: &regex::Captures| {
         if c[1].eq_ignore_ascii_case(&c[2]) { c[2].to_owned() } else { c[0].to_owned() }
     });
-    let unescaped = escape.replace_all(&folded, " ");
-    // `l{2}` spells two letters; any other quantifier only separates.
-    let plain = quantifier.replace_all(&unescaped, |c: &regex::Captures| {
-        let times = c[2].parse::<usize>().unwrap_or(1).clamp(1, 8);
-        c.get(1).map_or_else(|| " ".to_owned(), |letter| letter.as_str().repeat(times))
-    });
-    hump.replace_all(&plain, "$1$3 $2$4")
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .filter(|word| !word.is_empty())
-        .map(str::to_ascii_lowercase)
-        .collect()
+    let plain = without_class_escapes(&folded);
+    let repeats = quantifier.captures_iter(&plain).any(|c| c.get(1).is_some());
+    let reading = |drop_optional: bool| {
+        quantifier
+            .replace_all(&plain, |c: &regex::Captures| {
+                let optional = c.get(2).is_some() || c.get(3).is_some_and(|n| n.as_str() == "0");
+                match c.get(1) {
+                    Some(_) if optional && drop_optional => String::new(),
+                    Some(letter) => letter.as_str().to_owned(),
+                    None => " ".to_owned(),
+                }
+            })
+            .into_owned()
+    };
+    ([reading(false), reading(true)], repeats)
 }
 
 /// Whether consecutive whole words join into `name`.
@@ -622,26 +639,41 @@ fn words_spell(words: &[String], name: &str) -> bool {
     })
 }
 
-/// Whether an id or a regex names the repository, whatever the case and separators.
-fn names_repo(text: &str, repo_name: &str) -> bool {
+/// Whether the words name it. With `any_count`, runs of one letter count as a single one.
+fn spells_name(words: &[String], name: &str, any_count: bool) -> bool {
     // Shorter names also appear inside unrelated words, so they must be whole words.
     const DISTINCTIVE_LEN: usize = 6;
-    let name = identifier_words(repo_name).concat();
-    let words = identifier_words(text);
+    let squeeze = |text: &str| {
+        let mut letters: Vec<char> = text.chars().collect();
+        if any_count {
+            letters.dedup();
+        }
+        letters.into_iter().collect::<String>()
+    };
     if name.len() >= DISTINCTIVE_LEN {
-        return words.concat().contains(&name);
+        return squeeze(&words.concat()).contains(&squeeze(name));
     }
-    !name.is_empty() && words_spell(&words, &name)
+    let words: Vec<String> = words.iter().map(|word| squeeze(word)).collect();
+    !name.is_empty() && words_spell(&words, &squeeze(name))
 }
 
-/// `names_repo` for rule text and paths, where a one-word name inside a longer word is usually
-/// a coincidence, such as `server` in `observer`.
+/// Whether an id or a regex names the repository, read as written or as a regex.
+fn names_repo(text: &str, repo_name: &str) -> bool {
+    let name = split_words(repo_name).concat();
+    let (readings, any_count) = regex_readings(text);
+    spells_name(&split_words(text), &name, false)
+        || readings.iter().any(|reading| spells_name(&split_words(reading), &name, any_count))
+}
+
+/// Whether rule text or a path names the repository. A one-word name inside a longer word is
+/// usually a coincidence, such as `server` in `observer`.
 fn prose_names_repo(text: &str, repo_name: &str) -> bool {
-    let parts = identifier_words(repo_name);
+    let parts = split_words(repo_name);
+    let words = split_words(text);
     if parts.len() > 1 {
-        return names_repo(text, repo_name);
+        return spells_name(&words, &parts.concat(), false);
     }
-    parts.first().is_some_and(|name| words_spell(&identifier_words(text), name))
+    parts.first().is_some_and(|name| words_spell(&words, name))
 }
 
 /// How a repository is named in shared memory: a private one only by a stable hash.
@@ -659,25 +691,23 @@ fn matches_private_patterns(text: &str, patterns: &[String], private_repo_name: 
     {
         return true;
     }
-    let lower_text = text.to_lowercase();
-    for raw in patterns {
-        if raw.trim().is_empty() {
-            continue;
-        }
-        match compile_js_regex(raw, "i") {
-            Ok(re) => {
-                if re.is_match(text) {
-                    return true;
-                }
-            }
-            Err(_) => {
-                if lower_text.contains(&raw.to_lowercase()) {
-                    return true;
-                }
-            }
-        }
-    }
-    false
+    patterns
+        .iter()
+        .filter(|raw| !raw.trim().is_empty())
+        // A pattern that does not compile protects nothing, so it keeps everything private.
+        .any(|raw| compile_js_regex(raw, "i").map_or(true, |re| re.is_match(text)))
+}
+
+/// The private patterns this engine cannot compile.
+pub fn unreadable_private_patterns(patterns: &[String]) -> impl Iterator<Item = &String> {
+    patterns
+        .iter()
+        .filter(|raw| !raw.trim().is_empty() && compile_js_regex(raw, "i").is_err())
+}
+
+/// Whether a run may write to shared memory at all.
+pub fn can_share(share_scope: &str, is_private: bool, shared_is_public: bool) -> bool {
+    share_scope == "all" || (share_scope == "public-only" && (!is_private || !shared_is_public))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -732,17 +762,20 @@ pub fn classify_scope(
     let text = format!("{rule_text} {paths_joined}");
 
     // Neither field is redacted on the way out; a regex may also escape what a pattern names.
+    static GENERATED_ID: OnceLock<Regex> = OnceLock::new();
+    let generated = GENERATED_ID.get_or_init(|| Regex::new(r"^learned-[0-9a-f]{10}$").unwrap());
     let field = |key: &str| candidate.get(key).and_then(Value::as_str).unwrap_or("");
-    let unescaped = field("pattern").replace('\\', "");
-    let private_key = [field("id"), field("pattern"), &unescaped]
+    let id = Some(field("id")).filter(|id| !generated.is_match(id)).unwrap_or("");
+    let pattern = field("pattern");
+    let unescaped = without_class_escapes(pattern).replace('\\', "");
+    let private_key = [id, pattern, &unescaped]
         .into_iter()
+        .filter(|value| !value.is_empty())
         .any(|value| matches_private_patterns(value, private_patterns, None));
 
-    let can_share =
-        share_scope == "all" || (share_scope == "public-only" && (!is_private || !shared_is_public));
     let private_repo = is_private.then_some(repo_name).flatten();
 
-    if !can_share
+    if !can_share(share_scope, is_private, shared_is_public)
         || repo_specific.is_match(&text)
         || matches_private_patterns(&text, private_patterns, private_repo)
         || private_key
@@ -1868,13 +1901,16 @@ pub fn plan_learning_updates(input: &Value) -> Value {
             && (pattern.as_deref().is_some_and(|p| names_repo(p, repo_short))
                 || still_names_repo(&raw, &private_patterns, repo_short))
         {
-            if existing_all.iter().any(|l| l["id"] == json!(id) || l["id"] == json!(shared_id)) {
-                continue;
-            }
             routed = ScopeClassification {
                 scope: "repo".into(),
                 stacks: Vec::new(),
             };
+        }
+        // A rule the hub already has must not come back as a local copy.
+        if routed.scope == "repo"
+            && existing_all.iter().any(|l| l["id"] == json!(id) || l["id"] == json!(shared_id))
+        {
+            continue;
         }
         let paths = raw
             .get("paths")
@@ -2405,6 +2441,13 @@ mod tests {
             "secret[-_]{0,1}billing",
             r"SECRET\W{1,}BILLING",
             r"secret_{2}bil{2}ing",
+            "secret-bil{1,2}ing",
+            "secret-bil+ing",
+            "secret-bil*ing",
+            "secrets{0,1}-billing",
+            r"secretx?-billing\(",
+            r"src\\SecretBilling",
+            "secretBilling2",
         ] {
             assert!(names_repo(text, "secret-billing"), "{text}");
         }
@@ -2412,6 +2455,8 @@ mod tests {
         assert!(names_repo(r"\bapi\.get", "api"));
         assert!(names_repo("useAPIClient", "api"));
         assert!(!names_repo("rapid-capitals", "api"));
+        assert!(!names_repo("secret-bil{1,2}s", "secret-billing"));
+        assert!(!names_repo("aps?", "apps-x"));
     }
 
     #[test]
@@ -2423,6 +2468,11 @@ mod tests {
         assert!(prose_names_repo("src/portavoz_core/**", "portavoz"));
         assert!(!prose_names_repo("Disconnect every observer.", "server"));
         assert!(!prose_names_repo("Capitalize rapid replies.", "api"));
+        assert!(prose_names_repo("Close every Portavoz2Client.", "portavoz"));
+        assert!(prose_names_repo(r"Keep src\Portavoz\Api thin.", "portavoz"));
+        assert!(prose_names_repo(r"src\secret_billing\api", "secret-billing"));
+        // Quantifier signs in prose are punctuation, not a regex.
+        assert!(!prose_names_repo("Why retry? Bill once.", "whbill"));
     }
 
     #[test]

@@ -55,9 +55,9 @@ use centinela_core::hygiene::{
 };
 use centinela_core::language::detect_language;
 use centinela_core::learnings::{
-    apply_suppressions, learning_stacks_for, merge_learning_layers, parse_learnings_doc,
+    apply_suppressions, can_share, learning_stacks_for, merge_learning_layers, parse_learnings_doc,
     plan_learning_updates, render_learn_command_reply, render_learning_pr_body,
-    select_learnings_for_files, shared_source_label,
+    select_learnings_for_files, shared_source_label, unreadable_private_patterns,
 };
 use centinela_core::lifecycle::{
     DAY_MS, last_activity, lifecycle_action, lifecycle_comment, reminder_at,
@@ -1247,13 +1247,16 @@ fn learnings_to_update(
     };
     serde_json::from_str::<Value>(&text)
         .ok()
-        .filter(Value::is_object)
         .and_then(|doc| {
+            let map = doc.as_object()?;
             let parsed = parse_learnings_doc(Some(&doc));
             let len = |value: &Value| value.as_array().map(Vec::len);
-            let whole = ["learnings", "suppressions"]
-                .iter()
-                .all(|key| doc.get(key).is_none_or(|raw| len(raw) == len(&parsed[*key])));
+            // Without `learnings`, a file with content is something else than a store.
+            let whole = (map.is_empty() || map.contains_key("learnings"))
+                && map.get("glossary").is_none_or(Value::is_object)
+                && ["learnings", "suppressions"]
+                    .iter()
+                    .all(|key| map.get(*key).is_none_or(|raw| len(raw) == len(&parsed[*key])));
             whole.then_some(parsed)
         })
         .ok_or_else(|| format!("{file} is not a valid learnings store; fix it and run again"))
@@ -4344,10 +4347,26 @@ pub async fn run_learn(
     .await
     .map_err(|e| format!("could not read review comments: {e}"))?;
 
+    let share_scope = config
+        .pointer("/learnings/shareScope")
+        .and_then(Value::as_str)
+        .unwrap_or("public-only");
+    // A hub this run can never write to is not read, so it cannot stop local learning.
     let shared_ref = config
         .pointer("/learnings/shared")
         .and_then(Value::as_str)
-        .and_then(parse_remote_ref);
+        .and_then(parse_remote_ref)
+        .filter(|_| can_share(share_scope, is_private, true));
+    if shared_ref.is_some() {
+        let private_patterns: Vec<String> = config
+            .pointer("/learnings/privatePatterns")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect())
+            .unwrap_or_default();
+        for pattern in unreadable_private_patterns(&private_patterns) {
+            log(format!("learn: private pattern {pattern:?} does not compile, so no rule is shared"));
+        }
+    }
     let active_stacks = learning_stacks_for(&packs, &tracked);
     let mut current_shared = Map::new();
     let mut hub_checked = false;
