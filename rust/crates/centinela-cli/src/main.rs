@@ -131,7 +131,7 @@ fn main() -> ExitCode {
 
     // `mcp` has no Node version, so the kill-switch must not break MCP clients that inherit it.
     if mode == EngineMode::Node && raw_args.first().map(String::as_str) != Some("mcp") {
-        return delegate_to_node(&raw_args);
+        return delegate_to_node(&raw_args, &[]);
     }
 
     let cli = Cli::parse();

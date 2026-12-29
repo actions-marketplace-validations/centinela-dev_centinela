@@ -39,7 +39,9 @@ use centinela_core::commands::{
     MAINTAINER_ASSOCIATIONS, WRITE_PERMISSIONS, can_run, help_text, known_command, parse_command,
     wants_again, wants_all, wants_full,
 };
-use centinela_core::config::{merge, parse_config_with_warn, parse_remote_ref, resolve_config};
+use centinela_core::config::{
+    RETIRED_AI_PROVIDER, merge, parse_config_with_warn, parse_remote_ref, resolve_config,
+};
 use centinela_core::core::{
     Finding, ParsedMarker, compare_findings, is_first_timer, parse_marker, read_marker,
 };
@@ -514,8 +516,29 @@ pub async fn load_config(
     {
         parsed = merge(&base_obj, &parsed);
     }
+    // Validation rejects the retired provider; here it stays selected, which resolves to no AI.
+    let retired = parsed
+        .pointer_mut("/ai/provider")
+        .filter(|p| p.as_str() == Some(RETIRED_AI_PROVIDER))
+        .map(|p| *p = json!("auto"))
+        .is_some();
     let text = serde_json::to_string(&parsed).map_err(|e| e.to_string())?;
-    parse_config_with_warn(&text, warn)
+    let mut config = parse_config_with_warn(&text, warn)?;
+    if retired {
+        config["ai"]["provider"] = json!(RETIRED_AI_PROVIDER);
+    }
+    Ok(config)
+}
+
+/// Actions log warning for a run whose only or selected AI provider is GitHub Models.
+fn retired_provider_warning(message: &str, config: &Value) -> String {
+    if resolve_ui_language("", "", config) == "es" {
+        "::warning::centinela: GitHub Models fue retirado y ya no funciona. La IA queda apagada; las revisiones deterministas continúan. Para usar IA, quite `github-models` y `github-models-token`, y configure anthropic, openai o gemini con su credencial".to_owned()
+    } else {
+        format!(
+            "::warning::centinela: {message}. AI stays off; deterministic checks still run. To use AI, remove `github-models` and `github-models-token`, and configure anthropic, openai or gemini with its credential"
+        )
+    }
 }
 
 pub fn config_on_default_branch(
@@ -2372,6 +2395,8 @@ fn append_step_summary(env: &HashMap<String, String>, text: &str) {
     }
 }
 
+const NO_AI_PROVIDER: &str = "no AI provider is configured; set ANTHROPIC_API_KEY, GEMINI_API_KEY, OPENAI_API_KEY or Anthropic WIF variables";
+
 /// Native AI PR review matching `src/centinela.mjs:runAiReview`.
 pub async fn run_ai_review(
     options: &RunOptions,
@@ -2601,7 +2626,7 @@ pub async fn run_ai_review(
         return Ok(true);
     }
     let Some(ref model) = active_model else {
-        log("no AI provider is configured; set ANTHROPIC_API_KEY, GEMINI_API_KEY, OPENAI_API_KEY or Anthropic WIF variables".to_owned());
+        log(NO_AI_PROVIDER.to_owned());
         return Ok(false);
     };
 
@@ -3270,12 +3295,17 @@ pub async fn triage_issue(
 
     let prov_env = options.provider_env();
     let cfg_provider = config.pointer("/ai/provider").and_then(Value::as_str);
+    let has_provider = ai_configured(&prov_env, cfg_provider);
+    if run_ai && !has_provider {
+        log(NO_AI_PROVIDER.to_owned());
+        return Ok(false);
+    }
     let should_run_ai = (run_ai
         || config
             .pointer("/issues/aiTriage")
             .and_then(Value::as_bool)
             != Some(false))
-        && ai_configured(&prov_env, cfg_provider);
+        && has_provider;
     if should_run_ai {
         let ai_started = now_epoch_ms();
         let existing_ai = comments.iter().rev().find(|c| {
@@ -4210,9 +4240,8 @@ pub fn run_action(args: &[String]) -> ExitCode {
         let prov_env = ProviderEnv::from_map(&env);
         let cfg_provider = config.pointer("/ai/provider").and_then(Value::as_str);
         if let Some(message) = retired_provider_setting(&prov_env, cfg_provider) {
-            return Err(format!("centinela: {message}"));
-        }
-        if let Some(bad) = invalid_provider_setting(&prov_env)
+            println!("{}", retired_provider_warning(&message, &config));
+        } else if let Some(bad) = invalid_provider_setting(&prov_env)
             && config
                 .pointer("/ai/provider")
                 .and_then(Value::as_str)
@@ -4344,7 +4373,8 @@ pub fn run_action(args: &[String]) -> ExitCode {
         Ok(true) => {
             let mut full = vec!["action".to_owned()];
             full.extend(args.iter().cloned());
-            delegate_to_node(&full)
+            // Node still supports GitHub Models and would send it the prompt.
+            delegate_to_node(&full, &["GITHUB_MODELS_TOKEN"])
         }
         Ok(false) => ExitCode::SUCCESS,
         Err(err) => {

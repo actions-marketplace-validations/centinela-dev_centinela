@@ -66,7 +66,7 @@ inputs:
     required: false
     default: ''
   ai-provider:
-    description: AI provider override (auto, anthropic, openai, gemini). github-models is retired in v2 and stops the run.
+    description: AI provider override (auto, anthropic, openai, gemini). github-models is retired in v2 and turns AI off.
     required: false
     default: ''
   anthropic-api-key:
@@ -86,7 +86,7 @@ inputs:
     required: false
     default: ''
   github-models-token:
-    description: Retired in v2, which has no GitHub Models support. As the only AI credential it stops the run; remove it.
+    description: Retired in v2, which has no GitHub Models support. As the only AI credential it leaves AI off with a warning; remove it.
     required: false
     default: ''
 
