@@ -840,7 +840,7 @@ mod external_tools {
                 reply["result"]["content"][0]["text"]
                     .as_str()
                     .unwrap_or("")
-                    .contains("stay inside the workspace"),
+                    .contains("config file not found in the workspace"),
                 "unexpected error: {reply:?}"
             );
         }
@@ -857,12 +857,12 @@ mod external_tools {
             huge_replies[0]["result"]["content"][0]["text"]
                 .as_str()
                 .unwrap_or("")
-                .contains("exceeds 262144 bytes limit"),
+                .contains("exceeds 262144 bytes"),
             "unexpected error: {huge_replies:?}"
         );
 
         // 4. Oversized stdin line (> 1 MiB) returns -32600 without killing subsequent requests.
-        let mut oversized = vec![b'x'; 1024 * 1024 + 64];
+        let mut oversized = vec![b'x'; 3 * 1024 * 1024];
         oversized.push(b'\n');
         let cap_replies = mcp(
             workspace.path(),

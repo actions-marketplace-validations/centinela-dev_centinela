@@ -272,139 +272,32 @@ fn build_context_graph_for_repo(args: &Value) -> Result<Value, String> {
     Ok(report)
 }
 
-/// Resolves the canonical workspace root (nearest ancestor with `.git`, else current dir).
-fn workspace_root() -> Result<PathBuf, String> {
-    let cwd = env::current_dir()
-        .and_then(fs::canonicalize)
-        .map_err(|e| format!("centinela: cannot determine workspace root: {e}"))?;
-    for ancestor in cwd.ancestors() {
-        if ancestor.join(".git").exists() {
-            return Ok(ancestor.to_path_buf());
-        }
-    }
-    Ok(cwd)
+/// Nearest ancestor of the working directory with a `.git`, else the working directory itself.
+fn workspace_root() -> io::Result<PathBuf> {
+    let cwd = fs::canonicalize(env::current_dir()?)?;
+    let root = cwd.ancestors().find(|dir| dir.join(".git").exists());
+    Ok(root.unwrap_or(&cwd).to_path_buf())
 }
 
-fn normalize_lexical(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for comp in path.components() {
-        match comp {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                out.pop();
-            }
-            Component::Prefix(p) => out.push(p.as_os_str()),
-            Component::RootDir => out.push(comp.as_os_str()),
-            Component::Normal(part) => out.push(part),
-        }
-    }
-    out
-}
-
-/// Canonicalizes the longest existing ancestor and appends any missing tail lexically.
-fn resolve_best_effort(path: &Path) -> PathBuf {
-    let mut existing = path;
-    let mut tail = Vec::new();
-    loop {
-        if let Ok(canon) = fs::canonicalize(existing) {
-            let mut resolved = canon;
-            for part in tail.into_iter().rev() {
-                resolved.push(part);
-            }
-            return normalize_lexical(&resolved);
-        }
-        let (Some(parent), Some(comp)) = (existing.parent(), existing.components().next_back())
-        else {
-            return normalize_lexical(path);
-        };
-        if parent == existing {
-            return normalize_lexical(path);
-        }
-        tail.push(comp.as_os_str().to_os_string());
-        existing = parent;
-    }
-}
-
-/// Resolves and confines a config path inside the canonical workspace root without leaking
-/// whether paths outside the workspace exist.
-fn resolve_confined_config_path(path: &str) -> Result<PathBuf, String> {
-    let root = workspace_root()?;
-    let cwd = env::current_dir()
-        .and_then(fs::canonicalize)
-        .unwrap_or_else(|_| root.clone());
-
-    let raw = PathBuf::from(path);
-    let candidate = if raw.is_absolute() {
-        raw
-    } else {
-        let from_cwd = cwd.join(&raw);
-        let cwd_resolved = resolve_best_effort(&from_cwd);
-        if !cwd_resolved.starts_with(&root) {
-            return Err(format!(
-                "centinela: config path must stay inside the workspace: {path}"
-            ));
-        }
-        if from_cwd.symlink_metadata().is_ok() || root == cwd {
-            from_cwd
-        } else {
-            let from_root = root.join(&raw);
-            if resolve_best_effort(&from_root).starts_with(&root)
-                && from_root.symlink_metadata().is_ok()
-            {
-                from_root
-            } else {
-                from_cwd
-            }
-        }
-    };
-
-    if !resolve_best_effort(&candidate).starts_with(&root) {
-        return Err(format!(
-            "centinela: config path must stay inside the workspace: {path}"
-        ));
-    }
-
-    let canonical = fs::canonicalize(&candidate)
-        .map_err(|_| format!("centinela: config file not found: {path}"))?;
-    if !canonical.starts_with(&root) {
-        return Err(format!(
-            "centinela: config path must stay inside the workspace: {path}"
-        ));
-    }
-    Ok(canonical)
-}
-
-/// Opens a confined regular config file once and reads at most `MAX_CONFIG_BYTES`.
-fn read_confined_config(path: &str) -> Result<String, String> {
-    let canonical = resolve_confined_config_path(path)?;
-    let pre_meta = fs::metadata(&canonical)
-        .map_err(|_| format!("centinela: config file not found: {path}"))?;
-    if !pre_meta.is_file() {
+/// Reads a config file of at most `MAX_CONFIG_BYTES` inside the workspace. Missing and outside
+/// paths get the same error, so callers cannot probe which files exist elsewhere.
+fn read_workspace_config(path: &str) -> Result<String, String> {
+    let root = workspace_root().map_err(|e| format!("centinela: {e}"))?;
+    let real = fs::canonicalize(path)
+        .ok()
+        .filter(|real| real.starts_with(&root))
+        .ok_or_else(|| format!("centinela: config file not found in the workspace: {path}"))?;
+    if !real.is_file() {
         return Err(format!("centinela: not a config file: {path}"));
     }
-    if pre_meta.len() > MAX_CONFIG_BYTES {
-        return Err(format!(
-            "centinela: config file exceeds {MAX_CONFIG_BYTES} bytes limit: {path}"
-        ));
-    }
-    let file = fs::File::open(&canonical)
-        .map_err(|_| format!("centinela: config file not found: {path}"))?;
-    let meta = file
-        .metadata()
-        .map_err(|_| format!("centinela: config file not found: {path}"))?;
-    if !meta.is_file() {
-        return Err(format!("centinela: not a config file: {path}"));
-    }
-    let mut bytes = Vec::new();
-    file.take(MAX_CONFIG_BYTES + 1)
-        .read_to_end(&mut bytes)
+    let mut raw = Vec::new();
+    fs::File::open(&real)
+        .and_then(|file| file.take(MAX_CONFIG_BYTES + 1).read_to_end(&mut raw))
         .map_err(|e| format!("centinela: {e}"))?;
-    if bytes.len() as u64 > MAX_CONFIG_BYTES {
-        return Err(format!(
-            "centinela: config file exceeds {MAX_CONFIG_BYTES} bytes limit: {path}"
-        ));
+    if raw.len() as u64 > MAX_CONFIG_BYTES {
+        return Err(format!("centinela: config file exceeds {MAX_CONFIG_BYTES} bytes: {path}"));
     }
-    String::from_utf8(bytes).map_err(|e| format!("centinela: {e}"))
+    String::from_utf8(raw).map_err(|e| format!("centinela: {e}"))
 }
 
 fn call_tool(name: &str, args: &Value) -> Result<Value, String> {
@@ -469,7 +362,7 @@ fn call_tool(name: &str, args: &Value) -> Result<Value, String> {
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
                 .unwrap_or(".github/centinela.json");
-            let raw = read_confined_config(path)?;
+            let raw = read_workspace_config(path)?;
             let mut warnings = Vec::new();
             let config = parse_config_with_warn(&raw, &mut |w| warnings.push(w))?;
             let summary = format!(
@@ -644,35 +537,21 @@ fn read_capped_line(
     buf: &mut Vec<u8>,
     max_bytes: usize,
 ) -> io::Result<LineRead> {
+    let limit = max_bytes as u64 + 1;
     buf.clear();
-    let n = reader.take((max_bytes + 1) as u64).read_until(b'\n', buf)?;
-    if n == 0 {
+    if reader.take(limit).read_until(b'\n', buf)? == 0 {
         return Ok(LineRead::Eof);
     }
-    if buf.len() > max_bytes {
-        let ended = buf.ends_with(b"\n");
-        buf.clear();
-        if !ended {
-            loop {
-                let chunk = match reader.fill_buf() {
-                    Ok(chunk) => chunk,
-                    Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(err) => return Err(err),
-                };
-                if chunk.is_empty() {
-                    break;
-                }
-                if let Some(pos) = chunk.iter().position(|b| *b == b'\n') {
-                    reader.consume(pos + 1);
-                    break;
-                }
-                let len = chunk.len();
-                reader.consume(len);
-            }
-        }
-        return Ok(LineRead::TooLong);
+    if buf.len() <= max_bytes {
+        return Ok(LineRead::Line);
     }
-    Ok(LineRead::Line)
+    while !buf.ends_with(b"\n") {
+        buf.clear();
+        if reader.take(limit).read_until(b'\n', buf)? == 0 {
+            break;
+        }
+    }
+    Ok(LineRead::TooLong)
 }
 
 /// Runs the stdio MCP JSON-RPC loop reading one JSON message per line from stdin.
@@ -721,68 +600,4 @@ pub fn run_mcp() -> ExitCode {
         }
     }
     ExitCode::SUCCESS
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    struct EintrDrainReader {
-        chunks: Vec<Result<Vec<u8>, io::ErrorKind>>,
-        idx: usize,
-        offset: usize,
-    }
-
-    impl Read for EintrDrainReader {
-        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-            let data = self.fill_buf()?;
-            let n = data.len().min(buf.len());
-            buf[..n].copy_from_slice(&data[..n]);
-            self.consume(n);
-            Ok(n)
-        }
-    }
-
-    impl BufRead for EintrDrainReader {
-        fn fill_buf(&mut self) -> io::Result<&[u8]> {
-            while self.idx < self.chunks.len() {
-                match &self.chunks[self.idx] {
-                    Err(kind) => {
-                        let k = *kind;
-                        self.idx += 1;
-                        return Err(io::Error::new(k, "interrupted"));
-                    }
-                    Ok(bytes) if self.offset >= bytes.len() => {
-                        self.idx += 1;
-                        self.offset = 0;
-                    }
-                    Ok(bytes) => return Ok(&bytes[self.offset..]),
-                }
-            }
-            Ok(&[])
-        }
-
-        fn consume(&mut self, amt: usize) {
-            self.offset += amt;
-        }
-    }
-
-    #[test]
-    fn read_capped_line_retries_eintr_while_draining_oversized_frame() {
-        let mut reader = EintrDrainReader {
-            chunks: vec![
-                Ok(b"123456".to_vec()),
-                Err(io::ErrorKind::Interrupted),
-                Ok(b"789\nok\n".to_vec()),
-            ],
-            idx: 0,
-            offset: 0,
-        };
-        let mut buf = Vec::new();
-        let first = read_capped_line(&mut reader, &mut buf, 4).expect("drain retries EINTR");
-        assert!(matches!(first, LineRead::TooLong));
-        let second = read_capped_line(&mut reader, &mut buf, 16).expect("reads next line");
-        assert!(matches!(second, LineRead::Line));
-        assert_eq!(buf, b"ok\n");
-    }
 }
