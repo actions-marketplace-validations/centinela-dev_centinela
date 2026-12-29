@@ -8,13 +8,19 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 // The command line outranks repository config. git before 2.38 ignores `safe.bareRepository`.
-const OVERRIDES: [&str; 6] = [
+const OVERRIDES: [&str; 10] = [
     "-c",
     "safe.bareRepository=explicit",
     "-c",
     "core.fsmonitor=false",
     "-c",
     "core.hooksPath=/dev/null",
+    // Reviewing only reads, so a diff must not rewrite the index.
+    "-c",
+    "diff.autoRefreshIndex=false",
+    // Inline submodule diffs would not receive the patch flags below.
+    "-c",
+    "diff.submodule=short",
 ];
 
 /// Git's own test of a `.git` directory: a ref or object id in `HEAD`, plus `objects` and `refs`.
@@ -62,11 +68,18 @@ pub fn repo_root_of(dir: &str) -> Option<PathBuf> {
     Some(root.to_path_buf())
 }
 
-// Looser than `is_git_dir`, so nothing git would accept as a bare repository slips through.
+// Looser than `is_git_dir`: git can take `objects` from elsewhere (`GIT_OBJECT_DIRECTORY`).
 fn looks_bare(at: &Path) -> bool {
     at.join("HEAD").symlink_metadata().is_ok()
-        && (at.join("commondir").exists()
-            || (at.join("objects").exists() && at.join("refs").exists()))
+        && (at.join("commondir").exists() || at.join("refs").exists())
+}
+
+/// Whether `at` is git's own storage: a `.git` directory comes before any work tree above it.
+fn inside_git_dir(at: &Path) -> bool {
+    let dot_git = |a: &Path| a.ends_with(".git") && is_git_dir(a);
+    at.ancestors()
+        .find(|a| has_git_entry(a) || dot_git(a))
+        .is_some_and(dot_git)
 }
 
 /// Why git must not run in `dir`: discovery from there would reach a bare repository before any
@@ -76,13 +89,11 @@ pub fn refusal(dir: &Path, git_dir_set: bool) -> Option<String> {
         return None;
     }
     let dir = fs::canonicalize(dir).ok()?;
-    // Paths inside a `.git` directory belong to the work tree above it.
-    let outside = |at: &&Path| !at.components().any(|c| c.as_os_str() == ".git");
-    for at in dir.ancestors().filter(outside) {
+    for at in dir.ancestors() {
         if has_git_entry(at) {
             return None;
         }
-        if looks_bare(at) {
+        if looks_bare(at) && !inside_git_dir(at) {
             return Some(format!(
                 "centinela: refusing the bare repository at {}: use a work tree with a .git entry, or set GIT_DIR",
                 at.display()
@@ -110,6 +121,8 @@ pub fn command(
     if let Some(env) = env {
         cmd.env_clear().envs(env);
     }
+    // `git status`, which a diff runs inside each submodule, must not rewrite that index either.
+    cmd.env("GIT_OPTIONAL_LOCKS", "0");
     // The subcommand is the first argument after any `-c key=value` pairs.
     let mut at = 0;
     while args.get(at) == Some(&"-c") {

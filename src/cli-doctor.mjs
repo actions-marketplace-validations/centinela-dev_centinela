@@ -8,7 +8,7 @@ import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
-import { gitArgs, gitRefusal } from './cli-git.mjs';
+import { gitArgs, gitEnv, gitRefusal, searchPathOnly } from './cli-git.mjs';
 import { parseConfig, resolveConfig } from './lib/config.mjs';
 import { invalidProviderSetting, resolveProvider } from './lib/providers.mjs';
 
@@ -55,6 +55,7 @@ function semverGte(current, minimum) {
 }
 
 function defaultExec(bin, args, opts = {}) {
+  searchPathOnly();
   return execFileSync(bin, args, {
     encoding: 'utf8',
     timeout: 3000,
@@ -366,7 +367,7 @@ export function diagnoseRepo({
   const refused = gitRefusal(resolvedDir, env);
   const gitCheck = refused
     ? { ok: false, output: '' }
-    : probeBinary('git', gitArgs(['rev-parse', '--show-toplevel']), (bin, args) => runExec(bin, args, { cwd: resolvedDir }));
+    : probeBinary('git', gitArgs(['rev-parse', '--show-toplevel']), (bin, args) => runExec(bin, args, { cwd: resolvedDir, env: gitEnv(env) }));
   if (gitCheck.ok && gitCheck.output) {
     try {
       repoRoot = realpathSync(gitCheck.output);

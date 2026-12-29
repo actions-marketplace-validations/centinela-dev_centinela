@@ -9,7 +9,7 @@ import { existsSync, lstatSync, readFileSync, realpathSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
-import { gitArgs, gitRefusal } from './cli-git.mjs';
+import { gitArgs, gitEnv, gitRefusal, searchPathOnly } from './cli-git.mjs';
 import {
   aiConfigured,
   askClaude,
@@ -187,8 +187,10 @@ function untrackedEntry(filename, content) {
 function runGit(dir, args) {
   const refusal = gitRefusal(dir);
   if (refusal) throw new Error(refusal);
+  searchPathOnly();
   return execFileSync('git', gitArgs(args), {
     cwd: dir,
+    env: gitEnv(),
     encoding: 'utf8',
     maxBuffer: 32 * 1024 * 1024,
     stdio: ['ignore', 'pipe', 'pipe'],

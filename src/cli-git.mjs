@@ -7,7 +7,15 @@ import { closeSync, existsSync, lstatSync, openSync, readlinkSync, readSync, rea
 import path from 'node:path';
 
 // The command line outranks repository config. git before 2.38 ignores `safe.bareRepository`.
-const OVERRIDES = ['-c', 'safe.bareRepository=explicit', '-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null'];
+const OVERRIDES = [
+  '-c', 'safe.bareRepository=explicit',
+  '-c', 'core.fsmonitor=false',
+  '-c', 'core.hooksPath=/dev/null',
+  // Reviewing only reads, so a diff must not rewrite the index.
+  '-c', 'diff.autoRefreshIndex=false',
+  // Inline submodule diffs would not receive the patch flags below.
+  '-c', 'diff.submodule=short',
+];
 
 function readStart(file, length) {
   const fd = openSync(file, 'r');
@@ -19,12 +27,9 @@ function readStart(file, length) {
   }
 }
 
-/** A valid `.git` directory, or a `gitdir:` file, so that a stray `.git` marks no root. */
-function hasGitEntry(at) {
-  const git = path.join(at, '.git');
+/** Git's own test of a `.git` directory: a ref or object id in `HEAD`, plus `objects` and `refs`. */
+function isGitDir(git) {
   try {
-    const stat = statSync(git);
-    if (stat.isFile()) return readStart(git, 7) === 'gitdir:';
     const head = path.join(git, 'HEAD');
     const validHead = lstatSync(head).isSymbolicLink()
       ? readlinkSync(head).startsWith('refs/')
@@ -35,11 +40,31 @@ function hasGitEntry(at) {
   }
 }
 
-// Looser than the `.git` test, so nothing git would accept as a bare repository slips through.
+/** A valid `.git` directory, or a `gitdir:` file, so that a stray `.git` marks no root. */
+function hasGitEntry(at) {
+  const git = path.join(at, '.git');
+  try {
+    return statSync(git).isFile() ? readStart(git, 7) === 'gitdir:' : isGitDir(git);
+  } catch {
+    return false;
+  }
+}
+
+// Looser than the `.git` test: git can take `objects` from elsewhere (`GIT_OBJECT_DIRECTORY`).
 function looksBare(at) {
   const has = name => existsSync(path.join(at, name));
-  return Boolean(lstatSync(path.join(at, 'HEAD'), { throwIfNoEntry: false })) &&
-    (has('commondir') || (has('objects') && has('refs')));
+  return Boolean(lstatSync(path.join(at, 'HEAD'), { throwIfNoEntry: false })) && (has('commondir') || has('refs'));
+}
+
+/** Whether `at` is git's own storage: a `.git` directory comes before any work tree above it. */
+function insideGitDir(at) {
+  for (;;) {
+    if (hasGitEntry(at)) return false;
+    if (path.basename(at) === '.git' && isGitDir(at)) return true;
+    const parent = path.dirname(at);
+    if (parent === at) return false;
+    at = parent;
+  }
 }
 
 /**
@@ -55,12 +80,9 @@ export function gitRefusal(dir, env = process.env) {
     return null;
   }
   for (;;) {
-    // Paths inside a `.git` directory belong to the work tree above it.
-    if (!at.split(path.sep).includes('.git')) {
-      if (hasGitEntry(at)) return null;
-      if (looksBare(at)) {
-        return `centinela: refusing the bare repository at ${at}: use a work tree with a .git entry, or set GIT_DIR`;
-      }
+    if (hasGitEntry(at)) return null;
+    if (looksBare(at) && !insideGitDir(at)) {
+      return `centinela: refusing the bare repository at ${at}: use a work tree with a .git entry, or set GIT_DIR`;
     }
     const parent = path.dirname(at);
     if (parent === at) return null;
@@ -75,4 +97,17 @@ export function gitArgs(args) {
   while (args[at] === '-c') at += 2;
   const patchFlags = ['diff', 'show', 'log'].includes(args[at]) ? ['--no-ext-diff', '--no-textconv'] : [];
   return [...OVERRIDES, ...args.slice(0, at + 1), ...patchFlags, ...args.slice(at + 1)];
+}
+
+/** The environment for git: `git status`, which a diff runs in each submodule, must not rewrite that index. */
+export function gitEnv(env = process.env) {
+  return { ...env, GIT_OPTIONAL_LOCKS: '0' };
+}
+
+/**
+ * Makes Windows find a spawned executable through `PATH`, not the spawn's `cwd`.
+ * Windows reads the variable from this process's environment, not the child's.
+ */
+export function searchPathOnly(env = process.env) {
+  env.NoDefaultCurrentDirectoryInExePath = '1';
 }

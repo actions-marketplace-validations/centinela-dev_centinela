@@ -46,8 +46,36 @@ impl Temp {
     /// Repository settings that would leave the marker file behind if applied.
     fn marker_settings(&self) -> String {
         let touch = format!("touch '{}'; :", self.marker().display());
-        format!("[core]\n\tfsmonitor = \"{touch}\"\n[diff \"probe\"]\n\ttextconv = \"{touch}\"\n")
+        format!(
+            "[core]\n\tfsmonitor = \"{touch}\"\n[diff]\n\texternal = \"{touch}\"\n[diff \"probe\"]\n\ttextconv = \"{touch}\"\n[hook \"probe\"]\n\tcommand = \"{touch}\"\n\tevent = post-index-change\n"
+        )
     }
+
+    /// Adds those settings to the repository at `git_dir`.
+    fn apply_settings(&self, git_dir: &Path) {
+        let config = fs::read_to_string(git_dir.join("config")).unwrap();
+        fs::write(git_dir.join("config"), config + &self.marker_settings()).unwrap();
+        fs::create_dir_all(git_dir.join("info")).unwrap();
+        fs::write(git_dir.join("info/attributes"), "*.js diff=probe\n").unwrap();
+    }
+
+    /// A bare repository layout at `dir` that names itself as its work tree.
+    fn bare_layout(&self, dir: &Path) {
+        fs::create_dir_all(dir.join("objects")).unwrap();
+        fs::create_dir_all(dir.join("refs")).unwrap();
+        fs::write(dir.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        let config = format!(
+            "[core]\n\tbare = false\n\tworktree = .\n{}",
+            self.marker_settings()
+        );
+        fs::write(dir.join("config"), config).unwrap();
+    }
+}
+
+/// A new timestamp on an unchanged file makes `git diff` want to rewrite the index.
+fn touch(file: &Path) {
+    let file = fs::File::options().write(true).open(file).unwrap();
+    file.set_modified(std::time::UNIX_EPOCH).unwrap();
 }
 
 fn git(dir: &Path, args: &[&str]) {
@@ -127,15 +155,8 @@ fn repository_settings_are_not_applied() {
     )
     .unwrap();
     fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
-    let config = fs::read_to_string(git_dir.join("config")).unwrap();
-    fs::write(git_dir.join("config"), config + &temp.marker_settings()).unwrap();
-    fs::write(git_dir.join("info/attributes"), "*.js diff=probe\n").unwrap();
-    // A new timestamp on an unchanged file makes `git diff` rewrite the index.
-    let unchanged = fs::File::options()
-        .write(true)
-        .open(temp.repo().join("b.js"))
-        .unwrap();
-    unchanged.set_modified(std::time::UNIX_EPOCH).unwrap();
+    temp.apply_settings(&git_dir);
+    touch(&temp.repo().join("b.js"));
 
     let [review, ..] = surfaces(&temp.repo());
 
@@ -144,17 +165,76 @@ fn repository_settings_are_not_applied() {
 }
 
 #[test]
+fn submodule_settings_are_not_applied() {
+    let temp = Temp::new("submodule");
+    let lib = temp.0.join("lib");
+    fs::create_dir_all(&lib).unwrap();
+    fs::write(lib.join("l.js"), "export const l = 1;\n").unwrap();
+    fs::write(lib.join("k.js"), "export const k = 1;\n").unwrap();
+    git(&lib, &["init", "-q", "-b", "main"]);
+    git(&lib, &["add", "."]);
+    git(&lib, &["commit", "-q", "-m", "init"]);
+    let repo = temp.repo();
+    let add = [
+        "-c",
+        "protocol.file.allow=always",
+        "submodule",
+        "add",
+        "-q",
+        "../lib",
+        "lib",
+    ];
+    git(&repo, &add);
+    git(&repo, &["commit", "-q", "-m", "submodule"]);
+    git(&repo, &["config", "diff.submodule", "diff"]);
+    let git_dir = repo.join(".git/modules/lib");
+    temp.apply_settings(&git_dir);
+    fs::write(repo.join("lib/l.js"), "export const l = 22;\n").unwrap();
+    touch(&repo.join("lib/k.js"));
+
+    let [review, ..] = surfaces(&repo);
+
+    assert!(review.contains("\"lib\""), "{review}");
+    assert!(!temp.marker().exists());
+    for output in surfaces(&git_dir) {
+        assert!(!output.contains(REFUSAL), "{output}");
+    }
+}
+
+#[test]
 fn bare_repository_without_git_entry_is_refused() {
     let temp = Temp::new("bare");
     let bare = temp.repo().join("vendor");
-    fs::create_dir_all(bare.join("objects")).unwrap();
-    fs::create_dir_all(bare.join("refs")).unwrap();
-    fs::write(bare.join("HEAD"), "ref: refs/heads/main\n").unwrap();
-    let config = format!(
-        "[core]\n\tbare = false\n\tworktree = .\n{}",
-        temp.marker_settings()
-    );
-    fs::write(bare.join("config"), config).unwrap();
+    temp.bare_layout(&bare);
+
+    for output in surfaces(&bare) {
+        assert!(output.contains(REFUSAL), "{output}");
+    }
+    // `GIT_OBJECT_DIRECTORY` can stand in for `objects`.
+    fs::remove_dir(bare.join("objects")).unwrap();
+    for output in surfaces(&bare) {
+        assert!(output.contains(REFUSAL), "{output}");
+    }
+    assert!(!temp.marker().exists());
+}
+
+#[test]
+fn only_git_storage_is_exempt_under_a_git_directory() {
+    let temp = Temp::new("dotgit");
+    let git_dir = temp.repo().join(".git");
+    git(&temp.repo(), &["worktree", "add", "-q", "../linked"]);
+    for dir in [git_dir.clone(), git_dir.join("worktrees/linked")] {
+        for output in surfaces(&dir) {
+            assert!(!output.contains(REFUSAL), "{output}");
+        }
+    }
+
+    // A checkout that happens to live below `.git` is checked like any other.
+    let checkout = git_dir.join("checkouts/copy");
+    fs::create_dir_all(&checkout).unwrap();
+    git(&checkout, &["init", "-q", "-b", "main"]);
+    let bare = checkout.join("vendor");
+    temp.bare_layout(&bare);
 
     for output in surfaces(&bare) {
         assert!(output.contains(REFUSAL), "{output}");
