@@ -1,11 +1,13 @@
 //! Self-hostable metadata-only Centinela HTTP server (Axum + bundled SQLite).
 
 pub mod auth;
+pub mod oidc;
 pub mod startup;
 pub mod storage;
 pub mod validate;
 
-use crate::auth::{is_loopback_host, verify_bearer_token, verify_github_signature};
+use crate::auth::{bearer_token, is_loopback_host, verify_bearer_token, verify_github_signature};
+use crate::oidc::{OidcError, OidcVerifier, RepositoryIdentity};
 use crate::storage::{InsertOutcome, Store, SummaryFilter, WebhookDelivery};
 use crate::validate::validate_run_event;
 use axum::body::Bytes;
@@ -36,6 +38,7 @@ pub struct ServerConfig {
 pub struct AppState {
     pub store: Mutex<Store>,
     pub config: ServerConfig,
+    oidc: Option<Arc<OidcVerifier>>,
     config_checks: Arc<Semaphore>,
 }
 
@@ -44,8 +47,15 @@ impl AppState {
         Self {
             store: Mutex::new(store),
             config,
+            oidc: None,
             config_checks: Arc::new(Semaphore::new(MAX_CONCURRENT_CONFIG_CHECKS)),
         }
+    }
+
+    /// Also accepts GitHub Actions OIDC tokens, on `POST /v1/events` only.
+    pub fn with_oidc(mut self, verifier: OidcVerifier) -> Self {
+        self.oidc = Some(Arc::new(verifier));
+        self
     }
 }
 
@@ -60,8 +70,16 @@ fn error_response(status: StatusCode, slug: &str, message: &str) -> Response {
         .into_response()
 }
 
-fn check_api_auth(headers: &HeaderMap, config: &ServerConfig) -> Result<(), Response> {
-    let Some(ref expected) = config.api_token else {
+fn check_api_auth(headers: &HeaderMap, state: &AppState) -> Result<(), Response> {
+    let Some(ref expected) = state.config.api_token else {
+        // A server with OIDC may be public, so it never falls back to tokenless local access.
+        if state.oidc.is_some() {
+            return Err(error_response(
+                StatusCode::FORBIDDEN,
+                "api-token-required",
+                "this route needs CENTINELA_API_TOKEN to be configured",
+            ));
+        }
         // Without a token, a web page open on this machine could post events or read the summary.
         let host = headers.get("host").and_then(|v| v.to_str().ok());
         if is_loopback_host(host) && !headers.contains_key("origin") {
@@ -85,6 +103,40 @@ fn check_api_auth(headers: &HeaderMap, config: &ServerConfig) -> Result<(), Resp
             "missing or invalid bearer token",
         ))
     }
+}
+
+/// Authenticates event ingestion. An OIDC token also says which repository the event must be about.
+async fn check_ingest_auth(
+    headers: &HeaderMap,
+    state: &AppState,
+) -> Result<Option<RepositoryIdentity>, Response> {
+    let Some(oidc) = &state.oidc else {
+        return check_api_auth(headers, state).map(|()| None);
+    };
+    let auth_header = headers.get("authorization").and_then(|v| v.to_str().ok());
+    let expected = state.config.api_token.as_deref();
+    if expected.is_some_and(|token| verify_bearer_token(token, auth_header)) {
+        return Ok(None);
+    }
+    let verified = match bearer_token(auth_header) {
+        Some(token) => oidc.verify(token).await,
+        None => Err(OidcError::Invalid("missing bearer token")),
+    };
+    verified.map(Some).map_err(|err| match err {
+        OidcError::Invalid(reason) => {
+            error_response(StatusCode::UNAUTHORIZED, "unauthorized", reason)
+        }
+        OidcError::OwnerNotAllowed => error_response(
+            StatusCode::FORBIDDEN,
+            "owner-not-allowed",
+            "the token's repository owner is not in CENTINELA_OIDC_OWNER_IDS",
+        ),
+        OidcError::Unavailable => error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "oidc-unavailable",
+            "GitHub's signing keys are unavailable",
+        ),
+    })
 }
 
 async fn run_store_blocking<T, F>(state: Arc<AppState>, f: F) -> Result<T, Response>
@@ -190,9 +242,10 @@ async fn ingest_event(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    if let Err(resp) = check_api_auth(&headers, &state.config) {
-        return resp;
-    }
+    let identity = match check_ingest_auth(&headers, &state).await {
+        Ok(identity) => identity,
+        Err(resp) => return resp,
+    };
 
     let idem_key = match parse_idempotency_key(&headers) {
         Ok(key) => key,
@@ -216,6 +269,15 @@ async fn ingest_event(
             return error_response(StatusCode::BAD_REQUEST, "invalid-event", &msg);
         }
     };
+    if let Some(RepositoryIdentity { repository_id, owner_id }) = identity
+        && (validated.repository_id, validated.owner_id) != (Some(repository_id), Some(owner_id))
+    {
+        return error_response(
+            StatusCode::FORBIDDEN,
+            "repository-mismatch",
+            "the event's repository and owner ids must be the ones in the OIDC token",
+        );
+    }
 
     match run_store_blocking(state, move |store| {
         store.insert_run_event(&validated, idem_key.as_deref())
@@ -261,7 +323,7 @@ async fn events_summary(
     headers: HeaderMap,
     Query(query): Query<SummaryQuery>,
 ) -> Response {
-    if let Err(resp) = check_api_auth(&headers, &state.config) {
+    if let Err(resp) = check_api_auth(&headers, &state) {
         return resp;
     }
 
@@ -283,7 +345,7 @@ async fn check_config(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    if let Err(resp) = check_api_auth(&headers, &state.config) {
+    if let Err(resp) = check_api_auth(&headers, &state) {
         return resp;
     }
 
