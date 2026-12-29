@@ -4,6 +4,27 @@ All notable changes to Centinela are documented in this file.
 
 ## [Unreleased]
 
+### Changed
+- **Local git calls (Rust CLI, MCP server and Node CLI):** review, context graph and doctor now run git through one helper that ignores several repository-supplied settings and embedded bare repositories. A bare repository is used only when `GIT_DIR` names it, so a `--base` review started inside one now needs `GIT_DIR=.`. Textconv diff drivers are no longer applied to reviewed diffs, submodules are shown as commit changes whatever `diff.submodule` says, and a review no longer refreshes the Git index. On Windows, the Node CLI finds `git` and the other tools it runs through `PATH`.
+
+### Security
+- **Config files in the MCP server (`rust/crates/centinela-cli`):** `centinela_review` and `centinela_doctor` now read their config, whether passed as `config` or the default `.github/centinela.json`, like `centinela_check_config`: it must be inside the git repository that contains `dir` and at most 256 KiB, and a relative `config` starts at `dir`. A config or link that leads outside the repository is now an error in these tools; `centinela review --config` and `centinela doctor --config` still accept any path. The repository root is now found from its `.git` entry, so repository config or `GIT_DIR` cannot widen it, and a repository located only through `GIT_DIR` and `GIT_WORK_TREE` may have its config refused, or ignored in favor of the defaults, by these three tools.
+
+## [2.0.0] - 2026-12-29
+
+### Added
+- **Native Rust GitHub Action (`action.yml`, `rust/`):** Centinela now runs PR triage, issue triage, AI reviews, commands, and conversations on the compiled `centinela` binary (`CENTINELA_ENGINE=rust`), downloaded with fail-closed SHA-256 checksum verification against pinned release digests.
+- **Native CLI, embedded `tree-sitter` context graph, and MCP server (`rust/crates/centinela-cli`, `rust/crates/centinela-context`):** single-binary `centinela init`, `doctor`, `check-config`, `review` (deterministic + `--ai`), and stdio JSON-RPC 2.0 `centinela mcp` server with symbol/caller context graphs.
+- **Self-hostable `centinela-server` (`rust/crates/centinela-server`):** Axum + bundled SQLite metadata-only server exposing `/healthz`, `/v1/events`, `/v1/events/summary`, `/v1/check-config`, and constant-time HMAC-SHA256 `/webhooks/github`, plus GitHub Actions OIDC verification.
+- **`@centinela/contracts` (`packages/contracts/`):** zero-dependency `Apache-2.0` package exporting `centinela.schema.json`, `run-event.schema.json`, TypeScript declarations, `buildRunEvent`, `summarizeUsage`, `estimateCostUsd`, and `validateRunEvent`.
+- **Multi-target release pipeline and Homebrew formula (`.github/workflows/release.yml`, `packaging/homebrew/centinela.rb.tmpl`, `scripts/pin-action-checksums.mjs`):** reproducible builds for Linux (`x86_64`/`aarch64` musl), macOS (`arm64`/`x86_64`), and Windows (`x86_64`), with `SHA256SUMS.txt` and `actions/attest-build-provenance`.
+
+### Breaking Changes
+- **Retired `github-models` provider in v2:** `ai-provider: github-models` and `github-models-token` are retired in the native engine and leave AI off with a warning; use BYOK (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`) or Anthropic Workload Identity Federation, or stay on `@v1` (`releases/v1`).
+- **Fail-closed binary verification in `action.yml`:** `action.yml` verifies pinned SHA-256 digests before extracting or running the native binary and never falls back to unverified downloads.
+
+## [1.16.4] - 2026-12-28
+
 ### Security
 - **Images, HTML and mentions in comments (`src/lib/core.mjs`, `src/lib/ai.mjs`, `src/lib/conversation.mjs`, `src/lib/issues.mjs`, `src/lib/learnings.mjs`, `src/lib/render.mjs`):** fixed several ways in which text written by a model, or a file name, could still show an image, raw HTML or a mention in a comment. Code spans are now found the way GitHub finds them, a backtick without a pair or a link left open is escaped so it cannot affect the text after it, and a file name stays in one code span. The native engine gets the same fix.
 

@@ -10,7 +10,7 @@ members = [
 ]
 
 [workspace.package]
-version = "1.16.3"
+version = "2.0.0"
 edition = "2024"
 license = "Apache-2.0"
 repository = "https://github.com/centinela-dev/centinela"
@@ -26,7 +26,7 @@ httpdate = "1.0"
 regex = "1.11"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
 ring = "0.17"
-rusqlite = { version = "0.35", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["preserve_order"] }
 sha2 = "0.10"

@@ -254,7 +254,7 @@ An issue that passes the checks reports too, even though Centinela leaves no com
 Dry runs and skipped contributions report nothing.
 
 ```yaml
-- uses: centinela-dev/centinela@v1
+- uses: centinela-dev/centinela@v2
   with:
     run-events-file: ${{ runner.temp }}/centinela-events.jsonl
 ```
@@ -283,7 +283,7 @@ From code, pass `onRunComplete(event)` to `triagePullRequest`, `triageIssue` or 
 
 ## Versions
 
-Pin `centinela-dev/centinela@v1` for the latest compatible release, or a full commit SHA to review every update yourself.
+Pin `centinela-dev/centinela@v2` for the latest compatible release, or a full commit SHA to review every update yourself.
 A new rule or message changes the rules version, so each open contribution is reviewed once more after you update.
 
 ## License

@@ -40,17 +40,17 @@ pub fn locate_node_cli() -> Option<PathBuf> {
 
 /// Delegates CLI arguments to the legacy Node entrypoint before any side effects.
 /// `action` is not a `cli.mjs` command: Node runs it from the sibling `centinela.mjs`.
-/// Variables named in `hidden_env` are not passed on.
-pub fn delegate_to_node(args: &[String], hidden_env: &[&str]) -> ExitCode {
+pub fn delegate_to_node(args: &[String]) -> ExitCode {
     let Some(cli) = locate_node_cli() else {
         eprintln!(
             "centinela: unable to locate legacy Node CLI (src/cli.mjs); set CENTINELA_NODE_CLI"
         );
         return ExitCode::from(1);
     };
-    let (script, args) = match args.split_first() {
-        Some((cmd, rest)) if cmd == "action" => (cli.with_file_name("centinela.mjs"), rest),
-        _ => (cli, args),
+    let action_args = args.split_first().filter(|(cmd, _)| *cmd == "action");
+    let (script, args) = match action_args {
+        Some((_, rest)) => (cli.with_file_name("centinela.mjs"), rest),
+        None => (cli, args),
     };
 
     let node_bin = env::var("CENTINELA_NODE_BIN")
@@ -60,8 +60,9 @@ pub fn delegate_to_node(args: &[String], hidden_env: &[&str]) -> ExitCode {
 
     let mut command = Command::new(&node_bin);
     command.arg(&script).args(args);
-    for name in hidden_env {
-        command.env_remove(name);
+    if action_args.is_some() {
+        // Node still supports GitHub Models and would send it the prompt.
+        command.env_remove("GITHUB_MODELS_TOKEN");
     }
     match command.status() {
         Ok(status) => match status.code() {

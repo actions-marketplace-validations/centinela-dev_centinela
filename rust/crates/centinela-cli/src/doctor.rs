@@ -1,10 +1,14 @@
 //! Native `centinela doctor` environment and repository diagnostics matching `src/cli-doctor.mjs`.
 
 use crate::args::parse_args;
+use crate::git;
 use crate::process::{Captured, capture, unicode_env};
+use crate::review::ConfigInput;
+use centinela_ai::providers::{
+    ProviderEnv, invalid_provider_setting, resolve_provider, retired_provider_setting,
+};
 use centinela_core::checks::unsupported_pattern_warnings;
-use centinela_ai::providers::{ProviderEnv, retired_provider_setting};
-use centinela_core::config::{AI_PROVIDERS, parse_config_with_warn, resolve_config};
+use centinela_core::config::{parse_config_with_warn, resolve_config};
 use centinela_core::event_policy::{policy_covers_workflow, strip_yaml_comments, workflow_events};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -76,7 +80,11 @@ fn probe_binary(bin: &str, args: &[&str], cwd: Option<&Path>, env: &HashMap<Stri
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
     }
-    match capture(&mut cmd, PROBE_TIMEOUT) {
+    probe(&mut cmd)
+}
+
+fn probe(cmd: &mut Command) -> ProbeResult {
+    match capture(cmd, PROBE_TIMEOUT) {
         Ok(out) => {
             let first_line = out
                 .stdout
@@ -96,67 +104,6 @@ fn probe_binary(bin: &str, args: &[&str], cwd: Option<&Path>, env: &HashMap<Stri
             output: String::new(),
         },
     }
-}
-
-fn invalid_provider_setting(env: &HashMap<String, String>) -> Option<String> {
-    let raw = env.get("CENTINELA_AI_PROVIDER")?;
-    let norm = raw.trim().to_lowercase();
-    if !norm.is_empty() && !AI_PROVIDERS.contains(&norm.as_str()) {
-        Some(raw.clone())
-    } else {
-        None
-    }
-}
-
-fn resolve_provider(env: &HashMap<String, String>, config: &Value) -> Option<&'static str> {
-    let has = |k: &str| env.get(k).is_some_and(|v| !v.is_empty());
-    let pinned = config
-        .pointer("/ai/provider")
-        .and_then(Value::as_str)
-        .filter(|&p| p != "auto");
-    let env_prov = env
-        .get("CENTINELA_AI_PROVIDER")
-        .map(|s| s.trim().to_lowercase())
-        .filter(|s| !s.is_empty());
-    let configured = pinned
-        .map(str::to_owned)
-        .or(env_prov)
-        .unwrap_or_else(|| "auto".into());
-    let has_wif = has("ANTHROPIC_FEDERATION_RULE_ID")
-        && has("ANTHROPIC_ORGANIZATION_ID")
-        && (has("ACTIONS_ID_TOKEN_REQUEST_URL")
-            || has("ANTHROPIC_IDENTITY_TOKEN")
-            || has("ANTHROPIC_IDENTITY_TOKEN_FILE"));
-
-    if configured != "auto" {
-        return match configured.as_str() {
-            "anthropic" => {
-                if has_wif {
-                    Some("anthropic-wif")
-                } else if has("ANTHROPIC_API_KEY") {
-                    Some("anthropic")
-                } else {
-                    None
-                }
-            }
-            "openai" => has("OPENAI_API_KEY").then_some("openai"),
-            "gemini" => has("GEMINI_API_KEY").then_some("gemini"),
-            _ => None,
-        };
-    }
-    if has_wif {
-        return Some("anthropic-wif");
-    }
-    if has("ANTHROPIC_API_KEY") {
-        return Some("anthropic");
-    }
-    if has("GEMINI_API_KEY") {
-        return Some("gemini");
-    }
-    if has("OPENAI_API_KEY") {
-        return Some("openai");
-    }
-    None
 }
 
 struct WorkflowInspect {
@@ -564,7 +511,7 @@ fn check_event_policy(
 
 pub fn diagnose_repo(
     dir: &str,
-    config_file: Option<&str>,
+    config_input: ConfigInput,
     repo: Option<&str>,
     offline: bool,
     env: &HashMap<String, String>,
@@ -584,7 +531,7 @@ pub fn diagnose_repo(
                 format!("v{stripped} satisfies {NODE_FLOOR}")
             } else {
                 format!(
-                    "v{stripped} does not satisfy {NODE_FLOOR} (only `--ai` and CENTINELA_ENGINE=node need Node.js)"
+                    "v{stripped} does not satisfy {NODE_FLOOR} (only learning runs and CENTINELA_ENGINE=node need Node.js)"
                 )
             },
         ));
@@ -632,11 +579,14 @@ pub fn diagnose_repo(
 
     // 3. Git repository detection.
     let mut repo_root = resolved_dir.clone();
-    let git_probe = probe_binary(
-        "git",
-        &["rev-parse", "--show-toplevel"],
-        Some(&resolved_dir),
-        env,
+    let git_command = git::command(&resolved_dir, &["rev-parse", "--show-toplevel"], Some(env));
+    let refused = git_command.as_ref().err().cloned();
+    let git_probe = git_command.map_or_else(
+        |_| ProbeResult {
+            ok: false,
+            output: String::new(),
+        },
+        |mut cmd| probe(&mut cmd),
     );
     if git_probe.ok && !git_probe.output.is_empty() {
         let raw_root = PathBuf::from(&git_probe.output);
@@ -647,25 +597,34 @@ pub fn diagnose_repo(
             format!("repository root {}", repo_root.display()),
         ));
     } else {
-        checks.push(check(
-            "git",
-            "warn",
-            "not inside a git repository (`centinela review` requires git).",
-        ));
+        let detail = refused.clone().unwrap_or_else(|| {
+            "not inside a git repository (`centinela review` requires git).".into()
+        });
+        checks.push(check("git", "warn", detail));
     }
 
     // 4. Config validation.
     let mut config = resolve_config(&json!({})).expect("defaults valid");
-    if config_file.is_some_and(|cf| cf.trim().is_empty()) {
+    let (config_file, preread) = match &config_input {
+        ConfigInput::Path(path) => (*path, None),
+        ConfigInput::Read { path, text } => (None, Some((path, text))),
+        ConfigInput::Absent | ConfigInput::Refused(_) => (None, None),
+    };
+    if let ConfigInput::Refused(error) = &config_input {
+        checks.push(check("config", "fail", error.clone()));
+    } else if config_file.is_some_and(|cf| cf.trim().is_empty()) {
         checks.push(check("config", "fail", "config file path is empty"));
     } else {
-        let target = match config_file {
-            Some(cf) => PathBuf::from(cf),
-            None => repo_root.join(".github/centinela.json"),
+        let target = match (preread, config_file) {
+            (Some((path, _)), _) => path.clone(),
+            (None, Some(cf)) => PathBuf::from(cf),
+            (None, None) => repo_root.join(".github/centinela.json"),
         };
-        if target.is_file() {
+        let absent = matches!(config_input, ConfigInput::Absent);
+        if preread.is_some() || (!absent && target.is_file()) {
             let mut warnings = Vec::new();
-            let loaded = fs::read_to_string(&target)
+            let loaded = preread
+                .map_or_else(|| fs::read_to_string(&target), |(_, text)| Ok(text.clone()))
                 .map_err(|e| e.to_string())
                 .and_then(|text| parse_config_with_warn(&text, &mut |w| warnings.push(w)));
             match loaded {
@@ -716,15 +675,14 @@ pub fn diagnose_repo(
     }
 
     // 5. AI provider resolution (never echoes secret values).
-    let bad_env = invalid_provider_setting(env);
-    let resolved_provider = resolve_provider(env, &config);
+    let provider_env = ProviderEnv::from_map(env);
+    let bad_env = invalid_provider_setting(&provider_env);
     let cfg_provider = config
         .pointer("/ai/provider")
         .and_then(Value::as_str)
         .unwrap_or("auto");
-    if let Some(message) =
-        retired_provider_setting(&ProviderEnv::from_map(env), Some(cfg_provider))
-    {
+    let resolved_provider = resolve_provider(&provider_env, Some(cfg_provider));
+    if let Some(message) = retired_provider_setting(&provider_env, Some(cfg_provider)) {
         checks.push(check("ai-provider", "fail", message));
     } else if let Some(bad) = bad_env
         && cfg_provider == "auto"
@@ -737,7 +695,7 @@ pub fn diagnose_repo(
             ),
         ));
     } else if let Some(prov) = resolved_provider {
-        checks.push(check("ai-provider", "ok", format!("active provider: {prov}")));
+        checks.push(check("ai-provider", "ok", format!("active provider: {}", prov.as_str())));
     } else if config.pointer("/ai/autoReview").and_then(Value::as_str) == Some("off") {
         checks.push(check(
             "ai-provider",
@@ -827,6 +785,8 @@ pub fn diagnose_repo(
     // 9. Event policy check via `gh api` unless `--offline`.
     if let Some(ref wf) = wf_info
         && !offline
+        // `gh` runs git in this directory too.
+        && refused.is_none()
     {
         let mut gh_env = env.clone();
         if let Some(r) = repo {
@@ -916,7 +876,7 @@ pub fn run_doctor(args: &[String]) -> ExitCode {
 
     let report = diagnose_repo(
         parsed.non_empty("dir").unwrap_or("."),
-        parsed.value("config"),
+        ConfigInput::Path(parsed.value("config")),
         repo,
         parsed.flag("offline"),
         &unicode_env(),

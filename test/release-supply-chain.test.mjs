@@ -65,8 +65,8 @@ test('pin-action-checksums CLI exits non-zero and leaves target untouched on emp
   const dir = mkdtempSync(join(tmpdir(), 'centinela-pin-'));
   try {
     const sumsPath = join(dir, 'SHA256SUMS.txt');
-    const actionCopy = join(dir, 'action.v2.yml');
-    const original = readFileSync(new URL('action.v2.yml', ROOT), 'utf8');
+    const actionCopy = join(dir, 'action.yml');
+    const original = readFileSync(new URL('action.yml', ROOT), 'utf8');
     writeFileSync(sumsPath, '', 'utf8');
     writeFileSync(actionCopy, original, 'utf8');
 
@@ -83,16 +83,16 @@ test('pin-action-checksums CLI exits non-zero and leaves target untouched on emp
   }
 });
 
-test('pin-action-checksums updates action.v2.yml, verifies --check, and renders Homebrew formula', () => {
+test('pin-action-checksums updates action.yml, verifies --check, and renders Homebrew formula', () => {
   const dir = mkdtempSync(join(tmpdir(), 'centinela-pin-ok-'));
   try {
     const sumsPath = join(dir, 'SHA256SUMS.txt');
-    const actionCopy = join(dir, 'action.v2.yml');
+    const actionCopy = join(dir, 'action.yml');
     const formulaOut = join(dir, 'centinela.rb');
     const templatePath = new URL('packaging/homebrew/centinela.rb.tmpl', ROOT).pathname;
 
     writeFileSync(sumsPath, `${buildSampleChecksums('v2.0.0')}\n`, 'utf8');
-    writeFileSync(actionCopy, readFileSync(new URL('action.v2.yml', ROOT), 'utf8'), 'utf8');
+    writeFileSync(actionCopy, readFileSync(new URL('action.yml', ROOT), 'utf8'), 'utf8');
 
     execFileSync(
       process.execPath,
@@ -150,33 +150,56 @@ test('renderHomebrewFormula rejects missing placeholders and updateActionChecksu
   assert.throws(() => updateActionChecksumsContent('name: broken\n', parsed), /missing CENTINELA_RELEASE_VERSION/i);
 });
 
-test('action.v2.yml maintains full input parity with action.yml and runs fail-closed native binary', () => {
-  const v1 = readFileSync(new URL('action.yml', ROOT), 'utf8');
-  const v2 = readFileSync(new URL('action.v2.yml', ROOT), 'utf8');
+test('action.yml exposes all expected inputs and runs fail-closed native binary', () => {
+  const action = readFileSync(new URL('action.yml', ROOT), 'utf8');
+  const expectedInputs = [
+    'ai-provider',
+    'allow-learning-prs',
+    'anthropic-api-key',
+    'anthropic-federation-rule-id',
+    'anthropic-organization-id',
+    'anthropic-service-account-id',
+    'anthropic-workspace-id',
+    'app-client-id',
+    'app-private-key',
+    'ast-grep',
+    'cloud-url',
+    'gemini-api-key',
+    'github-models-token',
+    'github-token',
+    'openai-api-key',
+    'openai-base-url',
+    'run-events-file',
+    'shared-memory-repo',
+    'typos',
+  ];
 
-  assert.deepEqual(extractInputNames(v2), extractInputNames(v1));
-  // Learning runs are delegated to the Node engine that ships with the Action.
-  assert.ok(v2.includes('CENTINELA_NODE_CLI="$GITHUB_ACTION_PATH/src/cli.mjs"'));
+  assert.deepEqual(extractInputNames(action), expectedInputs);
+  // Learning runs are delegated to the Node engine, so Node and npm ci stay gated behind them.
+  assert.ok(action.includes('CENTINELA_NODE_CLI="$GITHUB_ACTION_PATH/src/cli.mjs"'));
   assert.ok(existsSync(new URL('src/cli.mjs', ROOT)) && existsSync(new URL('src/centinela.mjs', ROOT)));
-  const nodeSteps = yaml => yaml.match(/^    - name: Read Node\.js version[\s\S]*?npm ci[^\n]*\n/m)?.[0];
-  assert.equal(nodeSteps(v2), nodeSteps(v1));
-  // The Rust engine turns AI off for GitHub Models, so v2 must not offer it.
-  assert.match(v2, /github-models-token:\n\s+description: Retired in v2.*leaves AI off/);
-  assert.match(v2, /github-models is retired in v2 and turns AI off/);
-  assert.ok(!/^description:.*GitHub Models/m.test(v2));
-  assert.ok(v2.includes('CENTINELA_ENGINE: rust'));
-  assert.ok(v2.includes('"$CENTINELA_BIN" action'));
-  assert.ok(v2.includes('sha256sum --check --strict'));
-  assert.ok(v2.includes('CENTINELA_RUN_EVENTS_FILE_INPUT'));
-  assert.ok(v2.includes('CENTINELA_CLOUD_URL_INPUT'));
+  assert.match(action, /- name: Read Node\.js version\n\s+id: node\n\s+if: \$\{\{ contains\(env\.CENTINELA_ENGINE, 'node'\)[^}]+schedule[^}]+workflow_dispatch[^}]+contains\(github\.event\.comment\.body, '\/centinela'\) && contains\(github\.event\.comment\.body, 'learn'\)\) \|\| github\.event\.action == 'labeled' \}\}/);
+  assert.match(action, /- name: Setup Node\.js\n\s+if: \$\{\{ steps\.node\.outputs\.needed == 'true' \}\}/);
+  assert.match(action, /- name: Install the Claude SDK\n\s+if: \$\{\{ steps\.node\.outputs\.needed == 'true' && inputs\.anthropic-federation-rule-id != '' \}\}/);
+  // The Rust engine turns AI off for GitHub Models, so v2 must not offer or forward it.
+  assert.match(action, /github-models-token:\n\s+description: Retired in v2.*leaves AI off/);
+  assert.match(action, /github-models is retired in v2 and turns AI off/);
+  assert.ok(!/^description:.*GitHub Models/m.test(action));
+  const reusable = readFileSync(new URL('.github/workflows/reusable-centinela.yml', ROOT), 'utf8');
+  assert.ok(!reusable.includes('github-models-token'), 'reusable-centinela.yml must not forward retired github-models-token');
+  assert.ok(action.includes("CENTINELA_ENGINE: ${{ env.CENTINELA_ENGINE || 'rust' }}"));
+  assert.ok(action.includes('"$CENTINELA_BIN" action'));
+  assert.ok(action.includes('sha256sum --check --strict'));
+  assert.ok(action.includes('CENTINELA_RUN_EVENTS_FILE_INPUT'));
+  assert.ok(action.includes('CENTINELA_CLOUD_URL_INPUT'));
 });
 
-test('release.yml and action.v2.yml pass Centinela workflow security checks with zero findings', () => {
+test('release.yml and action.yml pass Centinela workflow security checks with zero findings', () => {
   const releaseYml = readFileSync(new URL('.github/workflows/release.yml', ROOT), 'utf8');
-  const actionV2Yml = readFileSync(new URL('action.v2.yml', ROOT), 'utf8');
+  const actionYml = readFileSync(new URL('action.yml', ROOT), 'utf8');
   const findings = checkWorkflows([
     { path: '.github/workflows/release.yml', content: releaseYml },
-    { path: 'action.v2.yml', content: actionV2Yml },
+    { path: 'action.yml', content: actionYml },
   ]);
   assert.deepEqual(findings, []);
 });
@@ -259,11 +282,11 @@ test('pin-action-checksums --check verifies Homebrew formula and rejects missing
 
 test('release.yml enforces version regex consistency, Cargo.toml sync, no --clobber, and publish-gated attestations', () => {
   const releaseYml = readFileSync(new URL('.github/workflows/release.yml', ROOT), 'utf8');
-  const actionV2Yml = readFileSync(new URL('action.v2.yml', ROOT), 'utf8');
+  const actionYml = readFileSync(new URL('action.yml', ROOT), 'utf8');
 
   const expectedRegex = '^v[0-9]+\\.[0-9]+\\.[0-9]+(-[0-9A-Za-z.-]+)?$';
   assert.ok(releaseYml.includes(expectedRegex), 'release.yml must use unified SemVer regex');
-  assert.ok(actionV2Yml.includes(expectedRegex), 'action.v2.yml must use unified SemVer regex');
+  assert.ok(actionYml.includes(expectedRegex), 'action.yml must use unified SemVer regex');
   // The floating `v1` tag moves on every release and must not start a build.
   assert.match(releaseYml, /tags:\n\s+- 'v\[0-9\]\+\.\[0-9\]\+\.\[0-9\]\+\*'\n/);
   assert.ok(!releaseYml.includes('--clobber'), 'release.yml must not overwrite published assets with --clobber');

@@ -759,7 +759,7 @@ test('cli-init scaffolds valid config and reusable workflow, and eval suite pass
     assert.deepEqual(plan.packs, ['go']);
     assert.deepEqual(plan.config.maintainers, ['johnny4young']);
     assert.equal(plan.config.learnings.shared, 'johnny4young/centinela-memory@main');
-    assert.match(plan.workflow, /reusable-centinela\.yml@v1/);
+    assert.match(plan.workflow, /reusable-centinela\.yml@v2/);
     resolveConfig(plan.config);
   } finally {
     await rm(dir, { recursive: true, force: true });
@@ -2342,7 +2342,7 @@ test('Phase 2 adversarial regressions: symlink CLI, strict parseArgs, fork PR gu
     const planEq = runInitCli([`--dir=${tmpDir}`, '--mode=team', '--provider=anthropic'], msg => initOut.push(msg));
     assert.equal(planEq.config.mode, 'team');
     assert.equal(planEq.config.ai.provider, 'anthropic');
-    assert.match(planEq.workflow, /reusable-centinela\.yml@v1/);
+    assert.match(planEq.workflow, /reusable-centinela\.yml@v2/);
     assert.match(planEq.workflow, /id-token: write/);
 
     const ghModelsPlan = scaffoldForRepo({ dir: tmpDir, mode: 'team', provider: 'github-models' });

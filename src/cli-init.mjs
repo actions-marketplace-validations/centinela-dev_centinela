@@ -194,7 +194,7 @@ jobs:
       statuses: write
       checks: read
       id-token: write
-    uses: centinela-dev/centinela/.github/workflows/reusable-centinela.yml@v1
+    uses: centinela-dev/centinela/.github/workflows/reusable-centinela.yml@v2
     secrets:
       CENTINELA_APP_PRIVATE_KEY: \${{ secrets.CENTINELA_APP_PRIVATE_KEY }}
       ANTHROPIC_API_KEY: \${{ secrets.ANTHROPIC_API_KEY }}
