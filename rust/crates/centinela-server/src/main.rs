@@ -7,6 +7,10 @@ use centinela_server::{AppState, ServerConfig, build_router};
 use std::env;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
+
+/// Below Docker's 10 s stop timeout, so a stalled client cannot turn a stop into a SIGKILL.
+const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn non_empty_env(key: &str) -> Option<String> {
     env::var(key)
@@ -123,11 +127,22 @@ async fn main() {
         });
     eprintln!("centinela-server listening on http://{addr}");
 
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown)
-        .await
-        .unwrap_or_else(|err| {
-            eprintln!("centinela-server: server error: {err}");
-            std::process::exit(1);
-        });
+    let (signalled, draining) = tokio::sync::oneshot::channel();
+    let serve = axum::serve(listener, app).with_graceful_shutdown(async move {
+        shutdown.await;
+        let _ = signalled.send(());
+    });
+    tokio::select! {
+        served = serve => {
+            if let Err(err) = served {
+                eprintln!("centinela-server: server error: {err}");
+                std::process::exit(1);
+            }
+        }
+        // Returning drops the open connections and closes the database.
+        () = async {
+            let _ = draining.await;
+            tokio::time::sleep(DRAIN_TIMEOUT).await;
+        } => eprintln!("centinela-server: closing connections still open after {DRAIN_TIMEOUT:?}"),
+    }
 }

@@ -18,8 +18,8 @@ use std::io::{self, BufRead, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
 
-const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2024-11-05"];
-const DEFAULT_PROTOCOL_VERSION: &str = "2025-11-25";
+/// Newest first.
+const SUPPORTED_PROTOCOL_VERSIONS: [&str; 3] = ["2025-11-25", "2025-06-18", "2024-11-05"];
 const MAX_GRAPH_FILE_BYTES: usize = 256 * 1024;
 const MAX_CONFIG_BYTES: u64 = 256 * 1024;
 const MAX_MCP_LINE_BYTES: usize = 1024 * 1024;
@@ -300,6 +300,15 @@ fn read_workspace_config(path: &str) -> Result<String, String> {
     String::from_utf8(raw).map_err(|e| format!("centinela: {e}"))
 }
 
+/// Clients may show only the text, so warnings must be there too.
+fn text_content(text: &str, warnings: &[String]) -> Value {
+    let mut content = vec![json!({ "type": "text", "text": text })];
+    if !warnings.is_empty() {
+        content.push(json!({ "type": "text", "text": warnings.join("\n") }));
+    }
+    Value::Array(content)
+}
+
 fn call_tool(name: &str, args: &Value) -> Result<Value, String> {
     validate_args(name, args)?;
     match name {
@@ -336,13 +345,8 @@ fn call_tool(name: &str, args: &Value) -> Result<Value, String> {
                 "review": result,
                 "warnings": warnings,
             });
-            // Clients may show only the text, so checks that did not run must be there too.
-            let mut content = vec![json!({ "type": "text", "text": text })];
-            if !warnings.is_empty() {
-                content.push(json!({ "type": "text", "text": warnings.join("\n") }));
-            }
             Ok(json!({
-                "content": content,
+                "content": text_content(&text, &warnings),
                 "structuredContent": structured,
                 "isError": false
             }))
@@ -372,7 +376,7 @@ fn call_tool(name: &str, args: &Value) -> Result<Value, String> {
                 config["ai"]["autoReview"].as_str().unwrap_or("")
             );
             Ok(json!({
-                "content": [{ "type": "text", "text": summary }],
+                "content": text_content(&summary, &warnings),
                 "structuredContent": { "ok": true, "path": path, "warnings": warnings, "config": config },
                 "isError": false
             }))
@@ -413,30 +417,21 @@ struct McpSession {
     protocol_version: &'static str,
 }
 
-impl Default for McpSession {
-    fn default() -> Self {
-        Self {
-            protocol_version: DEFAULT_PROTOCOL_VERSION,
-        }
-    }
-}
-
 impl McpSession {
+    /// Picks the newest supported revision the client can know; revisions are ISO dates, so they
+    /// compare as text.
     fn negotiate(&mut self, requested: Option<&str>) -> &'static str {
-        let negotiated = requested
-            .and_then(|req| {
-                SUPPORTED_PROTOCOL_VERSIONS
-                    .iter()
-                    .copied()
-                    .find(|v| *v == req)
-            })
-            .unwrap_or(DEFAULT_PROTOCOL_VERSION);
-        self.protocol_version = negotiated;
-        negotiated
+        let [latest, .., oldest] = SUPPORTED_PROTOCOL_VERSIONS;
+        let requested = requested.unwrap_or(latest);
+        self.protocol_version = SUPPORTED_PROTOCOL_VERSIONS
+            .into_iter()
+            .find(|version| *version <= requested)
+            .unwrap_or(oldest);
+        self.protocol_version
     }
 
     fn supports_structured_content(&self) -> bool {
-        self.protocol_version != "2024-11-05"
+        self.protocol_version >= "2025-06-18"
     }
 }
 
@@ -562,7 +557,7 @@ pub fn run_mcp() -> ExitCode {
 
     let mut input = stdin.lock();
     let mut line = Vec::new();
-    let mut session = McpSession::default();
+    let mut session = McpSession { protocol_version: SUPPORTED_PROTOCOL_VERSIONS[0] };
     loop {
         match read_capped_line(&mut input, &mut line, MAX_MCP_LINE_BYTES) {
             Ok(LineRead::Eof) => break,

@@ -784,38 +784,38 @@ mod external_tools {
         )
         .unwrap();
 
-        // 1. Negotiating 2024-11-05 omits structuredContent; 2025-11-25 and unknown versions include it.
-        let legacy_replies = mcp(
-            workspace.path(),
-            &[
-                json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "protocolVersion": "2024-11-05" } })
-                    .to_string()
-                    .into_bytes(),
-                tool_call("centinela_check_config", json!({ "path": ".github/centinela.json" })),
-            ],
-        );
-        assert_eq!(legacy_replies.len(), 2);
-        assert_eq!(legacy_replies[0]["result"]["protocolVersion"], "2024-11-05");
-        assert_eq!(legacy_replies[1]["result"]["isError"], false);
-        assert!(legacy_replies[1]["result"].get("structuredContent").is_none());
-
-        let latest_replies = mcp(
-            workspace.path(),
-            &[
-                json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "protocolVersion": "2025-11-25" } })
-                    .to_string()
-                    .into_bytes(),
-                tool_call("centinela_check_config", json!({ "path": ".github/centinela.json" })),
-                json!({ "jsonrpc": "2.0", "id": 3, "method": "initialize", "params": { "protocolVersion": "2099-01-01" } })
-                    .to_string()
-                    .into_bytes(),
-            ],
-        );
-        assert_eq!(latest_replies.len(), 3);
-        assert_eq!(latest_replies[0]["result"]["protocolVersion"], "2025-11-25");
-        assert_eq!(latest_replies[1]["result"]["isError"], false);
-        assert_eq!(latest_replies[1]["result"]["structuredContent"]["ok"], true);
-        assert_eq!(latest_replies[2]["result"]["protocolVersion"], "2025-11-25");
+        // 1. The reply is never newer than the request, and structuredContent needs 2025-06-18.
+        fs::write(
+            workspace.path().join("slow.json"),
+            r#"{"rules":{"custom":[{"id":"slow","severity":"suggestion","message":"avoid","pattern":"(a+)+$"}]}}"#,
+        )
+        .unwrap();
+        for (requested, negotiated, structured) in [
+            ("2024-10-07", "2024-11-05", false),
+            ("2024-11-05", "2024-11-05", false),
+            ("2025-03-26", "2024-11-05", false),
+            ("2025-06-18", "2025-06-18", true),
+            ("2025-11-25", "2025-11-25", true),
+            ("2099-01-01", "2025-11-25", true),
+        ] {
+            let replies = mcp(
+                workspace.path(),
+                &[
+                    json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "protocolVersion": requested } })
+                        .to_string()
+                        .into_bytes(),
+                    tool_call("centinela_check_config", json!({ "path": "slow.json" })),
+                ],
+            );
+            assert_eq!(replies[0]["result"]["protocolVersion"], negotiated, "{requested}");
+            let result = &replies[1]["result"];
+            assert_eq!(result["isError"], false, "{requested}: {result}");
+            assert_eq!(result.get("structuredContent").is_some(), structured, "{requested}");
+            assert!(
+                result["content"].to_string().contains("may stall the review"),
+                "{requested}: {result}"
+            );
+        }
 
         // 2. Outside paths (existing or missing), relative traversal, and escaping symlinks are rejected uniformly.
         let escape_replies = mcp(

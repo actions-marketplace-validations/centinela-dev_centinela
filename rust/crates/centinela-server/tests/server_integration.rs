@@ -628,22 +628,22 @@ async fn without_a_token_the_api_ignores_requests_from_web_pages() {
     assert_eq!(send(&with_token, request).await.0, StatusCode::CREATED);
 }
 
+/// Sends SIGTERM while `POST /v1/events` waits for its body, then sends the body or stalls.
+/// Returns the reply, the exit status and whether the database was left with a WAL.
 #[cfg(unix)]
-#[test]
-fn sigterm_drains_the_active_request_and_closes_the_database() {
+fn sigterm_during_a_post(name: &str, send_body: bool) -> (String, std::process::ExitStatus, bool) {
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::{TcpListener, TcpStream};
     use std::process::{Command, Stdio};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     let addr = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
-    let dir = std::env::temp_dir().join(format!("centinela-sigterm-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("centinela-{name}-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let db = dir.join("events.db");
     let mut child = Command::new(env!("CARGO_BIN_EXE_centinela-server"))
         .env_clear()
         .env("CENTINELA_SERVER_ADDR", addr.to_string())
-        .env("CENTINELA_DB_PATH", &db)
+        .env("CENTINELA_DB_PATH", dir.join("events.db"))
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawn centinela-server");
@@ -653,7 +653,7 @@ fn sigterm_drains_the_active_request_and_closes_the_database() {
     // The server asks for the body once the handler runs, so the request is in flight by then.
     let body = sample_run_event(77, "abcdef1234567", "ai-review").to_string();
     let mut stream = TcpStream::connect(addr).unwrap();
-    stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
     write!(
         stream,
         "POST /v1/events HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nExpect: 100-continue\r\n\r\n",
@@ -667,20 +667,38 @@ fn sigterm_drains_the_active_request_and_closes_the_database() {
     let killed = Command::new("kill").args(["-TERM", &child.id().to_string()]).status().unwrap();
     assert!(killed.success());
     // A closed listener means the signal was handled.
-    for _ in 0..200 {
-        if TcpStream::connect(addr).is_err() {
-            break;
-        }
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while TcpStream::connect(addr).is_ok() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(25));
     }
-    let _ = stream.write_all(body.as_bytes());
+    if send_body {
+        let _ = stream.write_all(body.as_bytes());
+    }
     let mut reply = String::new();
     let _ = stream.read_to_string(&mut reply);
+    while child.try_wait().unwrap().is_none() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let _ = child.kill();
     let status = child.wait().unwrap();
     let wal_left = dir.join("events.db-wal").exists();
     let _ = std::fs::remove_dir_all(&dir);
+    (reply, status, wal_left)
+}
 
+#[cfg(unix)]
+#[test]
+fn sigterm_drains_the_active_request_and_closes_the_database() {
+    let (reply, status, wal_left) = sigterm_during_a_post("sigterm-drain", true);
     assert!(reply.starts_with("HTTP/1.1 201"), "request was dropped: {reply:?}, {status}");
+    assert!(status.success(), "{status}");
+    assert!(!wal_left, "the WAL was not checkpointed on close");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_stalled_request_does_not_keep_the_server_running_after_sigterm() {
+    let (_, status, wal_left) = sigterm_during_a_post("sigterm-stall", false);
     assert!(status.success(), "{status}");
     assert!(!wal_left, "the WAL was not checkpointed on close");
 }

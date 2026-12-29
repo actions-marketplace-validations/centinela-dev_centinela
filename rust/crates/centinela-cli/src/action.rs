@@ -4373,8 +4373,7 @@ pub fn run_action(args: &[String]) -> ExitCode {
         Ok(true) => {
             let mut full = vec!["action".to_owned()];
             full.extend(args.iter().cloned());
-            // Node still supports GitHub Models and would send it the prompt.
-            delegate_to_node(&full, &["GITHUB_MODELS_TOKEN"])
+            delegate_to_node(&full)
         }
         Ok(false) => ExitCode::SUCCESS,
         Err(err) => {
