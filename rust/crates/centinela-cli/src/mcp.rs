@@ -12,13 +12,17 @@ use centinela_core::core::{added_lines, deletion_gaps};
 use serde_json::{Value, json};
 use std::cmp::Reverse;
 use std::collections::HashSet;
+use std::env;
 use std::fs;
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
 
-const PROTOCOL_VERSION: &str = "2024-11-05";
+const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2024-11-05"];
+const DEFAULT_PROTOCOL_VERSION: &str = "2025-11-25";
 const MAX_GRAPH_FILE_BYTES: usize = 256 * 1024;
+const MAX_CONFIG_BYTES: u64 = 256 * 1024;
+const MAX_MCP_LINE_BYTES: usize = 1024 * 1024;
 const DEFAULT_MAX_GRAPH_FILES: usize = 300;
 
 fn tool_definitions() -> Value {
@@ -268,6 +272,59 @@ fn build_context_graph_for_repo(args: &Value) -> Result<Value, String> {
     Ok(report)
 }
 
+/// Resolves the canonical workspace root (nearest ancestor with `.git`, else current dir).
+fn workspace_root() -> Result<PathBuf, String> {
+    let cwd = env::current_dir()
+        .and_then(fs::canonicalize)
+        .map_err(|e| format!("centinela: cannot determine workspace root: {e}"))?;
+    for ancestor in cwd.ancestors() {
+        if ancestor.join(".git").exists() {
+            return Ok(ancestor.to_path_buf());
+        }
+    }
+    Ok(cwd)
+}
+
+/// Resolves and confines a config path inside the canonical workspace root, enforcing a size cap.
+fn resolve_confined_config_path(path: &str) -> Result<PathBuf, String> {
+    let root = workspace_root()?;
+    let cwd = env::current_dir()
+        .and_then(fs::canonicalize)
+        .unwrap_or_else(|_| root.clone());
+
+    let raw = PathBuf::from(path);
+    let candidate = if raw.is_absolute() {
+        raw
+    } else {
+        let from_cwd = cwd.join(&raw);
+        if from_cwd.exists() || root == cwd {
+            from_cwd
+        } else {
+            root.join(&raw)
+        }
+    };
+
+    let canonical = fs::canonicalize(&candidate)
+        .map_err(|_| format!("centinela: config file not found: {path}"))?;
+    if !canonical.starts_with(&root) {
+        return Err(format!(
+            "centinela: config path must stay inside the workspace: {path}"
+        ));
+    }
+    let meta = fs::metadata(&canonical)
+        .map_err(|_| format!("centinela: config file not found: {path}"))?;
+    if !meta.is_file() {
+        return Err(format!("centinela: not a config file: {path}"));
+    }
+    if meta.len() > MAX_CONFIG_BYTES {
+        return Err(format!(
+            "centinela: config file exceeds {} bytes limit: {path}",
+            MAX_CONFIG_BYTES
+        ));
+    }
+    Ok(canonical)
+}
+
 fn call_tool(name: &str, args: &Value) -> Result<Value, String> {
     validate_args(name, args)?;
     match name {
@@ -330,12 +387,7 @@ fn call_tool(name: &str, args: &Value) -> Result<Value, String> {
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
                 .unwrap_or(".github/centinela.json");
-            let p = PathBuf::from(path);
-            let meta = fs::metadata(&p)
-                .map_err(|_| format!("centinela: config file not found: {path}"))?;
-            if !meta.is_file() {
-                return Err(format!("centinela: not a config file: {path}"));
-            }
+            let p = resolve_confined_config_path(path)?;
             let raw = fs::read_to_string(&p).map_err(|e| format!("centinela: {e}"))?;
             let mut warnings = Vec::new();
             let config = parse_config_with_warn(&raw, &mut |w| warnings.push(w))?;
@@ -383,6 +435,37 @@ fn call_tool(name: &str, args: &Value) -> Result<Value, String> {
     }
 }
 
+struct McpSession {
+    protocol_version: &'static str,
+}
+
+impl Default for McpSession {
+    fn default() -> Self {
+        Self {
+            protocol_version: DEFAULT_PROTOCOL_VERSION,
+        }
+    }
+}
+
+impl McpSession {
+    fn negotiate(&mut self, requested: Option<&str>) -> &'static str {
+        let negotiated = requested
+            .and_then(|req| {
+                SUPPORTED_PROTOCOL_VERSIONS
+                    .iter()
+                    .copied()
+                    .find(|v| *v == req)
+            })
+            .unwrap_or(DEFAULT_PROTOCOL_VERSION);
+        self.protocol_version = negotiated;
+        negotiated
+    }
+
+    fn supports_structured_content(&self) -> bool {
+        self.protocol_version != "2024-11-05"
+    }
+}
+
 fn error_response(id: Value, code: i32, message: String) -> Value {
     json!({
         "jsonrpc": "2.0",
@@ -391,7 +474,7 @@ fn error_response(id: Value, code: i32, message: String) -> Value {
     })
 }
 
-fn handle_request(req: &Value) -> Option<Value> {
+fn handle_request(req: &Value, session: &mut McpSession) -> Option<Value> {
     let Some(method) = req.get("method").and_then(Value::as_str) else {
         let id = req.get("id").cloned().unwrap_or(Value::Null);
         return Some(error_response(id, -32600, "Invalid Request".into()));
@@ -405,20 +488,24 @@ fn handle_request(req: &Value) -> Option<Value> {
     let id_val = id.unwrap();
 
     let response = match method {
-        "initialize" => json!({
-            "jsonrpc": "2.0",
-            "id": id_val,
-            "result": {
-                "protocolVersion": PROTOCOL_VERSION,
-                "capabilities": {
-                    "tools": { "listChanged": false }
-                },
-                "serverInfo": {
-                    "name": "centinela",
-                    "version": env!("CARGO_PKG_VERSION")
+        "initialize" => {
+            let requested = req.pointer("/params/protocolVersion").and_then(Value::as_str);
+            let version = session.negotiate(requested);
+            json!({
+                "jsonrpc": "2.0",
+                "id": id_val,
+                "result": {
+                    "protocolVersion": version,
+                    "capabilities": {
+                        "tools": { "listChanged": false }
+                    },
+                    "serverInfo": {
+                        "name": "centinela",
+                        "version": env!("CARGO_PKG_VERSION")
+                    }
                 }
-            }
-        }),
+            })
+        }
         "ping" => json!({
             "jsonrpc": "2.0",
             "id": id_val,
@@ -437,11 +524,18 @@ fn handle_request(req: &Value) -> Option<Value> {
                 .cloned()
                 .unwrap_or_else(|| json!({}));
             match call_tool(tool_name, &tool_args) {
-                Ok(result) => json!({
-                    "jsonrpc": "2.0",
-                    "id": id_val,
-                    "result": result
-                }),
+                Ok(mut result) => {
+                    if !session.supports_structured_content()
+                        && let Some(obj) = result.as_object_mut()
+                    {
+                        obj.remove("structuredContent");
+                    }
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id_val,
+                        "result": result
+                    })
+                }
                 Err(msg) => json!({
                     "jsonrpc": "2.0",
                     "id": id_val,
@@ -457,6 +551,45 @@ fn handle_request(req: &Value) -> Option<Value> {
     Some(response)
 }
 
+enum LineRead {
+    Eof,
+    Line,
+    TooLong,
+}
+
+/// Reads up to `max_bytes` of a newline-delimited frame; drains any excess bytes through `\n`.
+fn read_capped_line(
+    reader: &mut impl BufRead,
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
+) -> io::Result<LineRead> {
+    buf.clear();
+    let n = reader.take((max_bytes + 1) as u64).read_until(b'\n', buf)?;
+    if n == 0 {
+        return Ok(LineRead::Eof);
+    }
+    if buf.len() > max_bytes {
+        let ended = buf.ends_with(b"\n");
+        buf.clear();
+        if !ended {
+            loop {
+                let chunk = reader.fill_buf()?;
+                if chunk.is_empty() {
+                    break;
+                }
+                if let Some(pos) = chunk.iter().position(|b| *b == b'\n') {
+                    reader.consume(pos + 1);
+                    break;
+                }
+                let len = chunk.len();
+                reader.consume(len);
+            }
+        }
+        return Ok(LineRead::TooLong);
+    }
+    Ok(LineRead::Line)
+}
+
 /// Runs the stdio MCP JSON-RPC loop reading one JSON message per line from stdin.
 pub fn run_mcp() -> ExitCode {
     let stdin = io::stdin();
@@ -465,11 +598,21 @@ pub fn run_mcp() -> ExitCode {
 
     let mut input = stdin.lock();
     let mut line = Vec::new();
+    let mut session = McpSession::default();
     loop {
-        line.clear();
-        match input.read_until(b'\n', &mut line) {
-            Ok(0) => break,
-            Ok(_) => {}
+        match read_capped_line(&mut input, &mut line, MAX_MCP_LINE_BYTES) {
+            Ok(LineRead::Eof) => break,
+            Ok(LineRead::TooLong) => {
+                let resp = error_response(
+                    Value::Null,
+                    -32600,
+                    format!("Request exceeds maximum size of {MAX_MCP_LINE_BYTES} bytes"),
+                );
+                let _ = writeln!(out, "{resp}");
+                let _ = out.flush();
+                continue;
+            }
+            Ok(LineRead::Line) => {}
             Err(err) => {
                 eprintln!("centinela mcp: {err}");
                 return ExitCode::from(1);
@@ -487,7 +630,7 @@ pub fn run_mcp() -> ExitCode {
                 continue;
             }
         };
-        if let Some(resp) = handle_request(&req) {
+        if let Some(resp) = handle_request(&req, &mut session) {
             let _ = writeln!(out, "{resp}");
             let _ = out.flush();
         }

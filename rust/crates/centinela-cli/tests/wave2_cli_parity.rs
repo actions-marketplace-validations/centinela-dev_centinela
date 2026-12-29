@@ -337,7 +337,7 @@ fn mcp_server_serves_review_context_graph_check_config_and_doctor() {
     .unwrap();
 
     let requests = [
-        json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "protocolVersion": "2024-11-05" } }),
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "protocolVersion": "2025-06-18" } }),
         json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
         json!({ "jsonrpc": "2.0", "id": 2, "method": "ping" }),
         json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/list" }),
@@ -404,6 +404,7 @@ fn mcp_server_serves_review_context_graph_check_config_and_doctor() {
         .collect();
     // Notification (no id) emits no response, so 7 responses for ids 1..=7.
     assert_eq!(responses.len(), 7);
+    assert_eq!(responses[0]["result"]["protocolVersion"], "2025-06-18");
     assert_eq!(responses[0]["result"]["serverInfo"]["name"], "centinela");
     assert_eq!(responses[2]["result"]["tools"].as_array().unwrap().len(), 4);
 
@@ -765,7 +766,75 @@ mod external_tools {
             .expect("rust doctor");
         let stdout = String::from_utf8_lossy(&out.stdout);
         assert!(stdout.contains("[WARN] node: v20.0.0"), "{stdout}");
+        assert!(stdout.contains("only learning runs and CENTINELA_ENGINE=node need Node.js"), "{stdout}");
         assert_eq!(out.status.code(), Some(0), "{stdout}");
+    }
+
+    #[test]
+    fn mcp_negotiates_protocol_caps_stdin_and_confines_config_path() {
+        let workspace = TempDir::new("mcp-hardening");
+        let outside = TempDir::new("mcp-outside");
+        git_in(workspace.path(), &["init", "-b", "main"]);
+        fs::create_dir_all(workspace.path().join(".github")).unwrap();
+        fs::write(workspace.path().join(".github/centinela.json"), "{}\n").unwrap();
+        fs::write(outside.path().join("secret.json"), "{}\n").unwrap();
+        std::os::unix::fs::symlink(
+            outside.path().join("secret.json"),
+            workspace.path().join("escaped-link.json"),
+        )
+        .unwrap();
+
+        // 1. Negotiating 2024-11-05 omits structuredContent; negotiating 2025-11-25 includes it.
+        let legacy_replies = mcp(
+            workspace.path(),
+            &[
+                json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "protocolVersion": "2024-11-05" } })
+                    .to_string()
+                    .into_bytes(),
+                tool_call("centinela_check_config", json!({ "path": ".github/centinela.json" })),
+            ],
+        );
+        assert_eq!(legacy_replies.len(), 2);
+        assert_eq!(legacy_replies[0]["result"]["protocolVersion"], "2024-11-05");
+        assert_eq!(legacy_replies[1]["result"]["isError"], false);
+        assert!(legacy_replies[1]["result"].get("structuredContent").is_none());
+
+        // 2. Path outside workspace and symlink escaping workspace are rejected.
+        let escape_replies = mcp(
+            workspace.path(),
+            &[
+                tool_call(
+                    "centinela_check_config",
+                    json!({ "path": outside.path().join("secret.json").to_str().unwrap() }),
+                ),
+                tool_call("centinela_check_config", json!({ "path": "escaped-link.json" })),
+            ],
+        );
+        assert_eq!(escape_replies.len(), 2);
+        for reply in &escape_replies {
+            assert_eq!(reply["result"]["isError"], true);
+            assert!(
+                reply["result"]["content"][0]["text"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("stay inside the workspace")
+            );
+        }
+
+        // 3. Oversized stdin line (> 1 MiB) returns -32600 without killing subsequent requests.
+        let mut oversized = vec![b'x'; 1024 * 1024 + 64];
+        oversized.push(b'\n');
+        let cap_replies = mcp(
+            workspace.path(),
+            &[
+                oversized,
+                br#"{"jsonrpc":"2.0","id":9,"method":"ping"}"#.to_vec(),
+            ],
+        );
+        assert_eq!(cap_replies.len(), 2);
+        assert_eq!(cap_replies[0]["error"]["code"], -32600);
+        assert_eq!(cap_replies[1]["id"], 9);
+        assert!(cap_replies[1]["result"].is_object());
     }
 
     #[test]
