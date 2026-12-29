@@ -601,9 +601,11 @@ pub fn diagnose_repo(
     let (config_file, preread) = match &config_input {
         ConfigInput::Path(path) => (*path, None),
         ConfigInput::Read { path, text } => (None, Some((path, text))),
-        ConfigInput::Absent => (None, None),
+        ConfigInput::Absent | ConfigInput::Refused(_) => (None, None),
     };
-    if config_file.is_some_and(|cf| cf.trim().is_empty()) {
+    if let ConfigInput::Refused(error) = &config_input {
+        checks.push(check("config", "fail", error.clone()));
+    } else if config_file.is_some_and(|cf| cf.trim().is_empty()) {
         checks.push(check("config", "fail", "config file path is empty"));
     } else {
         let target = match (preread, config_file) {

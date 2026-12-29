@@ -273,14 +273,34 @@ fn build_context_graph_for_repo(args: &Value) -> Result<Value, String> {
     Ok(report)
 }
 
-/// A `.git` directory with a `HEAD`, or a `gitdir:` file, so that a stray `.git` marks no root.
+/// Git's own test of a `.git` directory: a ref or object id in `HEAD`, plus `objects` and `refs`.
+fn is_git_dir(git: &Path) -> bool {
+    let head = git.join("HEAD");
+    let valid_head = match fs::read_link(&head) {
+        Ok(target) => target.starts_with("refs"),
+        Err(_) => {
+            let mut start = Vec::new();
+            head.is_file()
+                && fs::File::open(&head)
+                    .and_then(|file| file.take(256).read_to_end(&mut start))
+                    .is_ok()
+                && match start.strip_prefix(b"ref:") {
+                    Some(name) => name.trim_ascii_start().starts_with(b"refs/"),
+                    None => start.len() >= 40 && start[..40].iter().all(u8::is_ascii_hexdigit),
+                }
+        }
+    };
+    valid_head && git.join("objects").is_dir() && git.join("refs").is_dir()
+}
+
+/// A valid `.git` directory, or a `gitdir:` file, so that a stray `.git` marks no root.
 fn has_git_entry(at: &Path) -> bool {
     let git = at.join(".git");
     let Ok(meta) = fs::metadata(&git) else {
         return false;
     };
     if meta.is_dir() {
-        return git.join("HEAD").symlink_metadata().is_ok();
+        return is_git_dir(&git);
     }
     let mut start = [0; 7];
     meta.is_file()
@@ -338,12 +358,15 @@ fn has_default_config(dir: &str) -> bool {
     parent_leaves || root.join(DEFAULT_CONFIG_PATH).symlink_metadata().is_ok()
 }
 
+fn config_arg(args: &Value) -> Option<&str> {
+    args.get("config")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+}
+
 /// The config of review and doctor, read here so nothing opens a path again.
 fn config_input(dir: &str, args: &Value) -> Result<ConfigInput<'static>, String> {
-    let path = args
-        .get("config")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty());
+    let path = config_arg(args);
     if path.is_none() && !has_default_config(dir) {
         return Ok(ConfigInput::Absent);
     }
@@ -449,7 +472,11 @@ fn call_tool(name: &str, args: &Value) -> Result<Value, String> {
                 return Err(format!(r#"invalid repo "{r}" (expected owner/name)"#));
             }
             let offline = args.get("offline").and_then(Value::as_bool).unwrap_or(true);
-            let config = config_input(dir, args)?;
+            // A bad default is a finding to report; a bad `config` argument is a bad request.
+            let config = match config_input(dir, args) {
+                Err(error) if config_arg(args).is_none() => ConfigInput::Refused(error),
+                config => config?,
+            };
             let report = diagnose_repo(dir, config, repo, offline, &unicode_env());
             let text = serde_json::to_string_pretty(&report).unwrap_or_default();
             Ok(json!({

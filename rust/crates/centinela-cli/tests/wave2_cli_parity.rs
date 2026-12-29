@@ -1011,7 +1011,7 @@ mod external_tools {
     }
 
     #[test]
-    fn mcp_root_skips_git_entries_that_git_would_skip() {
+    fn mcp_root_skips_invalid_git_entries() {
         let (repo, outside) = repo_and_outside();
         let sub = repo.path().join("sub");
         fs::create_dir_all(sub.join(".git")).unwrap();
@@ -1038,6 +1038,54 @@ mod external_tools {
         assert!(!failed, "{text}");
     }
 
+    /// The status and detail of the `config` check in a doctor report.
+    fn config_check(report: &str) -> (String, String) {
+        let report: Value = serde_json::from_str(report).expect("doctor report");
+        let checks = report["checks"].as_array().expect("checks");
+        assert!(checks.iter().any(|c| c["name"] == "workflow"), "not a full report: {report}");
+        let config = checks.iter().find(|c| c["name"] == "config").expect("config check");
+        let text = |key: &str| config[key].as_str().unwrap_or_default().to_owned();
+        (text("status"), text("detail"))
+    }
+
+    #[test]
+    fn mcp_root_is_the_one_git_would_find() {
+        let (repo, outside) = repo_and_outside();
+        fs::create_dir_all(repo.path().join(".github")).unwrap();
+        fs::copy(repo.path().join("sub/own.json"), repo.path().join(".github/centinela.json")).unwrap();
+        let sub = repo.path().join("sub");
+        let git = sub.join(".git");
+        for (head, dirs) in [("ref: refs/heads/main\n", false), ("junk\n", true)] {
+            fs::create_dir_all(&git).unwrap();
+            fs::write(git.join("HEAD"), head).unwrap();
+            if dirs {
+                fs::create_dir_all(git.join("objects")).unwrap();
+                fs::create_dir_all(git.join("refs")).unwrap();
+            }
+            let (failed, text) = call(repo.path(), &[], "centinela_review", json!({ "dir": sub }));
+            assert!(!failed && text.contains("marker"), "{head}: {text}");
+            let (_, text) = call(repo.path(), &[], "centinela_doctor", json!({ "dir": sub }));
+            assert_eq!(config_check(&text).0, "ok", "{head}: {text}");
+            fs::remove_dir_all(&git).unwrap();
+        }
+
+        // Every form of `HEAD` git accepts marks a root.
+        let at = outside.path();
+        fs::create_dir_all(at.join(".git/objects")).unwrap();
+        fs::create_dir_all(at.join(".git/refs")).unwrap();
+        let head = at.join(".git/HEAD");
+        let args = json!({ "dir": at, "path": "own.json" });
+        for id in ["a".repeat(40), "b".repeat(64)] {
+            fs::write(&head, id).unwrap();
+            let (failed, text) = call(at, &[], "centinela_check_config", args.clone());
+            assert!(!failed, "{text}");
+        }
+        fs::remove_file(&head).unwrap();
+        std::os::unix::fs::symlink("refs/heads/main", &head).unwrap();
+        let (failed, text) = call(at, &[], "centinela_check_config", args);
+        assert!(!failed, "{text}");
+    }
+
     #[test]
     fn mcp_review_and_doctor_confine_the_default_config() {
         let (repo, outside) = repo_and_outside();
@@ -1046,12 +1094,14 @@ mod external_tools {
         let file = dot.join("centinela.json");
         fs::write(outside.path().join("centinela.json"), r#"{"leaked":1}"#).unwrap();
         let run = |tool: &str, at: &Path| call(outside.path(), &[], tool, json!({ "dir": at }));
-        let tools = ["centinela_review", "centinela_doctor"];
         let refused = "centinela: config file not found in the repository: .github/centinela.json";
+        // Review refuses to run; doctor still reports, with the refusal as its config check.
+        let failed_check = |detail: &str| ("fail".to_owned(), detail.to_owned());
         let assert_refused = |case: &str| {
-            for tool in tools {
-                assert_eq!(run(tool, dir), (true, refused.to_owned()), "{tool}: {case}");
-            }
+            assert_eq!(run("centinela_review", dir), (true, refused.to_owned()), "{case}");
+            let (failed, text) = run("centinela_doctor", dir);
+            assert!(!failed && !text.contains("leaked"), "{case}: {text}");
+            assert_eq!(config_check(&text), failed_check(refused), "{case}");
         };
 
         for (case, target) in [
@@ -1072,10 +1122,13 @@ mod external_tools {
 
         fs::create_dir_all(&dot).unwrap();
         fs::write(&file, vec![b' '; 256 * 1024 + 1]).unwrap();
-        for tool in tools {
-            let (failed, text) = run(tool, dir);
-            assert!(failed && text.contains("exceeds 262144 bytes"), "{tool}: {text}");
-        }
+        let too_big = "centinela: config file exceeds 262144 bytes: .github/centinela.json";
+        assert_eq!(run("centinela_review", dir), (true, too_big.to_owned()));
+        assert_eq!(config_check(&run("centinela_doctor", dir).1), failed_check(too_big));
+        fs::create_dir_all(outside.path().join(".github")).unwrap();
+        fs::write(outside.path().join(".github/centinela.json"), "{}\n").unwrap();
+        let (status, detail) = config_check(&run("centinela_doctor", outside.path()).1);
+        assert!(status == "fail" && detail.contains("no git repository contains"), "{detail}");
         fs::copy(dir.join("sub/own.json"), &file).unwrap();
         let (failed, text) = run("centinela_review", dir);
         assert!(!failed && text.contains("marker"), "{text}");
