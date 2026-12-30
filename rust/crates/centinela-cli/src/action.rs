@@ -55,9 +55,10 @@ use centinela_core::hygiene::{
 };
 use centinela_core::language::detect_language;
 use centinela_core::learnings::{
-    apply_suppressions, can_share, learning_stacks_for, merge_learning_layers, parse_learnings_doc,
-    plan_learning_updates, render_learn_command_reply, render_learning_pr_body,
-    select_learnings_for_files, shared_source_label, unreadable_private_patterns,
+    apply_suppressions, can_share, effective_hub_rules, learning_stacks_for, merge_learning_layers,
+    parse_learnings_doc, plan_learning_updates, render_learn_command_reply,
+    render_learning_pr_body, select_learnings_for_files, shared_learning_keys, shared_source_label,
+    unreadable_private_patterns,
 };
 use centinela_core::lifecycle::{
     DAY_MS, last_activity, lifecycle_action, lifecycle_comment, reminder_at,
@@ -1228,13 +1229,6 @@ fn shared_learnings_dir(shared: &RemoteRef) -> &str {
     }
 }
 
-/// Shared documents a repository reads, relative to the shared directory.
-fn shared_learning_keys(stacks: &[String]) -> Vec<String> {
-    let mut keys = vec!["global.json".to_owned()];
-    keys.extend(stacks.iter().map(|id| format!("stacks/{id}.json")));
-    keys
-}
-
 /// A store about to be rewritten. Only a missing or empty file is an empty store: writing over one
 /// that could not be read, or parsed whole, would delete its rules.
 fn learnings_to_update(
@@ -1251,9 +1245,10 @@ fn learnings_to_update(
             let map = doc.as_object()?;
             let parsed = parse_learnings_doc(Some(&doc));
             let len = |value: &Value| value.as_array().map(Vec::len);
-            // With none of the store's keys, a file with content is something else.
-            let known = ["learnings", "suppressions", "glossary", "lastHarvestAt"];
-            let whole = (map.is_empty() || known.iter().any(|key| map.contains_key(*key)))
+            // Without `learnings`, any other key may hold the rules under a wrong name.
+            let known = ["version", "learnings", "suppressions", "glossary", "lastHarvestAt"];
+            let whole = (map.contains_key("learnings")
+                || map.keys().all(|key| known.contains(&key.as_str())))
                 && map.get("glossary").is_none_or(Value::is_object)
                 && ["learnings", "suppressions"]
                     .iter()
@@ -1274,21 +1269,23 @@ async fn load_shared_to_update(
     for key in keys {
         let file = format!("{}/{key}", shared_learnings_dir(shared));
         let text = client.external_file_to_update(&shared.repo, &file, &shared.r#ref).await;
-        if !*hub_checked && matches!(text, Ok(None)) {
-            client
-                .check_external_ref(&shared.repo, &shared.r#ref)
-                .await
-                .map_err(|e| format!("could not read {}@{}: {e}", shared.repo, shared.r#ref))?;
-            *hub_checked = true;
+        let missing = matches!(text, Ok(None));
+        let mut read = learnings_to_update(&format!("{}/{file}", shared.repo), text);
+        if missing && !*hub_checked {
+            match client.check_external_ref(&shared.repo, &shared.r#ref).await {
+                Ok(()) => *hub_checked = true,
+                Err(e) => {
+                    read = Err(format!("could not read {}@{}: {e}", shared.repo, shared.r#ref));
+                }
+            }
         }
-        match learnings_to_update(&format!("{}/{file}", shared.repo), text) {
-            Ok(doc) => {
+        match (read, tolerated.as_deref_mut()) {
+            (Ok(doc), _) => {
                 docs.insert(key, doc);
             }
-            Err(reason) => match tolerated.as_deref_mut() {
-                Some(list) => list.push(reason),
-                None => return Err(reason),
-            },
+            (Err(reason), Some(list)) if list.contains(&reason) => {}
+            (Err(reason), Some(list)) => list.push(reason),
+            (Err(reason), None) => return Err(reason),
         }
     }
     Ok(())
@@ -4383,7 +4380,7 @@ pub async fn run_learn(
         let keys = shared_learning_keys(&active_stacks);
         // A run that cannot share reads the hub only to know its rules, so a failure is a warning.
         let mut warnings = (!may_share).then(Vec::new);
-        let read = load_shared_to_update(
+        load_shared_to_update(
             client,
             sr,
             keys,
@@ -4391,13 +4388,7 @@ pub async fn run_learn(
             &mut hub_checked,
             warnings.as_mut(),
         )
-        .await;
-        if let Err(reason) = read {
-            match warnings.as_mut() {
-                Some(list) => list.push(reason),
-                None => return Err(reason),
-            }
-        }
+        .await?;
         for reason in warnings.into_iter().flatten() {
             log(format!("learn: warning: {reason}"));
         }
@@ -4424,11 +4415,7 @@ pub async fn run_learn(
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
-        for doc in current_shared.values() {
-            if let Some(arr) = doc.get("learnings").and_then(Value::as_array) {
-                existing_learnings.extend(arr.iter().cloned());
-            }
-        }
+        existing_learnings.extend(effective_hub_rules(&current_shared, &active_stacks));
         match ModelClient::from_env(&prov_env, cfg_provider).await {
             Ok(active_model) => {
                 if comment_count > 0 {

@@ -520,6 +520,8 @@ async fn learning_writes_nothing_when_its_inputs_cannot_be_read() {
         (HUB_GO, 200, "{ \"learnings\": [{ \"id\": \"no-rule\" }] }"),
         (LOCAL_STORE, 200, "{ \"rules\": [{ \"id\": \"kept\" }] }"),
         (HUB_GLOBAL, 200, "{ \"learnings\": [], \"glossary\": [] }"),
+        (LOCAL_STORE, 200, "{ \"lastHarvestAt\": \"2026-12-01T00:00:00Z\", \"learning\": [{ \"id\": \"kept\" }] }"),
+        (HUB_GLOBAL, 200, "{ \"suppressions\": [], \"rules\": [{ \"id\": \"kept\" }] }"),
         ("/repos/o/r/pulls/comments", 500, "{}"),
     ] {
         let srv = learning_repo().await;
@@ -650,6 +652,7 @@ async fn rules_that_name_private_things_in_other_ways_stay_in_the_repository() {
         // A generated id is only a hash, whatever a ticket-shaped private pattern sees in it.
         candidate("learned-3a2d000000", "Never use left accent bars.", ""),
         candidate("list-guard", "Why retry? Check the list once.", r"items?\.length"),
+        candidate("secret-billing-tests", "Never write a hollow test.", ""),
     ];
     let reply = json!({ "candidates": kept.iter().chain(&shared).collect::<Vec<_>>() });
     let private = json!(["zebra-client", r"zebra\.internal", r"\byak\b", r"\b[A-Z]{2,}-\d+"]);
@@ -657,11 +660,20 @@ async fn rules_that_name_private_things_in_other_ways_stay_in_the_repository() {
     let (_, all) = learn_in_private_repo(&reply, private.clone(), None).await;
     let hub: Value = serde_json::from_str(&stored(&all, HUB_GLOBAL).expect("hub written")).unwrap();
     let ids: Vec<&str> = hub["learnings"].as_array().unwrap().iter().filter_map(|l| l["id"].as_str()).collect();
-    assert_eq!(ids, ["observer-cleanup", "learned-3a2d000000", "list-guard"], "{hub}");
+    let hashed = centinela_core::learnings::learning_id("secret-billing-tests");
+    assert_eq!(ids, ["observer-cleanup", "learned-3a2d000000", "list-guard", hashed.as_str()], "{hub}");
+    for request in all.iter().filter(|r| r.url.path().starts_with("/repos/o/hub/")) {
+        let sent = format!("{} {}", request.url, String::from_utf8_lossy(&request.body));
+        assert!(!sent.to_lowercase().contains("billing"), "{sent}");
+    }
+    assert!(!hub.to_string().to_lowercase().contains("billing"), "{hub}");
     let local = stored(&all, PRIVATE_STORE).expect("local store written");
     for rule in &kept {
         assert!(local.contains(rule["id"].as_str().unwrap()), "{rule} is not in {local}");
     }
+
+    let (_, repeat) = learn_in_private_repo(&reply, private.clone(), Some(&hub)).await;
+    assert!(stored(&repeat, HUB_GLOBAL).is_none(), "the hub already has every shared rule");
 
     // Rules the hub already holds are not copied into the repository once they must stay local.
     let (_, again) = learn_in_private_repo(&reply, private, Some(&json!({ "learnings": kept }))).await;
@@ -682,6 +694,25 @@ async fn a_private_pattern_that_does_not_compile_keeps_every_rule_local() {
     assert!(stored(&all, HUB_GLOBAL).is_none(), "{log}");
     let local = stored(&all, PRIVATE_STORE).expect("local store written");
     assert!(local.contains("zebra-teardown"), "{local}");
+}
+
+#[tokio::test]
+async fn the_model_is_told_only_the_hub_rules_reviews_apply() {
+    let mut held = json!([
+        candidate("live-rule", "Close every client.", ""),
+        candidate("retired-rule", "Set a client timeout.", ""),
+        candidate("swift-rule", "Mark views as main actor.", ""),
+    ]);
+    held[1]["status"] = json!("retired");
+    held[2]["scope"] = json!("stack");
+    held[2]["stacks"] = json!(["swift"]);
+    let reply = json!({ "candidates": [] });
+    let hub = json!({ "learnings": held });
+    let (log, all) = learn_in_private_repo(&reply, json!([]), Some(&hub)).await;
+    let asked = all.iter().find(|r| r.url.path() == "/chat/completions").expect("model asked");
+    let prompt = String::from_utf8_lossy(&asked.body);
+    assert!(prompt.contains("live-rule"), "{log}");
+    assert!(!prompt.contains("retired-rule") && !prompt.contains("swift-rule"), "{prompt}");
 }
 
 /// `learning_repo` where the run cannot share: private with `public-only`, or `shareScope: off`.
@@ -738,17 +769,24 @@ async fn a_run_that_cannot_share_still_knows_the_hub_rules() {
         "id": centinela_core::learnings::learning_id(&format!("worker.go:{body}")),
         "scope": "global", "severity": "maintainer", "rule": body, "paths": ["worker.go"]
     }] });
-    let srv = unshareable_repo(true, "public-only", json!({})).await;
-    Mock::given(method("GET"))
-        .and(path(HUB_GLOBAL))
-        .respond_with(ResponseTemplate::new(200).set_body_json(held))
-        .with_priority(1)
-        .mount(&srv)
-        .await;
-    let out = action(&srv, &["--learn"], &[]);
-    assert!(out.status.success(), "{}", text(&out));
-    assert!(text(&out).contains("learn: skipped 1 rule(s)"), "{}", text(&out));
-    assert!(writes(&srv).await.is_empty(), "{}", text(&out));
+    // In the second case `global.json` is missing and the hub check fails; other files still count.
+    for (file, root_status) in
+        [(HUB_GLOBAL, 200), ("/repos/o/hub/contents/learnings/stacks/typescript.json", 500)]
+    {
+        let srv = unshareable_repo(true, "public-only", json!({})).await;
+        for (at, status, body) in [(file, 200, &held), (HUB_ROOT, root_status, &json!([]))] {
+            Mock::given(method("GET"))
+                .and(path(at))
+                .respond_with(ResponseTemplate::new(status).set_body_json(body))
+                .with_priority(1)
+                .mount(&srv)
+                .await;
+        }
+        let out = action(&srv, &["--learn"], &[]);
+        assert!(out.status.success(), "{}", text(&out));
+        assert!(text(&out).contains("learn: skipped 1 rule(s)"), "{}", text(&out));
+        assert!(writes(&srv).await.is_empty(), "{}", text(&out));
+    }
 }
 
 #[tokio::test]

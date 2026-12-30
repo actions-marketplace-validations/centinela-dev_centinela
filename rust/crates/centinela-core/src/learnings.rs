@@ -361,6 +361,24 @@ pub fn merge_learning_layers(layers: &[Value], active_stacks: &[String]) -> Valu
     })
 }
 
+/// Shared documents a repository reads, relative to the shared directory, in layer order.
+pub fn shared_learning_keys(stacks: &[String]) -> Vec<String> {
+    let mut keys = vec!["global.json".to_owned()];
+    keys.extend(stacks.iter().map(|id| format!("stacks/{id}.json")));
+    keys
+}
+
+/// The hub rules a review of this repository applies, out of the shared documents in `docs`.
+pub fn effective_hub_rules(docs: &Map<String, Value>, stacks: &[String]) -> Vec<Value> {
+    let layers: Vec<Value> = shared_learning_keys(stacks)
+        .iter()
+        .filter_map(|key| docs.get(key))
+        .map(|doc| parse_learnings_doc(Some(doc)))
+        .collect();
+    let merged = merge_learning_layers(&layers, stacks);
+    merged["learnings"].as_array().cloned().unwrap_or_default()
+}
+
 /// Path-scoped retrieval selecting learnings relevant to the touched files.
 pub fn select_learnings_for_files(
     learnings: &[Value],
@@ -883,25 +901,19 @@ fn still_names_repo(candidate: &Value, private_patterns: &[String], repo_name: &
         .any(|value| prose_names_repo(value, repo_name))
 }
 
-/// Whether a hub rule with the same id makes a local copy redundant. A local rule overrides the
-/// hub, so it is dropped only when nothing would change; one held for privacy needs the same text.
-fn hub_already_gives(held: &Value, spellings: &[&Value], private: bool, stacks: &[String]) -> bool {
-    let same = |key: &str, rule: &Value| match (held[key].as_str(), rule[key].as_str()) {
-        (Some(held), Some(new)) => held.trim() == new.trim(),
-        _ => held[key] == rule[key],
+/// Whether two rules say the same. One held for privacy needs only the same text, because its hub
+/// copy may have lost the rest when it was redacted.
+fn same_rule(held: &Value, new: &Value, text_only: bool) -> bool {
+    let same = |key: &str| {
+        let text = |rule: &Value| rule[key].as_str().unwrap_or("").trim().to_owned();
+        text(held) == text(new)
     };
-    if private {
-        return spellings.iter().any(|rule| same("rule", rule));
-    }
-    let listed = held["stacks"].as_array().into_iter().flatten().filter_map(Value::as_str);
-    let applies = held["scope"] != "stack"
-        || held["stacks"].as_array().is_none_or(Vec::is_empty)
-        || listed.into_iter().any(|name| stacks.iter().any(|active| active == name));
-    held["status"] == "active"
-        && applies
-        && spellings
-            .iter()
-            .any(|rule| ["rule", "pattern", "paths", "severity"].iter().all(|key| same(key, rule)))
+    let paths = |rule: &Value| -> HashSet<String> {
+        let list = rule["paths"].as_array().into_iter().flatten();
+        list.filter_map(Value::as_str).map(str::to_owned).collect()
+    };
+    same("rule")
+        && (text_only || (same("pattern") && same("severity") && paths(held) == paths(new)))
 }
 
 /// Trims what JS `trim()` trims, so both engines cut the same text.
@@ -1817,21 +1829,8 @@ pub fn plan_learning_updates(input: &Value) -> Value {
     let current_shared_map = obj
         .and_then(|o| o.get("currentShared"))
         .and_then(Value::as_object);
-    let mut existing_all: Vec<Value> = next_local
-        .get("learnings")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let mut hub_rules: Vec<Value> = Vec::new();
-    if let Some(csm) = current_shared_map {
-        for doc_val in csm.values() {
-            let parsed = parse_learnings_doc(Some(doc_val));
-            if let Some(arr) = parsed.get("learnings").and_then(Value::as_array) {
-                hub_rules.extend(arr.iter().cloned());
-            }
-        }
-    }
-    existing_all.extend(hub_rules.iter().cloned());
+    let hub_rules =
+        current_shared_map.map(|docs| effective_hub_rules(docs, &stacks)).unwrap_or_default();
 
     let harvested_regs: Vec<Value> = signals
         .and_then(|s| s.get("regressions"))
@@ -1852,7 +1851,8 @@ pub fn plan_learning_updates(input: &Value) -> Value {
     let validated_regs = validate_regression_candidates(
         obj.and_then(|o| o.get("regressionCandidates")),
         &harvested_regs,
-        &existing_all,
+        // Hub rules are compared by content below: the same id alone may be a local override.
+        next_local["learnings"].as_array().map_or(&[], Vec::as_slice),
         &existing_ast,
         &existing_pi,
         repo_short,
@@ -1963,7 +1963,7 @@ pub fn plan_learning_updates(input: &Value) -> Value {
             shared_source_label(repo, is_private && routed.scope != "repo"),
             json!({ "shown": 0, "accepted": 1, "dismissed": 0 }),
         );
-        let entry = json!({
+        let mut entry = json!({
             "id": id,
             "scope": routed.scope,
             "stacks": routed.stacks,
@@ -1977,24 +1977,31 @@ pub fn plan_learning_updates(input: &Value) -> Value {
             "status": "active",
         });
 
+        let private = names_private
+            || holds_private_terms(&raw, &private_patterns, is_private.then_some(repo_short));
+        // The hub stores what left its source redacted.
+        let mut redacted =
+            sanitize_shared_candidate(&entry, is_private, &private_patterns, Some(repo_short));
+        let held: Vec<&Value> = hub_rules
+            .iter()
+            .filter(|rule| rule["id"] == json!(id) || rule["id"] == json!(shared_id))
+            .collect();
+        if held.iter().any(|rule| {
+            same_rule(rule, &entry, private) || same_rule(rule, &redacted, private)
+        }) {
+            skipped_known += 1;
+            continue;
+        }
+
         if routed.scope == "repo" {
-            let private_repo = is_private.then_some(repo_short);
-            let private =
-                names_private || holds_private_terms(&raw, &private_patterns, private_repo);
-            // The hub stores what left its source redacted.
-            let redacted =
-                sanitize_shared_candidate(&entry, is_private, &private_patterns, Some(repo_short));
-            let known = hub_rules
-                .iter()
-                .filter(|held| held["id"] == json!(id) || held["id"] == json!(shared_id))
-                .any(|held| hub_already_gives(held, &[&entry, &redacted], private, &stacks));
-            if known {
-                skipped_known += 1;
+            if local_ids.contains(&id) || local_ids.contains(&shared_id) {
                 continue;
             }
-            if !local_ids.insert(id.clone()) {
-                continue;
+            // Layers merge by id, so an override must carry the one the hub uses.
+            if let Some(rule) = held.first() {
+                entry["id"] = rule["id"].clone();
             }
+            local_ids.extend(entry["id"].as_str().map(str::to_owned));
             if let Some(arr) = next_local.get_mut("learnings").and_then(Value::as_array_mut) {
                 arr.push(entry.clone());
             }
@@ -2026,14 +2033,12 @@ pub fn plan_learning_updates(input: &Value) -> Value {
             if dup {
                 continue;
             }
-            let mut clean =
-                sanitize_shared_candidate(&entry, is_private, &private_patterns, Some(repo_short));
-            clean["id"] = json!(shared_id);
+            redacted["id"] = json!(shared_id);
             if let Some(arr) = doc.get_mut("learnings").and_then(Value::as_array_mut) {
-                arr.push(clean.clone());
+                arr.push(redacted.clone());
             }
             shared_updates.insert(target_key.clone(), doc);
-            added_shared.push(json!({ "targetKey": target_key, "entry": clean }));
+            added_shared.push(json!({ "targetKey": target_key, "entry": redacted }));
         }
         if let Some(r) = reason {
             dropped_patterns.push(json!({ "id": id, "reason": r }));
@@ -2620,6 +2625,133 @@ mod tests {
         // Held for privacy, the same rule in the hub is enough, whatever else changed there.
         assert_eq!(added(hub_rule(("paths", json!([]))), &["timeout"]), 0);
         assert_eq!(added(hub_rule(("rule", json!("Other."))), &["timeout"]), 1);
+    }
+
+    /// Plans one repository-bound candidate against a hub and returns the plan.
+    fn plan_beside_hub(hub: Value, stacks: &[&str], private: &[&str]) -> Value {
+        plan_learning_updates(&json!({
+            "repo": "acme/app-one",
+            "stacks": stacks,
+            "currentShared": hub,
+            "candidates": [{
+                "id": "client-timeout", "rule": TENANT_RULE, "severity": "maintainer",
+                "paths": ["src/**", "lib/**"]
+            }],
+            "config": { "learnings": { "privatePatterns": private } },
+        }))
+    }
+
+    const TENANT_RULE: &str = "Set a timeout on every tenantId query.";
+
+    fn tenant_rule(change: Value) -> Value {
+        let mut held = json!({
+            "id": "client-timeout", "scope": "global", "severity": "maintainer",
+            "rule": TENANT_RULE, "paths": ["src/**", "lib/**"]
+        });
+        held.as_object_mut().unwrap().extend(change.as_object().unwrap().clone());
+        held
+    }
+
+    fn local_ids(plan: &Value) -> Vec<&str> {
+        plan["addedLocal"].as_array().unwrap().iter().filter_map(|l| l["id"].as_str()).collect()
+    }
+
+    #[test]
+    fn a_private_rule_stays_local_when_reviews_do_not_apply_the_hub_copy() {
+        for change in [
+            json!({ "status": "retired" }),
+            json!({ "status": "candidate" }),
+            json!({ "scope": "stack", "stacks": ["swift"] }),
+        ] {
+            let hub = json!({ "global.json": { "learnings": [tenant_rule(change.clone())] } });
+            let plan = plan_beside_hub(hub, &["go"], &["timeout"]);
+            assert_eq!(local_ids(&plan), ["client-timeout"], "{change}");
+        }
+    }
+
+    #[test]
+    fn a_regression_rule_is_dropped_only_when_the_hub_already_gives_it() {
+        let learn = |held: Value, file: &str, scope: &str| {
+            plan_learning_updates(&json!({
+                "repo": "acme/app-one",
+                "stacks": ["go"],
+                "currentShared": { file: { "learnings": [held] } },
+                "regressionCandidates": { "learnings": [{
+                    "id": "bound-cache-size", "rule": "Bound every cache.", "scope": "global"
+                }] },
+                "config": { "learnings": { "shareScope": scope } },
+            }))
+        };
+        let same = json!({ "id": "bound-cache-size", "rule": "Bound every cache." });
+        let mut retired = same.clone();
+        retired["status"] = json!("retired");
+        let mut reworded = same.clone();
+        reworded["rule"] = json!("Limit caches to one entry.");
+        for held in [retired, reworded] {
+            let plan = learn(held.clone(), "global.json", "off");
+            assert_eq!(local_ids(&plan), ["bound-cache-size"], "{held}");
+        }
+        for scope in ["off", "all"] {
+            let plan = learn(same.clone(), "stacks/go.json", scope);
+            assert!(local_ids(&plan).is_empty(), "{scope}: {plan}");
+            assert_eq!(plan["sharedUpdates"], json!({}), "{scope}");
+            assert_eq!(plan["skippedKnown"], 1, "{scope}");
+        }
+    }
+
+    #[test]
+    fn a_local_rule_is_compared_with_the_hub_layer_that_wins() {
+        let hub = json!({
+            "global.json": { "learnings": [tenant_rule(json!({}))] },
+            "stacks/go.json": { "learnings": [tenant_rule(json!({ "severity": "suggestion" }))] },
+        });
+        assert_eq!(local_ids(&plan_beside_hub(hub.clone(), &["go"], &[])), ["client-timeout"]);
+        assert!(local_ids(&plan_beside_hub(hub, &["swift"], &[])).is_empty());
+    }
+
+    #[test]
+    fn a_hub_file_of_an_inactive_stack_gives_nothing() {
+        let held = tenant_rule(json!({ "scope": "stack", "stacks": ["react", "typescript"] }));
+        let hub = |file: &str| json!({ file: { "learnings": [held] } });
+        let plan = plan_beside_hub(hub("stacks/react.json"), &["typescript"], &[]);
+        assert_eq!(local_ids(&plan), ["client-timeout"]);
+        let plan = plan_beside_hub(hub("stacks/typescript.json"), &["typescript"], &[]);
+        assert!(local_ids(&plan).is_empty());
+    }
+
+    #[test]
+    fn a_local_override_replaces_a_hub_rule_stored_under_a_hashed_id() {
+        let id = "secret-billing-timeout";
+        let hub = json!({ "version": 1, "learnings": [{
+            "id": learning_id(id), "scope": "global", "status": "active", "rule": "Use a 5s timeout."
+        }] });
+        let learn = |local: &Value, hub: &Value| {
+            plan_learning_updates(&json!({
+                "repo": "acme/secret-billing",
+                "isPrivate": true,
+                "currentLocal": local,
+                "currentShared": { "global.json": hub },
+                "candidates": [{ "id": id, "rule": "Use a 10s timeout in SecretBillingTable." }],
+                "config": { "learnings": { "shareScope": "all" } },
+            }))
+        };
+        let plan = learn(&json!({}), &hub);
+        let applied = merge_learning_layers(&[hub.clone(), plan["nextLocal"].clone()], &[]);
+        let rules: Vec<&Value> =
+            applied["learnings"].as_array().unwrap().iter().map(|l| &l["rule"]).collect();
+        assert_eq!(rules, ["Use a 10s timeout in SecretBillingTable."]);
+        // The stored override is found again, even in a run that could not read the hub.
+        for hub in [&hub, &json!({})] {
+            assert!(local_ids(&learn(&plan["nextLocal"], hub)).is_empty());
+        }
+    }
+
+    #[test]
+    fn an_equivalent_hub_rule_is_not_copied() {
+        for change in [json!({ "pattern": "" }), json!({ "paths": ["lib/**", "src/**", "lib/**"] })] {
+            let hub = json!({ "global.json": { "learnings": [tenant_rule(change.clone())] } });
+            assert!(local_ids(&plan_beside_hub(hub, &[], &[])).is_empty(), "{change}");
+        }
     }
 
     #[test]
