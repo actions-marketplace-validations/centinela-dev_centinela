@@ -379,6 +379,49 @@ pub fn effective_hub_rules(docs: &Map<String, Value>, stacks: &[String]) -> Vec<
     merged["learnings"].as_array().cloned().unwrap_or_default()
 }
 
+/// Retired hub rules applicable to this repository that are not active in another layer.
+pub fn retired_hub_rules(docs: &Map<String, Value>, stacks: &[String]) -> Vec<Value> {
+    let stack_set: HashSet<&str> = stacks.iter().map(String::as_str).collect();
+    let active_ids: HashSet<String> = effective_hub_rules(docs, stacks)
+        .into_iter()
+        .filter_map(|entry| entry.get("id").and_then(Value::as_str).map(str::to_owned))
+        .collect();
+    let mut order: Vec<String> = Vec::new();
+    let mut by_id: HashMap<String, Value> = HashMap::new();
+    for key in shared_learning_keys(stacks) {
+        let Some(raw_doc) = docs.get(&key) else {
+            continue;
+        };
+        let doc = parse_learnings_doc(Some(raw_doc));
+        let Some(arr) = doc.get("learnings").and_then(Value::as_array) else {
+            continue;
+        };
+        for entry in arr {
+            if entry.get("status").and_then(Value::as_str) != Some("retired") {
+                continue;
+            }
+            if entry.get("scope").and_then(Value::as_str) == Some("stack")
+                && let Some(st) = entry.get("stacks").and_then(Value::as_array)
+                && !st.is_empty()
+                && !st
+                    .iter()
+                    .any(|s| s.as_str().is_some_and(|n| stack_set.contains(n)))
+            {
+                continue;
+            }
+            if let Some(id) = entry.get("id").and_then(Value::as_str)
+                && !active_ids.contains(id)
+            {
+                if !by_id.contains_key(id) {
+                    order.push(id.to_owned());
+                }
+                by_id.insert(id.to_owned(), entry.clone());
+            }
+        }
+    }
+    order.into_iter().filter_map(|id| by_id.remove(&id)).collect()
+}
+
 /// Path-scoped retrieval selecting learnings relevant to the touched files.
 pub fn select_learnings_for_files(
     learnings: &[Value],
@@ -899,6 +942,13 @@ fn still_names_repo(candidate: &Value, private_patterns: &[String], repo_name: &
         .chain(paths)
         .filter_map(Value::as_str)
         .any(|value| prose_names_repo(value, repo_name))
+}
+
+fn normalize_rule_text(text: &str) -> String {
+    text.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
 }
 
 /// Whether two rules say the same. One held for privacy needs only the same text, because its hub
@@ -1831,6 +1881,28 @@ pub fn plan_learning_updates(input: &Value) -> Value {
         .and_then(Value::as_object);
     let hub_rules =
         current_shared_map.map(|docs| effective_hub_rules(docs, &stacks)).unwrap_or_default();
+    let mut hub_all_ids: HashSet<String> = HashSet::new();
+    let mut hub_all_texts: HashSet<String> = HashSet::new();
+    if let Some(docs) = current_shared_map {
+        for raw_doc in docs.values() {
+            let doc = parse_learnings_doc(Some(raw_doc));
+            if let Some(arr) = doc.get("learnings").and_then(Value::as_array) {
+                for entry in arr {
+                    if let Some(stored_id) = entry.get("id").and_then(Value::as_str)
+                        && !stored_id.is_empty()
+                    {
+                        hub_all_ids.insert(stored_id.to_owned());
+                    }
+                    if let Some(stored_rule) = entry.get("rule").and_then(Value::as_str) {
+                        let norm = normalize_rule_text(stored_rule);
+                        if !norm.is_empty() {
+                            hub_all_texts.insert(norm);
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     let harvested_regs: Vec<Value> = signals
         .and_then(|s| s.get("regressions"))
@@ -2015,25 +2087,35 @@ pub fn plan_learning_updates(input: &Value) -> Value {
                     routed.stacks.first().map(String::as_str).unwrap_or("undefined")
                 )
             };
+            let norm_raw = normalize_rule_text(rule_str);
+            let norm_redacted = normalize_rule_text(
+                redacted.get("rule").and_then(Value::as_str).unwrap_or(""),
+            );
+            // Check every loaded hub file (retired included) so a stack write never overrides an
+            // existing global/cross-file id or resurrects a retired rule under a new id.
+            let hub_conflict = hub_all_ids.contains(&id)
+                || hub_all_ids.contains(&shared_id)
+                || (!norm_raw.is_empty() && hub_all_texts.contains(&norm_raw))
+                || (!norm_redacted.is_empty() && hub_all_texts.contains(&norm_redacted));
+            if hub_conflict {
+                skipped_known += 1;
+                continue;
+            }
             let mut doc = shared_updates
                 .get(&target_key)
                 .cloned()
                 .unwrap_or_else(|| {
                     parse_learnings_doc(current_shared_map.and_then(|m| m.get(&target_key)))
                 });
-            // Rules stored before ids were redacted still have the original one.
-            let dup = doc
-                .get("learnings")
-                .and_then(Value::as_array)
-                .is_some_and(|arr| {
-                    arr.iter()
-                        .filter_map(|l| l.get("id").and_then(Value::as_str))
-                        .any(|stored| stored == id || stored == shared_id)
-                });
-            if dup {
-                continue;
-            }
             redacted["id"] = json!(shared_id);
+            hub_all_ids.insert(id.clone());
+            hub_all_ids.insert(shared_id.clone());
+            if !norm_raw.is_empty() {
+                hub_all_texts.insert(norm_raw);
+            }
+            if !norm_redacted.is_empty() {
+                hub_all_texts.insert(norm_redacted);
+            }
             if let Some(arr) = doc.get_mut("learnings").and_then(Value::as_array_mut) {
                 arr.push(redacted.clone());
             }
@@ -2752,6 +2834,114 @@ mod tests {
             let hub = json!({ "global.json": { "learnings": [tenant_rule(change.clone())] } });
             assert!(local_ids(&plan_beside_hub(hub, &[], &[])).is_empty(), "{change}");
         }
+    }
+
+    #[test]
+    fn shared_writes_never_collide_across_hub_files_or_resurrect_retired_rules() {
+        let hub = json!({
+            "global.json": {
+                "learnings": [
+                    {
+                        "id": "shared-timeout",
+                        "scope": "global",
+                        "status": "active",
+                        "rule": "Set an explicit timeout on outbound calls."
+                    },
+                    {
+                        "id": "retired-noisy",
+                        "scope": "global",
+                        "status": "retired",
+                        "rule": "Avoid   deep nesting in Go handlers."
+                    }
+                ]
+            },
+            "stacks/go.json": {
+                "learnings": [
+                    {
+                        "id": "retired-go-only",
+                        "scope": "stack",
+                        "stacks": ["go"],
+                        "status": "retired",
+                        "rule": "Never use http.DefaultClient in goroutines."
+                    }
+                ]
+            }
+        });
+        let plan = plan_learning_updates(&json!({
+            "repo": "acme/open-service",
+            "stacks": ["go"],
+            "currentShared": hub,
+            "candidates": [
+                {
+                    "id": "shared-timeout",
+                    "scope": "stack",
+                    "stacks": ["go"],
+                    "rule": "Use context.Context timeouts in Go calls."
+                },
+                {
+                    "id": "retired-noisy",
+                    "scope": "stack",
+                    "stacks": ["go"],
+                    "rule": "Use defer to close Go channels."
+                },
+                {
+                    "id": "brand-new-id",
+                    "scope": "stack",
+                    "stacks": ["go"],
+                    "rule": "avoid deep nesting in go handlers."
+                },
+                {
+                    "id": "renamed-go-rule",
+                    "scope": "stack",
+                    "stacks": ["go"],
+                    "rule": "Never use http.DefaultClient in goroutines."
+                },
+                {
+                    "id": "fresh-go-rule",
+                    "scope": "stack",
+                    "stacks": ["go"],
+                    "rule": "Always pass context.Context to Go database queries."
+                }
+            ],
+            "config": { "learnings": { "shareScope": "all" } },
+        }));
+        let shared_ids: Vec<&str> = plan["addedShared"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|item| item.pointer("/entry/id").and_then(Value::as_str))
+            .collect();
+        assert_eq!(shared_ids, ["fresh-go-rule"], "{plan}");
+        assert_eq!(plan["skippedKnown"], 4, "{plan}");
+        assert!(plan["addedLocal"].as_array().unwrap().is_empty(), "{plan}");
+    }
+
+    #[test]
+    fn retired_hub_rules_returns_only_unoverridden_retired_entries_for_active_stacks() {
+        let mut docs = Map::new();
+        docs.insert(
+            "global.json".into(),
+            json!({
+                "learnings": [
+                    { "id": "retired-global", "scope": "global", "status": "retired", "rule": "Old global." },
+                    { "id": "revived-in-stack", "scope": "global", "status": "retired", "rule": "Revived." },
+                    { "id": "live-global", "scope": "global", "status": "active", "rule": "Live." }
+                ]
+            }),
+        );
+        docs.insert(
+            "stacks/go.json".into(),
+            json!({
+                "learnings": [
+                    { "id": "revived-in-stack", "scope": "stack", "stacks": ["go"], "status": "active", "rule": "Live in Go." },
+                    { "id": "retired-go", "scope": "stack", "stacks": ["go"], "status": "retired", "rule": "Old Go." },
+                    { "id": "retired-swift-in-go-file", "scope": "stack", "stacks": ["swift"], "status": "retired", "rule": "Old Swift." }
+                ]
+            }),
+        );
+        let retired = retired_hub_rules(&docs, &["go".into()]);
+        let ids: Vec<&str> = retired.iter().filter_map(|r| r["id"].as_str()).collect();
+        assert_eq!(ids, ["retired-global", "retired-go"]);
     }
 
     #[test]

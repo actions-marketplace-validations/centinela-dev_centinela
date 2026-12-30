@@ -57,8 +57,8 @@ use centinela_core::language::detect_language;
 use centinela_core::learnings::{
     apply_suppressions, can_share, effective_hub_rules, learning_stacks_for, merge_learning_layers,
     parse_learnings_doc, plan_learning_updates, render_learn_command_reply,
-    render_learning_pr_body, select_learnings_for_files, shared_learning_keys, shared_source_label,
-    unreadable_private_patterns,
+    render_learning_pr_body, retired_hub_rules, select_learnings_for_files, shared_learning_keys,
+    shared_source_label, unreadable_private_patterns,
 };
 use centinela_core::lifecycle::{
     DAY_MS, last_activity, lifecycle_action, lifecycle_comment, reminder_at,
@@ -4416,6 +4416,21 @@ pub async fn run_learn(
             .cloned()
             .unwrap_or_default();
         existing_learnings.extend(effective_hub_rules(&current_shared, &active_stacks));
+        if may_share {
+            let seen: HashSet<String> = existing_learnings
+                .iter()
+                .filter_map(|l| l.get("id").and_then(Value::as_str).map(str::to_owned))
+                .collect();
+            for rule in retired_hub_rules(&current_shared, &active_stacks) {
+                if rule
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| !seen.contains(id))
+                {
+                    existing_learnings.push(rule);
+                }
+            }
+        }
         match ModelClient::from_env(&prov_env, cfg_provider).await {
             Ok(active_model) => {
                 if comment_count > 0 {

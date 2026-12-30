@@ -697,7 +697,7 @@ async fn a_private_pattern_that_does_not_compile_keeps_every_rule_local() {
 }
 
 #[tokio::test]
-async fn the_model_is_told_only_the_hub_rules_reviews_apply() {
+async fn the_model_sees_retired_hub_rules_only_when_the_run_can_share() {
     let mut held = json!([
         candidate("live-rule", "Close every client.", ""),
         candidate("retired-rule", "Set a client timeout.", ""),
@@ -708,11 +708,77 @@ async fn the_model_is_told_only_the_hub_rules_reviews_apply() {
     held[2]["stacks"] = json!(["swift"]);
     let reply = json!({ "candidates": [] });
     let hub = json!({ "learnings": held });
+
+    // A run that can share sees retired hub rules marked as retired so it does not re-propose them.
     let (log, all) = learn_in_private_repo(&reply, json!([]), Some(&hub)).await;
     let asked = all.iter().find(|r| r.url.path() == "/chat/completions").expect("model asked");
     let prompt = String::from_utf8_lossy(&asked.body);
-    assert!(prompt.contains("live-rule"), "{log}");
+    assert!(prompt.contains("[global] live-rule"), "{log}");
+    assert!(prompt.contains("[global, retired] retired-rule"), "{prompt}");
+    assert!(!prompt.contains("swift-rule"), "{prompt}");
+
+    // A run that cannot share sees only active applicable hub rules so retired ones stay learnable locally.
+    let srv = unshareable_repo(true, "public-only", json!({})).await;
+    Mock::given(method("GET"))
+        .and(path(HUB_GLOBAL))
+        .respond_with(ResponseTemplate::new(200).set_body_json(&hub))
+        .with_priority(1)
+        .mount(&srv)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "choices": [{ "message": { "content": reply.to_string() }, "finish_reason": "stop" }],
+            "usage": { "prompt_tokens": 50, "completion_tokens": 10 }
+        })))
+        .mount(&srv)
+        .await;
+    let uri = srv.uri();
+    let out = action(&srv, &["--learn"], &[("OPENAI_API_KEY", "k"), ("OPENAI_BASE_URL", &uri)]);
+    assert!(out.status.success(), "{}", text(&out));
+    let reqs = srv.received_requests().await.unwrap();
+    let asked = reqs.iter().find(|r| r.url.path() == "/chat/completions").expect("model asked");
+    let prompt = String::from_utf8_lossy(&asked.body);
+    assert!(prompt.contains("[global] live-rule"), "{prompt}");
     assert!(!prompt.contains("retired-rule") && !prompt.contains("swift-rule"), "{prompt}");
+}
+
+#[tokio::test]
+async fn hub_writes_block_cross_file_id_overrides_and_renamed_retired_rules() {
+    let hub = json!({
+        "learnings": [
+            {
+                "id": "existing-global",
+                "scope": "global",
+                "status": "active",
+                "rule": "Keep pull requests focused."
+            },
+            {
+                "id": "retired-global",
+                "scope": "global",
+                "status": "retired",
+                "rule": "Always pass AbortSignal.timeout on outbound fetch calls."
+            }
+        ]
+    });
+    let mut stack_override = candidate("existing-global", "Use TypeScript strict mode.", "");
+    stack_override["scope"] = json!("stack");
+    stack_override["stacks"] = json!(["typescript"]);
+    let mut renamed_retired = candidate(
+        "new-timeout-id",
+        "always pass AbortSignal.timeout on outbound fetch calls.",
+        "",
+    );
+    renamed_retired["scope"] = json!("stack");
+    renamed_retired["stacks"] = json!(["javascript"]);
+    let reply = json!({ "candidates": [stack_override, renamed_retired] });
+
+    let (log, all) = learn_in_private_repo(&reply, json!([]), Some(&hub)).await;
+    assert!(log.contains("learn: skipped 2 rule(s) the hub already holds"), "{log}");
+    assert!(
+        !all.iter().any(|r| r.method.as_str() != "GET" && r.url.path().starts_with("/repos/o/hub/")),
+        "expected no hub writes: {log}"
+    );
 }
 
 /// `learning_repo` where the run cannot share: private with `public-only`, or `shareScope: off`.
