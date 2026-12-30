@@ -667,6 +667,33 @@ fn distill_model_name(model: &ModelClient, config: &Value) -> String {
     resolve_model_for_provider(requested, Some(model.provider()), Some("fast"))
 }
 
+/// Lists the rules already learned. Those with a `hubStatus` were turned off in the shared hub.
+fn existing_learnings_section(existing: &[Value]) -> Option<String> {
+    let line = |l: &Value| {
+        let field = |key: &str| l.get(key).and_then(Value::as_str).unwrap_or("");
+        let (scope, id) = (field("scope"), field("id"));
+        let rule = sanitize_xml_text(field("rule"), 240);
+        match field("hubStatus") {
+            "" => format!("- [{scope}] {id}: {rule}"),
+            // Without its id: the rule must not come back under any.
+            off => format!("- [{scope}, {off}] {rule}"),
+        }
+    };
+    let (off, live): (Vec<&Value>, Vec<&Value>) =
+        existing.iter().partition(|l| l.get("hubStatus").is_some());
+    let lines: Vec<String> =
+        live.into_iter().take(60).chain(off.iter().copied().take(60)).map(line).collect();
+    if lines.is_empty() {
+        return None;
+    }
+    let mut section =
+        format!("<existing_learnings>\n{}\n</existing_learnings>", lines.join("\n"));
+    if !off.is_empty() {
+        section.push_str("\nRules marked \"retired\" or \"suppressed\" were turned off in the shared hub. Do not propose them again with scope \"global\" or \"stack\", even reworded or under a new id.");
+    }
+    Some(section)
+}
+
 /// Distills raw maintainer review comments into clean, deduplicated rules via the fast model.
 pub async fn distill_signals_with_ai(
     model: &ModelClient,
@@ -698,17 +725,6 @@ pub async fn distill_signals_with_ai(
         })
         .collect::<Vec<_>>()
         .join("\n");
-    let existing_block = existing_learnings
-        .iter()
-        .take(60)
-        .map(|l| {
-            let scope = l.get("scope").and_then(Value::as_str).unwrap_or("");
-            let id = l.get("id").and_then(Value::as_str).unwrap_or("");
-            let rule = sanitize_xml_text(l.get("rule").and_then(Value::as_str).unwrap_or(""), 240);
-            format!("- [{scope}] {id}: {rule}")
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
 
     let mut sections = vec![format!(
         "Active stacks in this repository: {}.",
@@ -718,11 +734,7 @@ pub async fn distill_signals_with_ai(
             stacks.join(", ")
         }
     )];
-    if !existing_block.is_empty() {
-        sections.push(format!(
-            "<existing_learnings>\n{existing_block}\n</existing_learnings>"
-        ));
-    }
+    sections.extend(existing_learnings_section(existing_learnings));
     sections.push(format!(
         "<maintainer_comments>\n{comments_block}\n</maintainer_comments>"
     ));
@@ -801,17 +813,6 @@ pub fn build_regression_prompt(
     existing_path_instructions: &[Value],
     stacks: &[String],
 ) -> (String, String) {
-    let existing_learnings_block = existing_learnings
-        .iter()
-        .take(60)
-        .map(|l| {
-            let scope = l.get("scope").and_then(Value::as_str).unwrap_or("");
-            let id = l.get("id").and_then(Value::as_str).unwrap_or("");
-            let rule = sanitize_xml_text(l.get("rule").and_then(Value::as_str).unwrap_or(""), 240);
-            format!("- [{scope}] {id}: {rule}")
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
     let existing_ast_block = existing_ast_grep
         .iter()
         .take(40)
@@ -856,11 +857,7 @@ pub fn build_regression_prompt(
             stacks.join(", ")
         }
     )];
-    if !existing_learnings_block.is_empty() {
-        sections.push(format!(
-            "<existing_learnings>\n{existing_learnings_block}\n</existing_learnings>"
-        ));
-    }
+    sections.extend(existing_learnings_section(existing_learnings));
     if !existing_ast_block.is_empty() {
         sections.push(format!(
             "<existing_ast_grep>\n{existing_ast_block}\n</existing_ast_grep>"
@@ -1025,6 +1022,17 @@ mod tests {
     use std::collections::HashMap;
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[test]
+    fn regression_prompt_marks_rules_turned_off_in_the_hub() {
+        let off = json!({ "scope": "global", "id": "a", "rule": "Bound caches.", "hubStatus": "retired" });
+        let live = json!({ "scope": "repo", "id": "b", "rule": "Close files.", "status": "retired" });
+        let (_, user) = build_regression_prompt(&[], &[live.clone(), off], &[], &[], &[]);
+        assert!(user.contains("- [repo] b: Close files.\n- [global, retired] Bound caches."), "{user}");
+        assert!(user.contains("Do not propose them again"), "{user}");
+        let (_, user) = build_regression_prompt(&[], &[live], &[], &[], &[]);
+        assert!(user.ends_with("- [repo] b: Close files.\n</existing_learnings>"), "{user}");
+    }
 
     #[test]
     fn regression_prompt_redacts_embedded_xml_tags() {

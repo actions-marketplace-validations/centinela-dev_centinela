@@ -578,11 +578,22 @@ async fn learn_in_private_repo(
     private: Value,
     hub: Option<&Value>,
 ) -> (String, Vec<Request>) {
+    learn_with_scope("all", reply, private, hub, &[]).await
+}
+
+/// `learn_in_private_repo` with a share scope and more hub files.
+async fn learn_with_scope(
+    share_scope: &str,
+    reply: &Value,
+    private: Value,
+    hub: Option<&Value>,
+    hub_files: &[(&str, Value)],
+) -> (String, Vec<Request>) {
     const REPO: &str = "/repos/acme/secret-billing";
     let label = format!("private-{}", &centinela_core::hash::sha256_hex("acme/secret-billing")[..8]);
     let srv = MockServer::start().await;
     let config = json!({
-        "learnings": { "shared": "o/hub/learnings@main", "shareScope": "all", "privatePatterns": private },
+        "learnings": { "shared": "o/hub/learnings@main", "shareScope": share_scope, "privatePatterns": private },
         "ai": { "provider": "openai", "fastModel": "gpt-4.1-mini" }
     });
     let comment = json!({
@@ -615,6 +626,10 @@ async fn learn_in_private_repo(
         ("POST", "/chat/completions".to_owned(), 200, model),
     ] {
         route(&srv, verb, &at, status, body).await;
+    }
+    for (at, body) in hub_files {
+        route(&srv, "GET", at, 200, body.clone()).await;
+        route(&srv, "PUT", at, 200, json!({})).await;
     }
     let uri = srv.uri();
     let envs = [
@@ -713,6 +728,53 @@ async fn the_model_is_told_only_the_hub_rules_reviews_apply() {
     let prompt = String::from_utf8_lossy(&asked.body);
     assert!(prompt.contains("live-rule"), "{log}");
     assert!(!prompt.contains("retired-rule") && !prompt.contains("swift-rule"), "{prompt}");
+}
+
+#[tokio::test]
+async fn a_retired_hub_rule_is_named_to_the_model_only_when_the_run_can_share() {
+    let mut retired = candidate("retired-rule", "Set a client timeout.", "");
+    retired["status"] = json!("retired");
+    let muted = candidate("muted-rule", "Sort every import.", "");
+    let hub = json!({
+        "learnings": [retired, muted], "suppressions": [{ "id": "s", "learningId": "muted-rule" }]
+    });
+    let new = candidate("retired-rule", "Set a client timeout.", "");
+    let fresh = candidate("fresh-rule", "Close every client.", "");
+    let reply = json!({ "candidates": [new, fresh] });
+    for (scope, shares) in [("all", true), ("public-only", false)] {
+        let (log, all) = learn_with_scope(scope, &reply, json!([]), Some(&hub), &[]).await;
+        let asked = all.iter().find(|r| r.url.path() == "/chat/completions").expect("model asked");
+        let prompt = String::from_utf8_lossy(&asked.body);
+        for line in ["[global, retired] Set a client timeout.", "[global, suppressed] Sort every import."] {
+            assert_eq!(prompt.contains(line), shares, "{scope}: {prompt}");
+        }
+        assert_eq!(prompt.contains("Do not propose them again"), shares, "{scope}: {prompt}");
+        let hub = stored(&all, HUB_GLOBAL).unwrap_or_default();
+        assert_eq!(hub.contains("fresh-rule"), shares, "{scope}: {log}");
+        assert_eq!(hub.matches("Set a client timeout.").count(), usize::from(shares), "{hub}");
+        let local = stored(&all, PRIVATE_STORE).unwrap_or_default();
+        assert_eq!(local.contains("retired-rule"), !shares, "{scope}: {log}");
+    }
+}
+
+#[tokio::test]
+async fn a_hub_file_first_needed_after_a_second_plan_is_read_before_it_is_written() {
+    const REACT: &str = "/repos/o/hub/contents/learnings/stacks/react.json";
+    const SWIFT: &str = "/repos/o/hub/contents/learnings/stacks/swift.json";
+    let retired = json!({ "id": "old-name", "status": "retired", "rule": "Memoize with useMemo." });
+    let files = [
+        (REACT, json!({ "learnings": [retired] })),
+        (SWIFT, json!({ "learnings": [{ "id": "kept", "rule": "Keep views small." }] })),
+    ];
+    // The first rule is dropped once `react.json` is read, which frees its id for the second.
+    let reply = json!({ "candidates": [
+        candidate("shared-id", "Memoize with useMemo.", ""),
+        candidate("shared-id", "Mark views with MainActor.", ""),
+    ] });
+    let (log, all) = learn_with_scope("all", &reply, json!([]), None, &files).await;
+    assert!(stored(&all, REACT).is_none(), "{log}");
+    let swift = stored(&all, SWIFT).expect("swift rules written");
+    assert!(swift.contains("Keep views small.") && swift.contains("MainActor"), "{swift}");
 }
 
 /// `learning_repo` where the run cannot share: private with `public-only`, or `shareScope: off`.

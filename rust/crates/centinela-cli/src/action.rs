@@ -55,8 +55,8 @@ use centinela_core::hygiene::{
 };
 use centinela_core::language::detect_language;
 use centinela_core::learnings::{
-    apply_suppressions, can_share, effective_hub_rules, learning_stacks_for, merge_learning_layers,
-    parse_learnings_doc, plan_learning_updates, render_learn_command_reply,
+    all_hub_rules, apply_suppressions, can_share, effective_hub_rules, learning_stacks_for,
+    merge_learning_layers, parse_learnings_doc, plan_learning_updates, render_learn_command_reply,
     render_learning_pr_body, select_learnings_for_files, shared_learning_keys, shared_source_label,
     unreadable_private_patterns,
 };
@@ -4416,6 +4416,12 @@ pub async fn run_learn(
             .cloned()
             .unwrap_or_default();
         existing_learnings.extend(effective_hub_rules(&current_shared, &active_stacks));
+        // Only a run that can share could bring back a rule the hub turned off.
+        if may_share {
+            let mut turned_off = all_hub_rules(&current_shared, &active_stacks);
+            turned_off.retain(|rule| rule.get("hubStatus").is_some());
+            existing_learnings.append(&mut turned_off);
+        }
         match ModelClient::from_env(&prov_env, cfg_provider).await {
             Ok(active_model) => {
                 if comment_count > 0 {
@@ -4513,8 +4519,9 @@ pub async fn run_learn(
         "config": config,
     });
     let mut plan = plan_learning_updates(&plan_input);
-    // A rule can belong to a stack this repository does not use, whose file was not loaded.
-    if let Some(ref sr) = shared_ref {
+    // A rule can belong to a stack this repository does not use, whose file was not loaded. What
+    // such a file holds can change the plan, so this repeats until every file to write was read.
+    while let Some(ref sr) = shared_ref {
         let unread: Vec<String> = plan["sharedUpdates"]
             .as_object()
             .into_iter()
@@ -4522,12 +4529,13 @@ pub async fn run_learn(
             .filter(|key| !current_shared.contains_key(*key))
             .cloned()
             .collect();
-        if !unread.is_empty() {
-            load_shared_to_update(client, sr, unread, &mut current_shared, &mut hub_checked, None)
-                .await?;
-            plan_input["currentShared"] = Value::Object(current_shared);
-            plan = plan_learning_updates(&plan_input);
+        if unread.is_empty() {
+            break;
         }
+        load_shared_to_update(client, sr, unread, &mut current_shared, &mut hub_checked, None)
+            .await?;
+        plan_input["currentShared"] = Value::Object(current_shared.clone());
+        plan = plan_learning_updates(&plan_input);
     }
     let body = render_learning_pr_body(&plan, &options.repo, ui_language, formality);
     if let Some(dropped) = plan.get("droppedPatterns").and_then(Value::as_array) {

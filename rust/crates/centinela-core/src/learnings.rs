@@ -286,6 +286,20 @@ pub fn learning_stacks_for(packs: &[String], paths: &[String]) -> Vec<String> {
     out
 }
 
+/// Learnings turned off by a suppression that is not limited to some paths.
+fn suppressed_learning_ids(suppressions: &[Value]) -> HashSet<String> {
+    suppressions
+        .iter()
+        .filter(|s| {
+            s.get("learningId").is_some_and(Value::is_string)
+                && s.get("paths")
+                    .and_then(Value::as_array)
+                    .is_none_or(Vec::is_empty)
+        })
+        .filter_map(|s| s.get("learningId").and_then(Value::as_str).map(str::to_owned))
+        .collect()
+}
+
 /// Merges global -> stack -> local learning layers with local override and suppression precedence.
 pub fn merge_learning_layers(layers: &[Value], active_stacks: &[String]) -> Value {
     let stack_set: HashSet<&str> = active_stacks.iter().map(String::as_str).collect();
@@ -336,17 +350,7 @@ pub fn merge_learning_layers(layers: &[Value], active_stacks: &[String]) -> Valu
         }
     }
 
-    let suppressed_ids: HashSet<String> = suppressions
-        .iter()
-        .filter(|s| {
-            s.get("learningId").is_some_and(Value::is_string)
-                && s.get("paths")
-                    .and_then(Value::as_array)
-                    .is_none_or(Vec::is_empty)
-        })
-        .filter_map(|s| s.get("learningId").and_then(Value::as_str).map(str::to_owned))
-        .collect();
-
+    let suppressed_ids = suppressed_learning_ids(&suppressions);
     let learnings: Vec<Value> = order
         .into_iter()
         .filter(|id| !suppressed_ids.contains(id))
@@ -377,6 +381,37 @@ pub fn effective_hub_rules(docs: &Map<String, Value>, stacks: &[String]) -> Vec<
         .collect();
     let merged = merge_learning_layers(&layers, stacks);
     merged["learnings"].as_array().cloned().unwrap_or_default()
+}
+
+/// Every rule in the shared documents in `docs`, whatever its file, stack or status. `hubStatus`
+/// marks the ones the hub retired or suppressed and that no rule applied here replaces.
+pub fn all_hub_rules(docs: &Map<String, Value>, stacks: &[String]) -> Vec<Value> {
+    let live = effective_hub_rules(docs, stacks);
+    let docs: Vec<Value> = docs.values().map(|doc| parse_learnings_doc(Some(doc))).collect();
+    let list = |key: &str| -> Vec<Value> {
+        docs.iter().filter_map(|doc| doc[key].as_array()).flatten().cloned().collect()
+    };
+    let suppressed = suppressed_learning_ids(&list("suppressions"));
+    let mut rules = list("learnings");
+    for rule in &mut rules {
+        let off = if rule["status"] == "retired" {
+            "retired"
+        } else if rule["id"].as_str().is_some_and(|id| suppressed.contains(id)) {
+            "suppressed"
+        } else {
+            continue;
+        };
+        if !live.iter().any(|kept| kept["id"] == rule["id"] || rule_text(kept) == rule_text(rule)) {
+            rule["hubStatus"] = json!(off);
+        }
+    }
+    rules
+}
+
+/// A rule's text without differences in case or spacing.
+fn rule_text(rule: &Value) -> String {
+    let text = rule["rule"].as_str().unwrap_or("");
+    text.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
 }
 
 /// Path-scoped retrieval selecting learnings relevant to the touched files.
@@ -1831,6 +1866,8 @@ pub fn plan_learning_updates(input: &Value) -> Value {
         .and_then(Value::as_object);
     let hub_rules =
         current_shared_map.map(|docs| effective_hub_rules(docs, &stacks)).unwrap_or_default();
+    let stored_rules =
+        current_shared_map.map(|docs| all_hub_rules(docs, &stacks)).unwrap_or_default();
 
     let harvested_regs: Vec<Value> = signals
         .and_then(|s| s.get("regressions"))
@@ -1898,7 +1935,7 @@ pub fn plan_learning_updates(input: &Value) -> Value {
 
     let mut shared_updates = Map::new();
     let mut added_local = Vec::new();
-    let mut added_shared = Vec::new();
+    let mut added_shared: Vec<Value> = Vec::new();
     let mut skipped_known = 0u64;
 
     for (raw, prior_risk) in all_candidates {
@@ -1958,11 +1995,10 @@ pub fn plan_learning_updates(input: &Value) -> Value {
             .filter(|v| !v.is_null())
             .cloned()
             .unwrap_or_else(|| json!({ "repo": repo_short }));
-        let mut by_repo = Map::new();
-        by_repo.insert(
-            shared_source_label(repo, is_private && routed.scope != "repo"),
-            json!({ "shown": 0, "accepted": 1, "dismissed": 0 }),
-        );
+        let shareable = routed.scope != "repo";
+        let source_stats = |label: String| {
+            json!({ "byRepo": { label: { "shown": 0, "accepted": 1, "dismissed": 0 } } })
+        };
         let mut entry = json!({
             "id": id,
             "scope": routed.scope,
@@ -1973,7 +2009,7 @@ pub fn plan_learning_updates(input: &Value) -> Value {
             "rule": rule_str,
             "pattern": pattern,
             "origin": origin,
-            "stats": { "byRepo": Value::Object(by_repo) },
+            "stats": source_stats(shared_source_label(repo, is_private && shareable)),
             "status": "active",
         });
 
@@ -1982,23 +2018,41 @@ pub fn plan_learning_updates(input: &Value) -> Value {
         // The hub stores what left its source redacted.
         let mut redacted =
             sanitize_shared_candidate(&entry, is_private, &private_patterns, Some(repo_short));
-        let held: Vec<&Value> = hub_rules
-            .iter()
-            .filter(|rule| rule["id"] == json!(id) || rule["id"] == json!(shared_id))
-            .collect();
-        if held.iter().any(|rule| {
+        let same_id = |rule: &Value| rule["id"] == json!(id) || rule["id"] == json!(shared_id);
+        let same_content = |rule: &Value| {
             same_rule(rule, &entry, private) || same_rule(rule, &redacted, private)
-        }) {
+        };
+        // A rule on its way to the hub is also compared by text: ids there can differ.
+        let texts = [rule_text(&entry), rule_text(&redacted)];
+        let matches =
+            |rule: &Value| same_id(rule) || (shareable && texts.contains(&rule_text(rule)));
+        if hub_rules.iter().any(|rule| matches(rule) && same_content(rule))
+            || (shareable
+                && stored_rules.iter().any(|rule| rule["hubStatus"].is_string() && matches(rule)))
+        {
             skipped_known += 1;
             continue;
         }
+        let added = added_shared.iter().map(|added| &added["entry"]);
+        if shareable && added.clone().any(same_content) {
+            continue;
+        }
+        // The hub never gets a second rule under one id, so different content stays here.
+        let mut in_hub = stored_rules.iter().chain(added).filter(|rule| shareable && same_id(rule));
+        let held = hub_rules.iter().find(|rule| same_id(rule)).or_else(|| in_hub.next());
+        let keep_local = !shareable || held.is_some() || stored_rules.iter().any(matches);
 
-        if routed.scope == "repo" {
+        if keep_local {
+            if shareable {
+                entry["scope"] = json!("repo");
+                entry["stacks"] = json!([]);
+                entry["stats"] = source_stats(shared_source_label(repo, false));
+            }
             if local_ids.contains(&id) || local_ids.contains(&shared_id) {
                 continue;
             }
             // Layers merge by id, so an override must carry the one the hub uses.
-            if let Some(rule) = held.first() {
+            if let Some(rule) = held {
                 entry["id"] = rule["id"].clone();
             }
             local_ids.extend(entry["id"].as_str().map(str::to_owned));
@@ -2021,18 +2075,6 @@ pub fn plan_learning_updates(input: &Value) -> Value {
                 .unwrap_or_else(|| {
                     parse_learnings_doc(current_shared_map.and_then(|m| m.get(&target_key)))
                 });
-            // Rules stored before ids were redacted still have the original one.
-            let dup = doc
-                .get("learnings")
-                .and_then(Value::as_array)
-                .is_some_and(|arr| {
-                    arr.iter()
-                        .filter_map(|l| l.get("id").and_then(Value::as_str))
-                        .any(|stored| stored == id || stored == shared_id)
-                });
-            if dup {
-                continue;
-            }
             redacted["id"] = json!(shared_id);
             if let Some(arr) = doc.get_mut("learnings").and_then(Value::as_array_mut) {
                 arr.push(redacted.clone());
@@ -2752,6 +2794,95 @@ mod tests {
             let hub = json!({ "global.json": { "learnings": [tenant_rule(change.clone())] } });
             assert!(local_ids(&plan_beside_hub(hub, &[], &[])).is_empty(), "{change}");
         }
+    }
+
+    #[test]
+    fn a_rule_the_hub_already_holds_is_never_written_to_another_file() {
+        let rule = "Never start a goroutine without a bound.";
+        let held = |change: Value| {
+            let mut held = json!({ "id": "bound-goroutines", "scope": "global", "rule": rule });
+            held.as_object_mut().unwrap().extend(change.as_object().unwrap().clone());
+            held
+        };
+        let retired = held(json!({ "status": "retired" }));
+        let reworded = held(json!({ "rule": "Limit the workers of every pool." }));
+        let mut retired_reworded = reworded.clone();
+        retired_reworded["status"] = json!("retired");
+        let retired_text = json!({
+            "id": "old-name", "status": "retired", "rule": "never start a  goroutine without a bound."
+        });
+        let global = |entry: &Value| json!({ "global.json": { "learnings": [entry] } });
+        let suppressed = json!({ "global.json": {
+            "learnings": [reworded], "suppressions": [{ "id": "s", "learningId": "bound-goroutines" }]
+        } });
+        // (hub, rules added to the hub, added to the repository, skipped)
+        for (hub, shared, local, skipped) in [
+            (global(&retired), 0, 0, 1),
+            (global(&retired_reworded), 0, 0, 1),
+            (global(&retired_text), 0, 0, 1),
+            (suppressed, 0, 0, 1),
+            (global(&held(json!({ "id": "other-name" }))), 0, 0, 1),
+            (global(&held(json!({ "id": "other-name", "paths": ["cmd/**"] }))), 0, 1, 0),
+            (global(&reworded), 0, 1, 0),
+            (global(&held(json!({ "status": "candidate" }))), 0, 1, 0),
+            (json!({ "stacks/react.json": { "learnings": [reworded] } }), 0, 1, 0),
+            (json!({ "global.json": { "learnings": [retired] },
+                "stacks/go.json": { "learnings": [reworded] } }), 0, 1, 0),
+            (global(&json!({ "id": "close-files", "status": "retired", "rule": "Close files." })), 1, 0, 0),
+        ] {
+            let new = json!([{ "id": "bound-goroutines", "rule": rule, "scope": "global" }]);
+            for (comments, regressions) in [(&new, &json!([])), (&json!([]), &new)] {
+                let plan = plan_learning_updates(&json!({
+                    "repo": "acme/app-one",
+                    "stacks": ["go"],
+                    "currentShared": hub,
+                    "candidates": comments,
+                    "regressionCandidates": { "learnings": regressions },
+                }));
+                let count = |key: &str| plan[key].as_array().unwrap().len();
+                let got = (count("addedShared"), count("addedLocal"), plan["skippedKnown"].as_u64());
+                let expected = (shared, local, Some(skipped).filter(|n| *n > 0));
+                assert_eq!(got, expected, "{hub}");
+                assert_eq!(plan["sharedUpdates"].as_object().unwrap().len(), shared, "{hub}");
+                for entry in plan["addedLocal"].as_array().unwrap() {
+                    assert_eq!((&entry["scope"], &entry["stacks"]), (&json!("repo"), &json!([])));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_retired_rule_is_found_by_its_hashed_id_and_one_run_uses_an_id_once() {
+        let id = "secret-billing-goroutines";
+        let learn = |status: &str, hub_id: &str| {
+            plan_learning_updates(&json!({
+                "repo": "acme/secret-billing",
+                "isPrivate": true,
+                "stacks": ["go"],
+                "currentShared": { "global.json": { "learnings": [
+                    { "id": hub_id, "status": status, "rule": "Limit every pool." }
+                ] } },
+                "candidates": [
+                    { "id": id, "rule": "Bound every goroutine." },
+                    { "id": id, "rule": "Never write a hollow test." },
+                    { "id": id, "rule": "Bound every goroutine." },
+                ],
+                "config": { "learnings": { "shareScope": "all" } },
+            }))
+        };
+        let plan = learn("retired", &learning_id(id));
+        assert_eq!((&plan["sharedUpdates"], &plan["skippedKnown"]), (&json!({}), &json!(3)));
+        assert!(local_ids(&plan).is_empty(), "{plan}");
+        let plan = learn("retired", "unrelated");
+        assert_eq!(plan["addedShared"].as_array().unwrap().len(), 1, "{plan}");
+        // The local copy carries the id this run gives the hub, so it overrides that rule later.
+        assert_eq!(local_ids(&plan), [learning_id(id)], "{plan}");
+        // The same comment on two files is still two shared rules.
+        let plan = plan_learning_updates(&json!({ "candidates": [
+            { "id": "a", "rule": "Never write a hollow test.", "paths": ["a/**"] },
+            { "id": "b", "rule": "Never write a hollow test.", "paths": ["b/**"] },
+        ] }));
+        assert_eq!(plan["addedShared"].as_array().unwrap().len(), 2, "{plan}");
     }
 
     #[test]
