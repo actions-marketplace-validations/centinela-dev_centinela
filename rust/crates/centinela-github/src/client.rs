@@ -709,6 +709,42 @@ impl GitHubClient {
         file_path: &str,
         git_ref: &str,
     ) -> Result<Option<String>, GitHubError> {
+        self.external_file(owner_repo, file_path, git_ref, &[403, 404])
+            .await
+    }
+
+    /// Errors unless the repository and ref can be read. GitHub also answers 404 for a private
+    /// repository the token cannot see, so a missing file alone proves nothing.
+    pub async fn check_external_ref(&self, owner_repo: &str, git_ref: &str) -> Result<(), GitHubError> {
+        let parsed = RepoRef::parse(owner_repo)?;
+        let url = format!(
+            "{}/repos/{}/contents?ref={}",
+            self.api_base,
+            parsed.full_name(),
+            encode_uri_component(git_ref)
+        );
+        self.request(Method::GET, &url, RequestOptions::default()).await?;
+        Ok(())
+    }
+
+    /// Like `external_file_at`, but a denied read is an error and only a 404 is `None`.
+    pub async fn external_file_to_update(
+        &self,
+        owner_repo: &str,
+        file_path: &str,
+        git_ref: &str,
+    ) -> Result<Option<String>, GitHubError> {
+        self.external_file(owner_repo, file_path, git_ref, &[404])
+            .await
+    }
+
+    async fn external_file(
+        &self,
+        owner_repo: &str,
+        file_path: &str,
+        git_ref: &str,
+        allow: &[u16],
+    ) -> Result<Option<String>, GitHubError> {
         let Ok(parsed) = RepoRef::parse(owner_repo) else {
             return Ok(None);
         };
@@ -724,7 +760,7 @@ impl GitHubClient {
                 ),
                 RequestOptions {
                     accept: Some("application/vnd.github.raw+json"),
-                    allow: &[403, 404],
+                    allow,
                     ..Default::default()
                 },
             )

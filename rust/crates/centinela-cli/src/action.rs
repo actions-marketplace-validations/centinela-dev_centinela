@@ -1,6 +1,5 @@
 //! Native GitHub Actions orchestrator (`centinela action`) matching `src/centinela.mjs`.
 
-use crate::engine::delegate_to_node;
 use crate::external_tools::{ast_grep_targets, find_ast_grep_findings, find_typos};
 use crate::process::unicode_env;
 use crate::rule_sources;
@@ -17,6 +16,9 @@ use centinela_ai::conversation::{
 use centinela_ai::issues::{
     ISSUE_AI_MARKER, issue_ai_key, load_linked_issues, read_issue_ai_key, render_issue_ai_comment,
     triage_issue_with_ai,
+};
+use centinela_ai::learnings::{
+    distill_regressions_with_ai, distill_signals_with_ai, harvest_signals,
 };
 use centinela_ai::providers::{
     AI_PROVIDERS, ModelClient, ProviderEnv, ProviderKind, TokenUsage, ai_configured,
@@ -40,7 +42,7 @@ use centinela_core::commands::{
     wants_again, wants_all, wants_full,
 };
 use centinela_core::config::{
-    RETIRED_AI_PROVIDER, merge, parse_config_with_warn, parse_remote_ref, resolve_config,
+    RETIRED_AI_PROVIDER, RemoteRef, merge, parse_config_with_warn, parse_remote_ref, resolve_config,
 };
 use centinela_core::core::{
     Finding, ParsedMarker, compare_findings, is_first_timer, parse_marker, read_marker,
@@ -53,8 +55,10 @@ use centinela_core::hygiene::{
 };
 use centinela_core::language::detect_language;
 use centinela_core::learnings::{
-    apply_suppressions, learning_stacks_for, merge_learning_layers, parse_learnings_doc,
-    select_learnings_for_files,
+    all_hub_rules, apply_suppressions, can_share, effective_hub_rules, learning_stacks_for,
+    merge_learning_layers, parse_learnings_doc, plan_learning_updates, render_learn_command_reply,
+    render_learning_pr_body, select_learnings_for_files, shared_learning_keys, shared_source_label,
+    unreadable_private_patterns,
 };
 use centinela_core::lifecycle::{
     DAY_MS, last_activity, lifecycle_action, lifecycle_comment, reminder_at,
@@ -70,6 +74,7 @@ use centinela_core::template::{find_contributing, find_template, template_sectio
 use centinela_core::time_util::epoch_ms_to_iso8601;
 use centinela_core::walkthrough::build_walkthrough;
 use centinela_core::workflows::{WorkflowFile, is_workflow_or_action};
+use centinela_github::GitHubError;
 use centinela_github::client::GitHubClient;
 use centinela_github::cloud::CloudReporter;
 use centinela_github::oidc::OidcEnv;
@@ -860,18 +865,15 @@ async fn is_verified_maintainer(
         .is_some_and(|p| WRITE_PERMISSIONS.contains(&p.as_str()))
 }
 
-/// Whether this run needs the learning pass, which only the Node engine implements.
-fn needs_node_engine(target: &ActionTarget, config: &Value, now_ms: i64) -> bool {
+/// Whether a scheduled lifecycle run should also trigger the weekly learning pass (Mondays UTC).
+fn should_run_weekly_learning(config: &Value, now_ms: i64) -> bool {
     // 1970-01-01 was a Thursday.
     let monday = (now_ms.div_euclid(DAY_MS) + 4).rem_euclid(7) == 1;
     let weekly = config
         .pointer("/learnings/weeklyPr")
         .and_then(Value::as_bool)
         == Some(true);
-    target.kind == "learn"
-        || target.command.as_ref().is_some_and(|c| c.name == "learn")
-        || (target.kind == "lifecycle" && weekly && monday)
-        || is_labeled(target, config, "learn")
+    weekly && monday
 }
 
 fn is_labeled(target: &ActionTarget, config: &Value, key: &str) -> bool {
@@ -1212,6 +1214,83 @@ struct Learned {
     glossary: BTreeMap<String, Vec<GlossaryEntry>>,
 }
 
+fn local_learnings_path(config: &Value) -> &str {
+    config
+        .pointer("/learnings/localPath")
+        .and_then(Value::as_str)
+        .filter(|p| !p.is_empty())
+        .unwrap_or(".github/centinela/learnings.json")
+}
+
+fn shared_learnings_dir(shared: &RemoteRef) -> &str {
+    match shared.path.trim_end_matches('/') {
+        "" => "learnings",
+        path => path,
+    }
+}
+
+/// A store about to be rewritten. Only a missing or empty file is an empty store: writing over one
+/// that could not be read, or parsed whole, would delete its rules.
+fn learnings_to_update(
+    file: &str,
+    text: Result<Option<String>, GitHubError>,
+) -> Result<Value, String> {
+    let text = text.map_err(|e| format!("could not read {file}: {e}"))?;
+    let Some(text) = text.filter(|t| !t.trim().is_empty()) else {
+        return Ok(parse_learnings_doc(None));
+    };
+    serde_json::from_str::<Value>(&text)
+        .ok()
+        .and_then(|doc| {
+            let map = doc.as_object()?;
+            let parsed = parse_learnings_doc(Some(&doc));
+            let len = |value: &Value| value.as_array().map(Vec::len);
+            // Without `learnings`, any other key may hold the rules under a wrong name.
+            let known = ["version", "learnings", "suppressions", "glossary", "lastHarvestAt"];
+            let whole = (map.contains_key("learnings")
+                || map.keys().all(|key| known.contains(&key.as_str())))
+                && map.get("glossary").is_none_or(Value::is_object)
+                && ["learnings", "suppressions"]
+                    .iter()
+                    .all(|key| map.get(*key).is_none_or(|raw| len(raw) == len(&parsed[*key])));
+            whole.then_some(parsed)
+        })
+        .ok_or_else(|| format!("{file} is not a valid learnings store; fix it and run again"))
+}
+
+async fn load_shared_to_update(
+    client: &GitHubClient,
+    shared: &RemoteRef,
+    keys: Vec<String>,
+    docs: &mut Map<String, Value>,
+    hub_checked: &mut bool,
+    mut tolerated: Option<&mut Vec<String>>,
+) -> Result<(), String> {
+    for key in keys {
+        let file = format!("{}/{key}", shared_learnings_dir(shared));
+        let text = client.external_file_to_update(&shared.repo, &file, &shared.r#ref).await;
+        let missing = matches!(text, Ok(None));
+        let mut read = learnings_to_update(&format!("{}/{file}", shared.repo), text);
+        if missing && !*hub_checked {
+            match client.check_external_ref(&shared.repo, &shared.r#ref).await {
+                Ok(()) => *hub_checked = true,
+                Err(e) => {
+                    read = Err(format!("could not read {}@{}: {e}", shared.repo, shared.r#ref));
+                }
+            }
+        }
+        match (read, tolerated.as_deref_mut()) {
+            (Ok(doc), _) => {
+                docs.insert(key, doc);
+            }
+            (Err(reason), Some(list)) if list.contains(&reason) => {}
+            (Err(reason), Some(list)) => list.push(reason),
+            (Err(reason), None) => return Err(reason),
+        }
+    }
+    Ok(())
+}
+
 /// Merges shared (global and per-stack) and repository learnings.
 async fn load_learnings(
     client: &GitHubClient,
@@ -1234,22 +1313,14 @@ async fn load_learnings(
         .and_then(Value::as_str)
         .and_then(parse_remote_ref)
     {
-        let prefix = match shared.path.trim_end_matches('/') {
-            "" => "learnings",
-            path => path,
-        };
-        let mut files = vec![format!("{prefix}/global.json")];
-        files.extend(stacks.iter().map(|id| format!("{prefix}/stacks/{id}.json")));
-        for file in files {
+        let dir = shared_learnings_dir(&shared);
+        for key in shared_learning_keys(&stacks) {
+            let file = format!("{dir}/{key}");
             let text = client.external_file_at(&shared.repo, &file, &shared.r#ref);
             texts.extend(text.await.ok().flatten());
         }
     }
-    let local_path = config
-        .pointer("/learnings/localPath")
-        .and_then(Value::as_str)
-        .filter(|p| !p.is_empty())
-        .unwrap_or(".github/centinela/learnings.json");
+    let local_path = local_learnings_path(config);
     texts.extend(client.file_at(local_path, git_ref).await.ok().flatten());
 
     let layers: Vec<Value> = texts
@@ -3590,6 +3661,39 @@ pub async fn run_command(
             };
             react(if ok { "+1" } else { "confused" }).await?;
         }
+        "learn" => {
+            let learn_lang = learn_language(config, Some(&command.language));
+            let learned = match run_learn(
+                options,
+                !options.dry_run,
+                Some(learn_lang),
+                now_epoch_ms(),
+                log,
+            )
+            .await
+            {
+                Ok(outcome) => Some(outcome),
+                Err(err) => {
+                    log(format!("learning run failed: {err}"));
+                    None
+                }
+            };
+            if let Some(ref outcome) = learned
+                && !options.dry_run
+                && options.number > 0
+            {
+                let reply = render_learn_command_reply(
+                    &outcome.plan,
+                    &options.repo,
+                    learn_lang,
+                    formality,
+                    outcome.local_pr_url.as_deref(),
+                    outcome.shared_pr_url.as_deref(),
+                );
+                let _ = client.comment(options.number, &reply).await;
+            }
+            react(if learned.is_some() { "+1" } else { "confused" }).await?;
+        }
         "pause" => {
             if kind != "pr" {
                 react("confused").await?;
@@ -4185,6 +4289,407 @@ async fn run_backfill(options: &RunOptions, log: &mut dyn FnMut(String)) -> Resu
     Ok(())
 }
 
+#[derive(Debug, Clone)]
+pub struct LearnOutcome {
+    pub plan: Value,
+    pub local_pr_url: Option<String>,
+    pub shared_pr_url: Option<String>,
+}
+
+/// The configured output language, else the language of the request.
+fn learn_language(config: &Value, requested: Option<&str>) -> &'static str {
+    match config.pointer("/language/output").and_then(Value::as_str) {
+        Some("en") => "en",
+        Some("es") => "es",
+        _ if requested == Some("es") => "es",
+        _ => "en",
+    }
+}
+
+/// Native self-learning pass matching `src/centinela.mjs:runLearn`.
+pub async fn run_learn(
+    options: &RunOptions,
+    open_pr: bool,
+    language: Option<&str>,
+    now_ms: i64,
+    log: &mut dyn FnMut(String),
+) -> Result<LearnOutcome, String> {
+    let client = &options.client;
+    let config = &options.config;
+    let ui_language = learn_language(config, language);
+    let formality = if config.pointer("/language/formality").and_then(Value::as_str) == Some("tu") {
+        "tu"
+    } else {
+        "usted"
+    };
+
+    let repo_info = client
+        .repository()
+        .await
+        .map_err(|e| format!("could not read the repository: {e}"))?;
+    let base_branch = repo_info
+        .get("default_branch")
+        .and_then(Value::as_str)
+        .unwrap_or("main");
+    // Unknown visibility counts as private, so nothing is shared by mistake.
+    let is_private = repo_info.get("private").and_then(Value::as_bool) != Some(false);
+    let local_path = local_learnings_path(config);
+
+    let (local_text, (packs, tracked)) = tokio::join!(
+        client.file_at(local_path, base_branch),
+        async { load_stack(client, base_branch, config).await.unwrap_or_default() },
+    );
+    let current_local = learnings_to_update(local_path, local_text)?;
+    let since = current_local.get("lastHarvestAt").and_then(Value::as_str);
+
+    let signals = harvest_signals(
+        client,
+        config,
+        &options.repo,
+        options.bot_login.as_deref(),
+        base_branch,
+        since,
+        now_ms,
+    )
+    .await
+    .map_err(|e| format!("could not read review comments: {e}"))?;
+
+    let share_scope = config
+        .pointer("/learnings/shareScope")
+        .and_then(Value::as_str)
+        .unwrap_or("public-only");
+    let may_share = can_share(share_scope, is_private, true);
+    let shared_ref = config
+        .pointer("/learnings/shared")
+        .and_then(Value::as_str)
+        .and_then(parse_remote_ref);
+    if shared_ref.is_some()
+        && may_share
+        && let Some(patterns) = config.pointer("/learnings/privatePatterns").and_then(Value::as_array)
+    {
+        for index in unreadable_private_patterns(patterns) {
+            log(format!(
+                "learn: learnings.privatePatterns[{index}] does not compile, so no rule is shared"
+            ));
+        }
+    }
+    let active_stacks = learning_stacks_for(&packs, &tracked);
+    let mut current_shared = Map::new();
+    let mut hub_checked = false;
+    if let Some(ref sr) = shared_ref {
+        let keys = shared_learning_keys(&active_stacks);
+        // A run that cannot share reads the hub only to know its rules, so a failure is a warning.
+        let mut warnings = (!may_share).then(Vec::new);
+        load_shared_to_update(
+            client,
+            sr,
+            keys,
+            &mut current_shared,
+            &mut hub_checked,
+            warnings.as_mut(),
+        )
+        .await?;
+        for reason in warnings.into_iter().flatten() {
+            log(format!("learn: warning: {reason}"));
+        }
+    }
+
+    let mut distilled: Option<Value> = None;
+    let mut regression_candidates: Option<Value> = None;
+    let comment_count = signals
+        .get("maintainerComments")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    let regressions = signals
+        .get("regressions")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let has_ai_signals = comment_count > 0 || !regressions.is_empty();
+    let prov_env = options.provider_env();
+    let cfg_provider = config.pointer("/ai/provider").and_then(Value::as_str);
+
+    if has_ai_signals && ai_configured(&prov_env, cfg_provider) {
+        let mut existing_learnings = current_local
+            .get("learnings")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        existing_learnings.extend(effective_hub_rules(&current_shared, &active_stacks));
+        // Only a run that can share could bring back a rule the hub turned off.
+        if may_share {
+            let mut turned_off = all_hub_rules(&current_shared, &active_stacks);
+            turned_off.retain(|rule| rule.get("hubStatus").is_some());
+            existing_learnings.append(&mut turned_off);
+        }
+        match ModelClient::from_env(&prov_env, cfg_provider).await {
+            Ok(active_model) => {
+                if comment_count > 0 {
+                    match distill_signals_with_ai(
+                        &active_model,
+                        &signals,
+                        &existing_learnings,
+                        &active_stacks,
+                        config,
+                    )
+                    .await
+                    {
+                        Ok(res) => {
+                            if res.usage.input_tokens > 0 {
+                                log(format!(
+                                    "learn distiller usage: {} input, {} output tokens",
+                                    res.usage.input_tokens, res.usage.output_tokens
+                                ));
+                            }
+                            if let Some(reason) = res.error {
+                                log(format!(
+                                    "AI distillation failed, falling back to heuristic routing: {reason}"
+                                ));
+                            }
+                            distilled = res.candidates;
+                        }
+                        Err(err) => {
+                            log(format!(
+                                "AI distillation failed, falling back to heuristic routing: {err}"
+                            ));
+                        }
+                    }
+                }
+                if !regressions.is_empty() {
+                    let existing_ast = config
+                        .pointer("/rules/astGrep")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default();
+                    let existing_pi = config
+                        .pointer("/ai/pathInstructions")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default();
+                    match distill_regressions_with_ai(
+                        &active_model,
+                        &regressions,
+                        &existing_learnings,
+                        &existing_ast,
+                        &existing_pi,
+                        &active_stacks,
+                        config,
+                    )
+                    .await
+                    {
+                        Ok(res) => {
+                            if res.usage.input_tokens > 0 {
+                                log(format!(
+                                    "regression distiller usage: {} input, {} output tokens",
+                                    res.usage.input_tokens, res.usage.output_tokens
+                                ));
+                            }
+                            if let Some(reason) = res.error {
+                                log(format!(
+                                    "regression distillation failed, keeping deterministic summary: {reason}"
+                                ));
+                            }
+                            regression_candidates = res.candidates;
+                        }
+                        Err(err) => {
+                            log(format!(
+                                "regression distillation failed, keeping deterministic summary: {err}"
+                            ));
+                        }
+                    }
+                }
+            }
+            Err(err) => {
+                log(format!(
+                    "AI distillation failed, falling back to heuristic routing: {err}"
+                ));
+            }
+        }
+    }
+
+    let mut plan_input = json!({
+        "currentLocal": current_local,
+        "currentShared": current_shared,
+        "signals": signals,
+        "candidates": distilled,
+        "regressionCandidates": regression_candidates,
+        "stacks": active_stacks,
+        "repo": options.repo,
+        "isPrivate": is_private,
+        "config": config,
+    });
+    let mut plan = plan_learning_updates(&plan_input);
+    // A rule can belong to a stack this repository does not use, whose file was not loaded. What
+    // such a file holds can change the plan, so this repeats until every file to write was read.
+    while let Some(ref sr) = shared_ref {
+        let unread: Vec<String> = plan["sharedUpdates"]
+            .as_object()
+            .into_iter()
+            .flat_map(Map::keys)
+            .filter(|key| !current_shared.contains_key(*key))
+            .cloned()
+            .collect();
+        if unread.is_empty() {
+            break;
+        }
+        load_shared_to_update(client, sr, unread, &mut current_shared, &mut hub_checked, None)
+            .await?;
+        plan_input["currentShared"] = Value::Object(current_shared.clone());
+        plan = plan_learning_updates(&plan_input);
+    }
+    let body = render_learning_pr_body(&plan, &options.repo, ui_language, formality);
+    if let Some(dropped) = plan.get("droppedPatterns").and_then(Value::as_array) {
+        for item in dropped {
+            let id = serde_json::to_string(item.get("id").unwrap_or(&Value::Null))
+                .unwrap_or_default();
+            let reason = serde_json::to_string(item.get("reason").unwrap_or(&Value::Null))
+                .unwrap_or_default();
+            log(format!("learn: pattern of {id} not used: {reason}"));
+        }
+    }
+    if let Some(skipped) = plan.get("skippedKnown").and_then(Value::as_u64) {
+        log(format!("learn: skipped {skipped} rule(s) the hub already holds"));
+    }
+    let arr_len = |k: &str| plan.get(k).and_then(Value::as_array).map_or(0, Vec::len);
+    let scanned_prs = signals
+        .get("scannedPrs")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let added_local_len = arr_len("addedLocal");
+    let added_shared_len = arr_len("addedShared");
+    let retirements_len = arr_len("retirements");
+    let promotions_len = arr_len("promotions");
+    let regressions_len = arr_len("regressions");
+    let ast_len = arr_len("astGrepProposals");
+    let path_len = arr_len("pathInstructionProposals");
+    log(format!(
+        "learn: scanned {scanned_prs} PRs, {regressions_len} regression(s) · +{added_local_len} local, +{added_shared_len} shared, -{retirements_len} retired, {promotions_len} promotable, {ast_len} ast-grep, {path_len} path-instruction"
+    ));
+
+    if options.dry_run || !open_pr {
+        if added_local_len
+            + added_shared_len
+            + retirements_len
+            + regressions_len
+            + ast_len
+            + path_len
+            > 0
+        {
+            log(body.clone());
+        }
+        return Ok(LearnOutcome {
+            plan,
+            local_pr_url: None,
+            shared_pr_url: None,
+        });
+    }
+
+    let mut local_pr_url: Option<String> = None;
+    let mut shared_pr_url: Option<String> = None;
+    let branch = "chore/centinela-learnings";
+    if added_local_len > 0 || retirements_len > 0 {
+        client
+            .ensure_branch(Some(&options.repo), branch, base_branch)
+            .await
+            .map_err(|e| e.to_string())?;
+        let next_local_json = serde_json::to_string_pretty(&plan["nextLocal"])
+            .map_err(|e| e.to_string())?;
+        client
+            .upsert_repo_file(
+                Some(&options.repo),
+                local_path,
+                &format!("{next_local_json}\n"),
+                branch,
+                "chore(centinela): update local learned rules",
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        let pr = client
+            .open_or_update_pull(
+                Some(&options.repo),
+                branch,
+                base_branch,
+                "chore(centinela): update learned rules",
+                &body,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        local_pr_url = pr
+            .get("html_url")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+    }
+
+    if let Some(ref sr) = shared_ref
+        && let Some(shared_updates) = plan.get("sharedUpdates").and_then(Value::as_object)
+        && !shared_updates.is_empty()
+    {
+        let source_label = shared_source_label(&options.repo, is_private);
+        let shared_branch = format!("chore/centinela-learnings-{source_label}");
+        let dir = shared_learnings_dir(sr);
+        client
+            .ensure_branch(Some(&sr.repo), &shared_branch, &sr.r#ref)
+            .await
+            .map_err(|e| e.to_string())?;
+        for (key, doc) in shared_updates {
+            let doc_json = serde_json::to_string_pretty(doc).map_err(|e| e.to_string())?;
+            client
+                .upsert_repo_file(
+                    Some(&sr.repo),
+                    &format!("{dir}/{key}"),
+                    &format!("{doc_json}\n"),
+                    &shared_branch,
+                    &format!("chore(centinela): update {key} from {source_label}"),
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        let shared_body = render_learning_pr_body(
+            &json!({
+                "addedLocal": [],
+                "addedShared": plan.get("addedShared").cloned().unwrap_or_else(|| json!([])),
+                "retirements": [],
+                "promotions": [],
+                "regressions": [],
+                "astGrepProposals": [],
+                "pathInstructionProposals": [],
+                "postMergeFixes": [],
+            }),
+            if is_private {
+                "private repository"
+            } else {
+                &options.repo
+            },
+            ui_language,
+            formality,
+        );
+        let shared_pr = client
+            .open_or_update_pull(
+                Some(&sr.repo),
+                &shared_branch,
+                &sr.r#ref,
+                &format!("chore(centinela): fleet learnings from {source_label}"),
+                &shared_body,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        shared_pr_url = shared_pr
+            .get("html_url")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+    }
+
+    if local_pr_url.is_none() && (regressions_len > 0 || ast_len > 0 || path_len > 0) {
+        log(body.clone());
+    }
+
+    Ok(LearnOutcome {
+        plan,
+        local_pr_url,
+        shared_pr_url,
+    })
+}
+
 /// CLI entrypoint for `centinela action`.
 pub fn run_action(args: &[String]) -> ExitCode {
     if args.iter().any(|a| a == "-h" || a == "--help") {
@@ -4225,8 +4730,7 @@ pub fn run_action(args: &[String]) -> ExitCode {
         }
     };
 
-    // `true` hands the whole run to Node, decided before anything is written.
-    let outcome: Result<bool, String> = rt.block_on(async {
+    let outcome: Result<(), String> = rt.block_on(async {
         let init_client = GitHubClient::with_base_url(&token, &repo, "centinela", &api_base)
             .map_err(|e| e.to_string())?;
         let config = load_config(
@@ -4260,15 +4764,12 @@ pub fn run_action(args: &[String]) -> ExitCode {
             .unwrap_or("centinela");
         let client = GitHubClient::with_base_url(&token, &repo, status_ctx, api_base)
             .map_err(|e| e.to_string())?;
-        if needs_node_engine(&target, &config, now_epoch_ms()) {
-            return Ok(true);
-        }
         if target.kind != "lifecycle" && !relevant_event(&target, &config) {
             println!(
                 "label {} does not affect the review",
                 target.event_label.as_deref().unwrap_or("")
             );
-            return Ok(false);
+            return Ok(());
         }
 
         let bot_login = env
@@ -4319,35 +4820,58 @@ pub fn run_action(args: &[String]) -> ExitCode {
         };
 
         if target.kind == "lifecycle" {
+            let now_ms = now_epoch_ms();
             run_lifecycle(
                 &options.client,
                 &options.config,
                 options.dry_run,
                 options.bot_login.as_deref(),
-                now_epoch_ms(),
+                now_ms,
                 &mut log,
             )
             .await?;
             run_backfill(&options, &mut log).await?;
-            return Ok(false);
+            if should_run_weekly_learning(&options.config, now_ms)
+                && let Err(err) =
+                    run_learn(&options, !options.dry_run, None, now_ms, &mut log).await
+            {
+                log(format!("weekly learning pass failed: {err}"));
+            }
+            return Ok(());
+        }
+        if target.kind == "learn" {
+            run_learn(&options, !options.dry_run, None, now_epoch_ms(), &mut log).await?;
+            return Ok(());
         }
         if let Some(cmd) = target.command {
             run_command(&cmd, &options, &target.kind, &mut log).await?;
-            return Ok(false);
+            return Ok(());
         }
         if let Some(conv) = target.conversation {
             run_conversation(&options, &conv, &mut log).await?;
-            return Ok(false);
+            return Ok(());
         }
-        for (kind, key) in [("pr", "aiReview"), ("issue", "aiTriage")] {
+        for (kind, key) in [
+            ("pr", "aiReview"),
+            ("issue", "aiTriage"),
+            ("pr", "learn"),
+            ("issue", "learn"),
+        ] {
             if target.kind != kind || !is_labeled(&target, &config, key) {
                 continue;
             }
             let label = target.event_label.as_deref().unwrap_or("");
-            let result = if kind == "pr" {
-                run_ai_review(&options, true, false, "deep", false, &mut log).await
-            } else {
-                triage_issue(&options, true, &mut log).await
+            let result: Result<(), String> = match (kind, key) {
+                ("pr", "aiReview") => run_ai_review(&options, true, false, "deep", false, &mut log)
+                    .await
+                    .map(|_| ()),
+                ("issue", "aiTriage") => triage_issue(&options, true, &mut log).await.map(|_| ()),
+                (_, "learn") => {
+                    run_learn(&options, !options.dry_run, None, now_epoch_ms(), &mut log)
+                        .await
+                        .map(|_| ())
+                }
+                _ => Ok(()),
             };
             if let Err(err) = result {
                 log(format!("labeled action ({label}) failed: {err}"));
@@ -4359,23 +4883,18 @@ pub fn run_action(args: &[String]) -> ExitCode {
                     .await
                     .map_err(|e| e.to_string())?;
             }
-            return Ok(false);
+            return Ok(());
         }
         if target.kind == "pr" {
             triage_pull_request(&options, &mut log).await?;
         } else {
             triage_issue(&options, false, &mut log).await?;
         }
-        Ok(false)
+        Ok(())
     });
 
     match outcome {
-        Ok(true) => {
-            let mut full = vec!["action".to_owned()];
-            full.extend(args.iter().cloned());
-            delegate_to_node(&full)
-        }
-        Ok(false) => ExitCode::SUCCESS,
+        Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("{err}");
             ExitCode::from(1)
@@ -4437,12 +4956,11 @@ mod tests {
     }
 
     #[test]
-    fn weekly_learning_moves_only_the_monday_lifecycle_run_to_node() {
-        let target = parse_target(&["--lifecycle".to_owned()], &HashMap::new()).unwrap();
+    fn weekly_learning_runs_only_on_mondays_utc_when_enabled() {
         let weekly = json!({ "learnings": { "weeklyPr": true } });
-        let monday = 1_798_416_000_000; // 2026-12-28
-        assert!(needs_node_engine(&target, &weekly, monday));
-        assert!(!needs_node_engine(&target, &weekly, monday + DAY_MS));
-        assert!(!needs_node_engine(&target, &json!({}), monday));
+        let monday = 1_798_416_000_000; // 2026-12-28 (Monday UTC)
+        assert!(should_run_weekly_learning(&weekly, monday));
+        assert!(!should_run_weekly_learning(&weekly, monday + DAY_MS));
+        assert!(!should_run_weekly_learning(&json!({}), monday));
     }
 }
