@@ -286,6 +286,20 @@ pub fn learning_stacks_for(packs: &[String], paths: &[String]) -> Vec<String> {
     out
 }
 
+/// Learnings turned off by a suppression that is not limited to some paths.
+fn suppressed_learning_ids(suppressions: &[Value]) -> HashSet<String> {
+    suppressions
+        .iter()
+        .filter(|s| {
+            s.get("learningId").is_some_and(Value::is_string)
+                && s.get("paths")
+                    .and_then(Value::as_array)
+                    .is_none_or(Vec::is_empty)
+        })
+        .filter_map(|s| s.get("learningId").and_then(Value::as_str).map(str::to_owned))
+        .collect()
+}
+
 /// Merges global -> stack -> local learning layers with local override and suppression precedence.
 pub fn merge_learning_layers(layers: &[Value], active_stacks: &[String]) -> Value {
     let stack_set: HashSet<&str> = active_stacks.iter().map(String::as_str).collect();
@@ -336,17 +350,7 @@ pub fn merge_learning_layers(layers: &[Value], active_stacks: &[String]) -> Valu
         }
     }
 
-    let suppressed_ids: HashSet<String> = suppressions
-        .iter()
-        .filter(|s| {
-            s.get("learningId").is_some_and(Value::is_string)
-                && s.get("paths")
-                    .and_then(Value::as_array)
-                    .is_none_or(Vec::is_empty)
-        })
-        .filter_map(|s| s.get("learningId").and_then(Value::as_str).map(str::to_owned))
-        .collect();
-
+    let suppressed_ids = suppressed_learning_ids(&suppressions);
     let learnings: Vec<Value> = order
         .into_iter()
         .filter(|id| !suppressed_ids.contains(id))
@@ -359,6 +363,55 @@ pub fn merge_learning_layers(layers: &[Value], active_stacks: &[String]) -> Valu
         "suppressions": suppressions,
         "glossary": glossary,
     })
+}
+
+/// Shared documents a repository reads, relative to the shared directory, in layer order.
+pub fn shared_learning_keys(stacks: &[String]) -> Vec<String> {
+    let mut keys = vec!["global.json".to_owned()];
+    keys.extend(stacks.iter().map(|id| format!("stacks/{id}.json")));
+    keys
+}
+
+/// The hub rules a review of this repository applies, out of the shared documents in `docs`.
+pub fn effective_hub_rules(docs: &Map<String, Value>, stacks: &[String]) -> Vec<Value> {
+    let layers: Vec<Value> = shared_learning_keys(stacks)
+        .iter()
+        .filter_map(|key| docs.get(key))
+        .map(|doc| parse_learnings_doc(Some(doc)))
+        .collect();
+    let merged = merge_learning_layers(&layers, stacks);
+    merged["learnings"].as_array().cloned().unwrap_or_default()
+}
+
+/// Every rule in the shared documents in `docs`, whatever its file, stack or status. `hubStatus`
+/// marks the ones the hub retired or suppressed and that no rule applied here replaces.
+pub fn all_hub_rules(docs: &Map<String, Value>, stacks: &[String]) -> Vec<Value> {
+    let live = effective_hub_rules(docs, stacks);
+    let docs: Vec<Value> = docs.values().map(|doc| parse_learnings_doc(Some(doc))).collect();
+    let list = |key: &str| -> Vec<Value> {
+        docs.iter().filter_map(|doc| doc[key].as_array()).flatten().cloned().collect()
+    };
+    let suppressed = suppressed_learning_ids(&list("suppressions"));
+    let mut rules = list("learnings");
+    for rule in &mut rules {
+        let off = if rule["status"] == "retired" {
+            "retired"
+        } else if rule["id"].as_str().is_some_and(|id| suppressed.contains(id)) {
+            "suppressed"
+        } else {
+            continue;
+        };
+        if !live.iter().any(|kept| kept["id"] == rule["id"] || rule_text(kept) == rule_text(rule)) {
+            rule["hubStatus"] = json!(off);
+        }
+    }
+    rules
+}
+
+/// A rule's text without differences in case or spacing.
+fn rule_text(rule: &Value) -> String {
+    let text = rule["rule"].as_str().unwrap_or("");
+    text.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
 }
 
 /// Path-scoped retrieval selecting learnings relevant to the touched files.
@@ -580,39 +633,110 @@ fn replace_repo_boundary(text: &str, repo_name: &str, replacement: &str) -> Stri
     out
 }
 
-/// Lowercase words of an id or a regex: split at symbols, class escapes and camelCase humps.
-fn identifier_words(text: &str) -> Vec<String> {
-    static CASE_CLASS: OnceLock<Regex> = OnceLock::new();
-    static ESCAPE: OnceLock<Regex> = OnceLock::new();
+/// Lowercase words of a text: split at symbols, camelCase humps and digits.
+fn split_words(text: &str) -> Vec<String> {
     static HUMP: OnceLock<Regex> = OnceLock::new();
-    let case_class = CASE_CLASS.get_or_init(|| Regex::new(r"\[([A-Za-z])([A-Za-z])\]").unwrap());
-    let escape = ESCAPE.get_or_init(|| Regex::new(r"\\[A-Za-z0-9]").unwrap());
+    static WORD: OnceLock<Regex> = OnceLock::new();
     let hump = HUMP.get_or_init(|| Regex::new(r"([a-z0-9])([A-Z])|([A-Z])([A-Z][a-z])").unwrap());
-
-    // `[Ss]` is one letter in either case.
-    let folded = case_class.replace_all(text, |c: &regex::Captures| {
-        if c[1].eq_ignore_ascii_case(&c[2]) { c[2].to_owned() } else { c[0].to_owned() }
-    });
-    let plain = escape.replace_all(&folded, " ");
-    hump.replace_all(&plain, "$1$3 $2$4")
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .filter(|word| !word.is_empty())
-        .map(str::to_ascii_lowercase)
-        .collect()
+    let word = WORD.get_or_init(|| Regex::new(r"[A-Za-z]+|[0-9]+").unwrap());
+    let spaced = hump.replace_all(text, "$1$3 $2$4");
+    word.find_iter(&spaced).map(|w| w.as_str().to_ascii_lowercase()).collect()
 }
 
-/// Whether an id or a regex names the repository, whatever the case and separators.
-fn names_repo(text: &str, repo_name: &str) -> bool {
+/// A regex with escaped backslashes and class escapes, such as `\b` or `\s`, turned into spaces.
+fn without_class_escapes(pattern: &str) -> String {
+    static ESCAPE: OnceLock<Regex> = OnceLock::new();
+    // `\\` is taken as a pair first, so the letter after it is never read as an escape.
+    let escape = ESCAPE.get_or_init(|| Regex::new(r"\\[\\A-Za-z0-9]").unwrap());
+    escape.replace_all(pattern, " ").into_owned()
+}
+
+/// `[Ss]` is one letter in either case.
+fn fold_case_classes(text: &str) -> std::borrow::Cow<'_, str> {
+    static CASE_CLASS: OnceLock<Regex> = OnceLock::new();
+    let case_class = CASE_CLASS.get_or_init(|| Regex::new(r"\[([A-Za-z])([A-Za-z])\]").unwrap());
+    case_class.replace_all(text, |c: &regex::Captures| {
+        if c[1].eq_ignore_ascii_case(&c[2]) { c[2].to_owned() } else { c[0].to_owned() }
+    })
+}
+
+/// What a regex may spell, with optional letters both kept and dropped. The flag says that a
+/// quantifier leaves open how many times a letter repeats.
+fn regex_readings(pattern: &str) -> ([String; 2], bool) {
+    static QUANTIFIER: OnceLock<Regex> = OnceLock::new();
+    let quantifier = QUANTIFIER
+        .get_or_init(|| Regex::new(r"([A-Za-z])?(?:([?*])|\+|\{([0-9]+)(?:,[0-9]*)?\})").unwrap());
+    let plain = without_class_escapes(&fold_case_classes(pattern));
+    let repeats = quantifier.captures_iter(&plain).any(|c| c.get(1).is_some());
+    let reading = |drop_optional: bool| {
+        quantifier
+            .replace_all(&plain, |c: &regex::Captures| {
+                let optional = c.get(2).is_some() || c.get(3).is_some_and(|n| n.as_str() == "0");
+                match c.get(1) {
+                    Some(_) if optional && drop_optional => String::new(),
+                    Some(letter) => letter.as_str().to_owned(),
+                    None => " ".to_owned(),
+                }
+            })
+            .into_owned()
+    };
+    ([reading(false), reading(true)], repeats)
+}
+
+/// Whether consecutive whole words join into `name`.
+fn words_spell(words: &[String], name: &str) -> bool {
+    (0..words.len()).any(|start| {
+        let mut joined = String::new();
+        words[start..].iter().any(|word| {
+            if joined.len() < name.len() {
+                joined.push_str(word);
+            }
+            joined == name
+        })
+    })
+}
+
+/// Whether the words name it. With `any_count`, runs of one letter count as a single one.
+fn spells_name(words: &[String], name: &str, any_count: bool) -> bool {
     // Shorter names also appear inside unrelated words, so they must be whole words.
     const DISTINCTIVE_LEN: usize = 6;
-    let name = identifier_words(repo_name).concat();
-    let words = identifier_words(text);
+    let squeeze = |text: &str| {
+        let mut letters: Vec<char> = text.chars().collect();
+        if any_count {
+            letters.dedup();
+        }
+        letters.into_iter().collect::<String>()
+    };
     if name.len() >= DISTINCTIVE_LEN {
-        return words.concat().contains(&name);
+        return squeeze(&words.concat()).contains(&squeeze(name));
     }
-    !name.is_empty()
-        && (0..words.len())
-            .any(|start| (start..words.len()).any(|end| words[start..=end].concat() == name))
+    let words: Vec<String> = words.iter().map(|word| squeeze(word)).collect();
+    !name.is_empty() && words_spell(&words, &squeeze(name))
+}
+
+/// Whether an id or a regex names the repository, read as written or as a regex.
+fn names_repo(text: &str, repo_name: &str) -> bool {
+    let name = split_words(repo_name).concat();
+    let (readings, any_count) = regex_readings(text);
+    spells_name(&split_words(text), &name, false)
+        || readings.iter().any(|reading| spells_name(&split_words(reading), &name, any_count))
+}
+
+/// Whether rule text or a path names the repository, as written or as a regex it quotes. A
+/// one-word name inside a longer word is usually a coincidence, such as `server` in `observer`.
+fn prose_names_repo(text: &str, repo_name: &str) -> bool {
+    static REPEAT: OnceLock<Regex> = OnceLock::new();
+    let repeat = REPEAT.get_or_init(|| Regex::new(r"\{[0-9]+(?:,[0-9]*)?\}").unwrap());
+    let parts = split_words(repo_name);
+    let unquoted = without_class_escapes(&fold_case_classes(text));
+    let unquoted = repeat.replace_all(&unquoted, " ");
+    [text, &unquoted].into_iter().any(|reading| {
+        let words = split_words(reading);
+        if parts.len() > 1 {
+            return spells_name(&words, &parts.concat(), false);
+        }
+        parts.first().is_some_and(|name| words_spell(&words, name))
+    })
 }
 
 /// How a repository is named in shared memory: a private one only by a stable hash.
@@ -630,31 +754,54 @@ fn matches_private_patterns(text: &str, patterns: &[String], private_repo_name: 
     {
         return true;
     }
-    let lower_text = text.to_lowercase();
-    for raw in patterns {
-        if raw.trim().is_empty() {
-            continue;
-        }
-        match compile_js_regex(raw, "i") {
-            Ok(re) => {
-                if re.is_match(text) {
-                    return true;
-                }
-            }
-            Err(_) => {
-                if lower_text.contains(&raw.to_lowercase()) {
-                    return true;
-                }
-            }
-        }
-    }
-    false
+    patterns
+        .iter()
+        .filter(|raw| !raw.trim().is_empty())
+        // A pattern that does not compile protects nothing, so it keeps everything private.
+        .any(|raw| compile_js_regex(raw, "i").map_or(true, |re| re.is_match(text)))
+}
+
+/// Positions of the private patterns this engine cannot compile. The text itself stays private.
+pub fn unreadable_private_patterns(patterns: &[Value]) -> impl Iterator<Item = usize> {
+    patterns.iter().enumerate().filter_map(|(index, raw)| {
+        let raw = raw.as_str()?;
+        (!raw.trim().is_empty() && compile_js_regex(raw, "i").is_err()).then_some(index)
+    })
+}
+
+/// Whether a run may write to shared memory at all.
+pub fn can_share(share_scope: &str, is_private: bool, shared_is_public: bool) -> bool {
+    share_scope == "all" || (share_scope == "public-only" && (!is_private || !shared_is_public))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScopeClassification {
     pub scope: String,
     pub stacks: Vec<String>,
+}
+
+/// A rule's text followed by its paths.
+fn rule_and_paths(candidate: &Value) -> String {
+    let rule = candidate.get("rule").and_then(Value::as_str).unwrap_or("");
+    let paths = candidate.get("paths").and_then(Value::as_array).into_iter().flatten();
+    let paths = paths.filter_map(Value::as_str).collect::<Vec<_>>().join(" ");
+    format!("{rule} {paths}")
+}
+
+/// Whether a candidate holds a private pattern or the exact name of a private repository.
+fn holds_private_terms(candidate: &Value, patterns: &[String], private_repo: Option<&str>) -> bool {
+    static GENERATED_ID: OnceLock<Regex> = OnceLock::new();
+    let generated = GENERATED_ID.get_or_init(|| Regex::new(r"^learned-[0-9a-f]{10}$").unwrap());
+    let field = |key: &str| candidate.get(key).and_then(Value::as_str).unwrap_or("");
+    let id = Some(field("id")).filter(|id| !generated.is_match(id)).unwrap_or("");
+    let pattern = field("pattern");
+    // Neither field is redacted on the way out; a regex may also escape what a pattern names.
+    let unescaped = without_class_escapes(pattern).replace('\\', "");
+    matches_private_patterns(&rule_and_paths(candidate), patterns, private_repo)
+        || [id, pattern, &unescaped]
+            .into_iter()
+            .filter(|value| !value.is_empty())
+            .any(|value| matches_private_patterns(value, patterns, None))
 }
 
 /// Classifies a candidate learning into repo, stack, or global scope while enforcing privacy boundaries.
@@ -689,26 +836,12 @@ pub fn classify_scope(
     let repo_specific = REPO_SPECIFIC
         .get_or_init(|| Regex::new(r"(?i)\b(tenantId|organizationId|workspaceId|accountId)\b").unwrap());
 
-    let rule_text = candidate.get("rule").and_then(Value::as_str).unwrap_or("");
-    let paths_joined = candidate
-        .get("paths")
-        .and_then(Value::as_array)
-        .map(|a| {
-            a.iter()
-                .filter_map(Value::as_str)
-                .collect::<Vec<_>>()
-                .join(" ")
-        })
-        .unwrap_or_default();
-    let text = format!("{rule_text} {paths_joined}");
-
-    let can_share =
-        share_scope == "all" || (share_scope == "public-only" && (!is_private || !shared_is_public));
+    let text = rule_and_paths(candidate);
     let private_repo = is_private.then_some(repo_name).flatten();
 
-    if !can_share
+    if !can_share(share_scope, is_private, shared_is_public)
         || repo_specific.is_match(&text)
-        || matches_private_patterns(&text, private_patterns, private_repo)
+        || holds_private_terms(candidate, private_patterns, private_repo)
     {
         return ScopeClassification {
             scope: "repo".into(),
@@ -791,6 +924,31 @@ pub fn sanitize_shared_candidate(
         }
     }
     out
+}
+
+/// Whether a private rule's text or paths still name the repository once redacted.
+fn still_names_repo(candidate: &Value, private_patterns: &[String], repo_name: &str) -> bool {
+    let shared = sanitize_shared_candidate(candidate, true, private_patterns, Some(repo_name));
+    let paths = shared["paths"].as_array().into_iter().flatten();
+    std::iter::once(&shared["rule"])
+        .chain(paths)
+        .filter_map(Value::as_str)
+        .any(|value| prose_names_repo(value, repo_name))
+}
+
+/// Whether two rules say the same. One held for privacy needs only the same text, because its hub
+/// copy may have lost the rest when it was redacted.
+fn same_rule(held: &Value, new: &Value, text_only: bool) -> bool {
+    let same = |key: &str| {
+        let text = |rule: &Value| rule[key].as_str().unwrap_or("").trim().to_owned();
+        text(held) == text(new)
+    };
+    let paths = |rule: &Value| -> HashSet<String> {
+        let list = rule["paths"].as_array().into_iter().flatten();
+        list.filter_map(Value::as_str).map(str::to_owned).collect()
+    };
+    same("rule")
+        && (text_only || (same("pattern") && same("severity") && paths(held) == paths(new)))
 }
 
 /// Trims what JS `trim()` trims, so both engines cut the same text.
@@ -1706,19 +1864,10 @@ pub fn plan_learning_updates(input: &Value) -> Value {
     let current_shared_map = obj
         .and_then(|o| o.get("currentShared"))
         .and_then(Value::as_object);
-    let mut existing_all: Vec<Value> = next_local
-        .get("learnings")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    if let Some(csm) = current_shared_map {
-        for doc_val in csm.values() {
-            let parsed = parse_learnings_doc(Some(doc_val));
-            if let Some(arr) = parsed.get("learnings").and_then(Value::as_array) {
-                existing_all.extend(arr.iter().cloned());
-            }
-        }
-    }
+    let hub_rules =
+        current_shared_map.map(|docs| effective_hub_rules(docs, &stacks)).unwrap_or_default();
+    let stored_rules =
+        current_shared_map.map(|docs| all_hub_rules(docs, &stacks)).unwrap_or_default();
 
     let harvested_regs: Vec<Value> = signals
         .and_then(|s| s.get("regressions"))
@@ -1739,7 +1888,8 @@ pub fn plan_learning_updates(input: &Value) -> Value {
     let validated_regs = validate_regression_candidates(
         obj.and_then(|o| o.get("regressionCandidates")),
         &harvested_regs,
-        &existing_all,
+        // Hub rules are compared by content below: the same id alone may be a local override.
+        next_local["learnings"].as_array().map_or(&[], Vec::as_slice),
         &existing_ast,
         &existing_pi,
         repo_short,
@@ -1785,7 +1935,8 @@ pub fn plan_learning_updates(input: &Value) -> Value {
 
     let mut shared_updates = Map::new();
     let mut added_local = Vec::new();
-    let mut added_shared = Vec::new();
+    let mut added_shared: Vec<Value> = Vec::new();
+    let mut skipped_known = 0u64;
 
     for (raw, prior_risk) in all_candidates {
         let rule_str = raw.get("rule").and_then(Value::as_str).unwrap_or("");
@@ -1808,14 +1959,18 @@ pub fn plan_learning_updates(input: &Value) -> Value {
             raw.get("pattern").and_then(Value::as_str),
             prior_risk.as_deref(),
         );
-        // Redacting a regex would change what it matches, so the rule stays in the repository.
-        if is_private
-            && routed.scope != "repo"
-            && pattern.as_deref().is_some_and(|p| names_repo(p, repo_short))
-        {
-            if existing_all.iter().any(|l| l["id"] == json!(id)) {
-                continue;
-            }
+        // Hashing the id, not the rule, keeps it stable when the wording changes.
+        let shared_id = if is_private && names_repo(&id, repo_short) {
+            learning_id(&id)
+        } else {
+            id.clone()
+        };
+        // Redacting a regex would change what it matches, and other spellings of the name survive
+        // redaction, so either keeps the rule in the repository.
+        let names_private = is_private
+            && (pattern.as_deref().is_some_and(|p| names_repo(p, repo_short))
+                || still_names_repo(&raw, &private_patterns, repo_short));
+        if names_private && routed.scope != "repo" {
             routed = ScopeClassification {
                 scope: "repo".into(),
                 stacks: Vec::new(),
@@ -1840,12 +1995,11 @@ pub fn plan_learning_updates(input: &Value) -> Value {
             .filter(|v| !v.is_null())
             .cloned()
             .unwrap_or_else(|| json!({ "repo": repo_short }));
-        let mut by_repo = Map::new();
-        by_repo.insert(
-            shared_source_label(repo, is_private && routed.scope != "repo"),
-            json!({ "shown": 0, "accepted": 1, "dismissed": 0 }),
-        );
-        let entry = json!({
+        let shareable = routed.scope != "repo";
+        let source_stats = |label: String| {
+            json!({ "byRepo": { label: { "shown": 0, "accepted": 1, "dismissed": 0 } } })
+        };
+        let mut entry = json!({
             "id": id,
             "scope": routed.scope,
             "stacks": routed.stacks,
@@ -1855,14 +2009,53 @@ pub fn plan_learning_updates(input: &Value) -> Value {
             "rule": rule_str,
             "pattern": pattern,
             "origin": origin,
-            "stats": { "byRepo": Value::Object(by_repo) },
+            "stats": source_stats(shared_source_label(repo, is_private && shareable)),
             "status": "active",
         });
 
-        if routed.scope == "repo" {
-            if !local_ids.insert(id.clone()) {
+        let private = names_private
+            || holds_private_terms(&raw, &private_patterns, is_private.then_some(repo_short));
+        // The hub stores what left its source redacted.
+        let mut redacted =
+            sanitize_shared_candidate(&entry, is_private, &private_patterns, Some(repo_short));
+        let same_id = |rule: &Value| rule["id"] == json!(id) || rule["id"] == json!(shared_id);
+        let same_content = |rule: &Value| {
+            same_rule(rule, &entry, private) || same_rule(rule, &redacted, private)
+        };
+        // A rule on its way to the hub is also compared by text: ids there can differ.
+        let texts = [rule_text(&entry), rule_text(&redacted)];
+        let matches =
+            |rule: &Value| same_id(rule) || (shareable && texts.contains(&rule_text(rule)));
+        if hub_rules.iter().any(|rule| matches(rule) && same_content(rule))
+            || (shareable
+                && stored_rules.iter().any(|rule| rule["hubStatus"].is_string() && matches(rule)))
+        {
+            skipped_known += 1;
+            continue;
+        }
+        let added = added_shared.iter().map(|added| &added["entry"]);
+        if shareable && added.clone().any(same_content) {
+            continue;
+        }
+        // The hub never gets a second rule under one id, so different content stays here.
+        let mut in_hub = stored_rules.iter().chain(added).filter(|rule| shareable && same_id(rule));
+        let held = hub_rules.iter().find(|rule| same_id(rule)).or_else(|| in_hub.next());
+        let keep_local = !shareable || held.is_some() || stored_rules.iter().any(matches);
+
+        if keep_local {
+            if shareable {
+                entry["scope"] = json!("repo");
+                entry["stacks"] = json!([]);
+                entry["stats"] = source_stats(shared_source_label(repo, false));
+            }
+            if local_ids.contains(&id) || local_ids.contains(&shared_id) {
                 continue;
             }
+            // Layers merge by id, so an override must carry the one the hub uses.
+            if let Some(rule) = held {
+                entry["id"] = rule["id"].clone();
+            }
+            local_ids.extend(entry["id"].as_str().map(str::to_owned));
             if let Some(arr) = next_local.get_mut("learnings").and_then(Value::as_array_mut) {
                 arr.push(entry.clone());
             }
@@ -1882,32 +2075,12 @@ pub fn plan_learning_updates(input: &Value) -> Value {
                 .unwrap_or_else(|| {
                     parse_learnings_doc(current_shared_map.and_then(|m| m.get(&target_key)))
                 });
-            // Hashing the id, not the rule, keeps it stable when the wording changes.
-            let shared_id = if is_private && names_repo(&id, repo_short) {
-                learning_id(&id)
-            } else {
-                id.clone()
-            };
-            // Rules stored before ids were redacted still have the original one.
-            let dup = doc
-                .get("learnings")
-                .and_then(Value::as_array)
-                .is_some_and(|arr| {
-                    arr.iter()
-                        .filter_map(|l| l.get("id").and_then(Value::as_str))
-                        .any(|stored| stored == id || stored == shared_id)
-                });
-            if dup {
-                continue;
-            }
-            let mut clean =
-                sanitize_shared_candidate(&entry, is_private, &private_patterns, Some(repo_short));
-            clean["id"] = json!(shared_id);
+            redacted["id"] = json!(shared_id);
             if let Some(arr) = doc.get_mut("learnings").and_then(Value::as_array_mut) {
-                arr.push(clean.clone());
+                arr.push(redacted.clone());
             }
             shared_updates.insert(target_key.clone(), doc);
-            added_shared.push(json!({ "targetKey": target_key, "entry": clean }));
+            added_shared.push(json!({ "targetKey": target_key, "entry": redacted }));
         }
         if let Some(r) = reason {
             dropped_patterns.push(json!({ "id": id, "reason": r }));
@@ -1920,7 +2093,7 @@ pub fn plan_learning_updates(input: &Value) -> Value {
         .cloned()
         .unwrap_or_default();
 
-    json!({
+    let mut plan = json!({
         "nextLocal": next_local,
         "sharedUpdates": Value::Object(shared_updates),
         "addedLocal": added_local,
@@ -1932,7 +2105,12 @@ pub fn plan_learning_updates(input: &Value) -> Value {
         "astGrepProposals": validated_regs.ast_grep_candidates,
         "pathInstructionProposals": validated_regs.path_instruction_candidates,
         "postMergeFixes": post_merge_fixes,
-    })
+    });
+    // A count only: an id may itself name something private.
+    if skipped_known > 0 {
+        plan["skippedKnown"] = json!(skipped_known);
+    }
+    plan
 }
 
 fn format_origin_tag(origin: Option<&Value>, es: bool) -> String {
@@ -2353,6 +2531,16 @@ mod tests {
             r"SECRET[-_]?BILLING",
             r"[Ss]ecret[Bb]illing",
             "secretbilling",
+            "secret[-_]{0,1}billing",
+            r"SECRET\W{1,}BILLING",
+            r"secret_{2}bil{2}ing",
+            "secret-bil{1,2}ing",
+            "secret-bil+ing",
+            "secret-bil*ing",
+            "secrets{0,1}-billing",
+            r"secretx?-billing\(",
+            r"src\\SecretBilling",
+            "secretBilling2",
         ] {
             assert!(names_repo(text, "secret-billing"), "{text}");
         }
@@ -2360,6 +2548,341 @@ mod tests {
         assert!(names_repo(r"\bapi\.get", "api"));
         assert!(names_repo("useAPIClient", "api"));
         assert!(!names_repo("rapid-capitals", "api"));
+        assert!(!names_repo("secret-bil{1,2}s", "secret-billing"));
+        assert!(!names_repo("aps?", "apps-x"));
+    }
+
+    #[test]
+    fn prose_names_a_one_word_repository_only_as_whole_words() {
+        for text in ["SecretBillingTable", "src/secret_billing/**", "the secretbillings table"] {
+            assert!(prose_names_repo(text, "secret-billing"), "{text}");
+        }
+        assert!(prose_names_repo("Start the HttpServer last.", "server"));
+        assert!(prose_names_repo("src/portavoz_core/**", "portavoz"));
+        assert!(!prose_names_repo("Disconnect every observer.", "server"));
+        assert!(!prose_names_repo("Capitalize rapid replies.", "api"));
+        assert!(prose_names_repo("Close every Portavoz2Client.", "portavoz"));
+        assert!(prose_names_repo(r"Keep src\Portavoz\Api thin.", "portavoz"));
+        assert!(prose_names_repo(r"src\secret_billing\api", "secret-billing"));
+        // Quantifier signs in prose are punctuation, not a regex.
+        assert!(!prose_names_repo("Why retry? Bill once.", "whbill"));
+    }
+
+    #[test]
+    fn private_terms_stay_local_and_ordinary_rules_are_shared() {
+        let billing = "acme/secret-billing";
+        let voice = "acme/portavoz";
+        let yak: &[&str] = &[r"\bzebra\b"];
+        let internal: &[&str] = &[r"zebra\.internal"];
+        let ticket: &[&str] = &[r"\b[A-Z]{2,}-\d+"];
+        let broken: &[&str] = &["zebra(?!fish)"];
+        let ask = "Keep it small.";
+        // (repository, private patterns, id, rule, pattern, path, shared)
+        for (repo, private, id, rule, pattern, path, shared) in [
+            (billing, &[][..], "r", "Lock rows of SecretBillingTable first.", "", "db/**", false),
+            (billing, &[], "r", ask, "", "src/secret_billing/**", false),
+            (billing, &[], "r", ask, "secret[-_]{0,1}billing", "src/**", false),
+            (billing, &[], "r", ask, "secret-bil{1,2}ing", "src/**", false),
+            (billing, &[], "r", ask, "secrets{0,1}-billing", "src/**", false),
+            (billing, &[], "r", ask, "secret-bil+ing", "src/**", false),
+            (billing, &[], "r", ask, "secret-bil{2}ing", "src/**", false),
+            (billing, &[], "r", ask, r"src\\SecretBilling", "src/**", false),
+            (billing, &[], "r", r"Keep src\SecretBilling\Api thin.", "", "src/**", false),
+            (billing, &[], "r", r"Keep src\secret_billing\api thin.", "", "src/**", false),
+            (billing, &[], "r", "Match `[Ss]ecret[Bb]illing` in logs.", "", "src/**", false),
+            (billing, &[], "r", r"Match `secret\sbilling` in logs.", "", "src/**", false),
+            (billing, &[], "r", "Match `secret[-_]{0,1}billing` in logs.", "", "src/**", false),
+            (voice, &[], "r", r"Never match `\bportavoz\b` in a comment.", "", "src/**", false),
+            (voice, &[], "r", "Close every Portavoz2Client.", "", "src/**", false),
+            (billing, yak, "r", ask, r"\bZebra\b\(", "src/**", false),
+            (billing, yak, "r", ask, r"\bzebra\.query\(", "src/**", false),
+            (billing, yak, "r", ask, r"zebra\.query\(", "src/**", false),
+            (billing, internal, "r", ask, r"src\\Zebra\.Internal\(", "src/**", false),
+            (billing, internal, "r", ask, r"Zebra\.Internal\(", "src/**", false),
+            (billing, ticket, "r", "Explain ABC-123 in the code.", "", "src/**", false),
+            (billing, broken, "r", "Never write a hollow test.", "", "src/**", false),
+            (billing, ticket, "learned-3a2d000000", "Never use left accent bars.", "", "src/**", true),
+            (billing, ticket, "learned-e8f5000000", "Never write a hollow test.", "", "src/**", true),
+            (billing, yak, "r", "Close every client.", r"\bclient\.close\(", "src/**", true),
+            (billing, internal, "r", ask, r"src\\Client\.Internal\(", "src/**", true),
+            (billing, &[], "r", "Disconnect every observer on teardown.", "", "src/**", true),
+            (billing, &[], "r", "Why retry? Check the list once.", r"items?\.length", "src/**", true),
+            (billing, &[], "r", r"Anchor words with `\bsecret\b`.", "", "src/**", true),
+            (billing, &[], "r", r"Use C:\Users\build as the cache.", "", "src/**", true),
+            (voice, &[], "r", r"Match `[Ss]erver\s+name` once.", "", "src/**", true),
+        ] {
+            let plan = plan_learning_updates(&json!({
+                "repo": repo,
+                "isPrivate": true,
+                "candidates": [{
+                    "id": id, "scope": "global", "rule": rule, "pattern": pattern, "paths": [path]
+                }],
+                "config": { "learnings": { "shareScope": "all", "privatePatterns": private } },
+            }));
+            let count = |key: &str| plan[key].as_array().unwrap().len();
+            let got = (count("addedShared"), count("addedLocal"));
+            assert_eq!(got, (usize::from(shared), usize::from(!shared)), "{rule} {pattern} {path}");
+        }
+    }
+
+    #[test]
+    fn a_local_rule_is_skipped_only_when_the_hub_already_gives_it() {
+        let rule = "Set a timeout on every tenantId query.";
+        let hub_rule = |change: (&str, Value)| {
+            let mut held = json!({
+                "id": "client-timeout", "scope": "global", "status": "active", "stacks": [],
+                "severity": "maintainer", "rule": rule, "paths": ["src/**"]
+            });
+            held[change.0] = change.1;
+            held
+        };
+        let added = |held: Value, private: &[&str]| {
+            let plan = plan_learning_updates(&json!({
+                "repo": "acme/app-one",
+                "stacks": ["go"],
+                "currentShared": { "global.json": { "learnings": [held] } },
+                "candidates": [{
+                    "id": "client-timeout", "rule": rule, "severity": "maintainer", "paths": ["src/**"]
+                }],
+                "config": { "learnings": { "privatePatterns": private } },
+            }));
+            plan["addedLocal"].as_array().unwrap().len()
+        };
+        assert_eq!(added(hub_rule(("status", json!("active"))), &[]), 0);
+        for change in [
+            ("status", json!("retired")),
+            ("status", json!("candidate")),
+            ("rule", json!("Retry every query once.")),
+            ("paths", json!(["lib/**"])),
+            ("pattern", json!("query\\(")),
+            ("severity", json!("suggestion")),
+        ] {
+            assert_eq!(added(hub_rule(change.clone()), &[]), 1, "{change:?}");
+        }
+        let mut other_stack = hub_rule(("scope", json!("stack")));
+        other_stack["stacks"] = json!(["swift"]);
+        assert_eq!(added(other_stack.clone(), &[]), 1);
+        other_stack["stacks"] = json!(["go"]);
+        assert_eq!(added(other_stack, &[]), 0);
+        // Held for privacy, the same rule in the hub is enough, whatever else changed there.
+        assert_eq!(added(hub_rule(("paths", json!([]))), &["timeout"]), 0);
+        assert_eq!(added(hub_rule(("rule", json!("Other."))), &["timeout"]), 1);
+    }
+
+    /// Plans one repository-bound candidate against a hub and returns the plan.
+    fn plan_beside_hub(hub: Value, stacks: &[&str], private: &[&str]) -> Value {
+        plan_learning_updates(&json!({
+            "repo": "acme/app-one",
+            "stacks": stacks,
+            "currentShared": hub,
+            "candidates": [{
+                "id": "client-timeout", "rule": TENANT_RULE, "severity": "maintainer",
+                "paths": ["src/**", "lib/**"]
+            }],
+            "config": { "learnings": { "privatePatterns": private } },
+        }))
+    }
+
+    const TENANT_RULE: &str = "Set a timeout on every tenantId query.";
+
+    fn tenant_rule(change: Value) -> Value {
+        let mut held = json!({
+            "id": "client-timeout", "scope": "global", "severity": "maintainer",
+            "rule": TENANT_RULE, "paths": ["src/**", "lib/**"]
+        });
+        held.as_object_mut().unwrap().extend(change.as_object().unwrap().clone());
+        held
+    }
+
+    fn local_ids(plan: &Value) -> Vec<&str> {
+        plan["addedLocal"].as_array().unwrap().iter().filter_map(|l| l["id"].as_str()).collect()
+    }
+
+    #[test]
+    fn a_private_rule_stays_local_when_reviews_do_not_apply_the_hub_copy() {
+        for change in [
+            json!({ "status": "retired" }),
+            json!({ "status": "candidate" }),
+            json!({ "scope": "stack", "stacks": ["swift"] }),
+        ] {
+            let hub = json!({ "global.json": { "learnings": [tenant_rule(change.clone())] } });
+            let plan = plan_beside_hub(hub, &["go"], &["timeout"]);
+            assert_eq!(local_ids(&plan), ["client-timeout"], "{change}");
+        }
+    }
+
+    #[test]
+    fn a_regression_rule_is_dropped_only_when_the_hub_already_gives_it() {
+        let learn = |held: Value, file: &str, scope: &str| {
+            plan_learning_updates(&json!({
+                "repo": "acme/app-one",
+                "stacks": ["go"],
+                "currentShared": { file: { "learnings": [held] } },
+                "regressionCandidates": { "learnings": [{
+                    "id": "bound-cache-size", "rule": "Bound every cache.", "scope": "global"
+                }] },
+                "config": { "learnings": { "shareScope": scope } },
+            }))
+        };
+        let same = json!({ "id": "bound-cache-size", "rule": "Bound every cache." });
+        let mut retired = same.clone();
+        retired["status"] = json!("retired");
+        let mut reworded = same.clone();
+        reworded["rule"] = json!("Limit caches to one entry.");
+        for held in [retired, reworded] {
+            let plan = learn(held.clone(), "global.json", "off");
+            assert_eq!(local_ids(&plan), ["bound-cache-size"], "{held}");
+        }
+        for scope in ["off", "all"] {
+            let plan = learn(same.clone(), "stacks/go.json", scope);
+            assert!(local_ids(&plan).is_empty(), "{scope}: {plan}");
+            assert_eq!(plan["sharedUpdates"], json!({}), "{scope}");
+            assert_eq!(plan["skippedKnown"], 1, "{scope}");
+        }
+    }
+
+    #[test]
+    fn a_local_rule_is_compared_with_the_hub_layer_that_wins() {
+        let hub = json!({
+            "global.json": { "learnings": [tenant_rule(json!({}))] },
+            "stacks/go.json": { "learnings": [tenant_rule(json!({ "severity": "suggestion" }))] },
+        });
+        assert_eq!(local_ids(&plan_beside_hub(hub.clone(), &["go"], &[])), ["client-timeout"]);
+        assert!(local_ids(&plan_beside_hub(hub, &["swift"], &[])).is_empty());
+    }
+
+    #[test]
+    fn a_hub_file_of_an_inactive_stack_gives_nothing() {
+        let held = tenant_rule(json!({ "scope": "stack", "stacks": ["react", "typescript"] }));
+        let hub = |file: &str| json!({ file: { "learnings": [held] } });
+        let plan = plan_beside_hub(hub("stacks/react.json"), &["typescript"], &[]);
+        assert_eq!(local_ids(&plan), ["client-timeout"]);
+        let plan = plan_beside_hub(hub("stacks/typescript.json"), &["typescript"], &[]);
+        assert!(local_ids(&plan).is_empty());
+    }
+
+    #[test]
+    fn a_local_override_replaces_a_hub_rule_stored_under_a_hashed_id() {
+        let id = "secret-billing-timeout";
+        let hub = json!({ "version": 1, "learnings": [{
+            "id": learning_id(id), "scope": "global", "status": "active", "rule": "Use a 5s timeout."
+        }] });
+        let learn = |local: &Value, hub: &Value| {
+            plan_learning_updates(&json!({
+                "repo": "acme/secret-billing",
+                "isPrivate": true,
+                "currentLocal": local,
+                "currentShared": { "global.json": hub },
+                "candidates": [{ "id": id, "rule": "Use a 10s timeout in SecretBillingTable." }],
+                "config": { "learnings": { "shareScope": "all" } },
+            }))
+        };
+        let plan = learn(&json!({}), &hub);
+        let applied = merge_learning_layers(&[hub.clone(), plan["nextLocal"].clone()], &[]);
+        let rules: Vec<&Value> =
+            applied["learnings"].as_array().unwrap().iter().map(|l| &l["rule"]).collect();
+        assert_eq!(rules, ["Use a 10s timeout in SecretBillingTable."]);
+        // The stored override is found again, even in a run that could not read the hub.
+        for hub in [&hub, &json!({})] {
+            assert!(local_ids(&learn(&plan["nextLocal"], hub)).is_empty());
+        }
+    }
+
+    #[test]
+    fn an_equivalent_hub_rule_is_not_copied() {
+        for change in [json!({ "pattern": "" }), json!({ "paths": ["lib/**", "src/**", "lib/**"] })] {
+            let hub = json!({ "global.json": { "learnings": [tenant_rule(change.clone())] } });
+            assert!(local_ids(&plan_beside_hub(hub, &[], &[])).is_empty(), "{change}");
+        }
+    }
+
+    #[test]
+    fn a_rule_the_hub_already_holds_is_never_written_to_another_file() {
+        let rule = "Never start a goroutine without a bound.";
+        let held = |change: Value| {
+            let mut held = json!({ "id": "bound-goroutines", "scope": "global", "rule": rule });
+            held.as_object_mut().unwrap().extend(change.as_object().unwrap().clone());
+            held
+        };
+        let retired = held(json!({ "status": "retired" }));
+        let reworded = held(json!({ "rule": "Limit the workers of every pool." }));
+        let mut retired_reworded = reworded.clone();
+        retired_reworded["status"] = json!("retired");
+        let retired_text = json!({
+            "id": "old-name", "status": "retired", "rule": "never start a  goroutine without a bound."
+        });
+        let global = |entry: &Value| json!({ "global.json": { "learnings": [entry] } });
+        let suppressed = json!({ "global.json": {
+            "learnings": [reworded], "suppressions": [{ "id": "s", "learningId": "bound-goroutines" }]
+        } });
+        // (hub, rules added to the hub, added to the repository, skipped)
+        for (hub, shared, local, skipped) in [
+            (global(&retired), 0, 0, 1),
+            (global(&retired_reworded), 0, 0, 1),
+            (global(&retired_text), 0, 0, 1),
+            (suppressed, 0, 0, 1),
+            (global(&held(json!({ "id": "other-name" }))), 0, 0, 1),
+            (global(&held(json!({ "id": "other-name", "paths": ["cmd/**"] }))), 0, 1, 0),
+            (global(&reworded), 0, 1, 0),
+            (global(&held(json!({ "status": "candidate" }))), 0, 1, 0),
+            (json!({ "stacks/react.json": { "learnings": [reworded] } }), 0, 1, 0),
+            (json!({ "global.json": { "learnings": [retired] },
+                "stacks/go.json": { "learnings": [reworded] } }), 0, 1, 0),
+            (global(&json!({ "id": "close-files", "status": "retired", "rule": "Close files." })), 1, 0, 0),
+        ] {
+            let new = json!([{ "id": "bound-goroutines", "rule": rule, "scope": "global" }]);
+            for (comments, regressions) in [(&new, &json!([])), (&json!([]), &new)] {
+                let plan = plan_learning_updates(&json!({
+                    "repo": "acme/app-one",
+                    "stacks": ["go"],
+                    "currentShared": hub,
+                    "candidates": comments,
+                    "regressionCandidates": { "learnings": regressions },
+                }));
+                let count = |key: &str| plan[key].as_array().unwrap().len();
+                let got = (count("addedShared"), count("addedLocal"), plan["skippedKnown"].as_u64());
+                let expected = (shared, local, Some(skipped).filter(|n| *n > 0));
+                assert_eq!(got, expected, "{hub}");
+                assert_eq!(plan["sharedUpdates"].as_object().unwrap().len(), shared, "{hub}");
+                for entry in plan["addedLocal"].as_array().unwrap() {
+                    assert_eq!((&entry["scope"], &entry["stacks"]), (&json!("repo"), &json!([])));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_retired_rule_is_found_by_its_hashed_id_and_one_run_uses_an_id_once() {
+        let id = "secret-billing-goroutines";
+        let learn = |status: &str, hub_id: &str| {
+            plan_learning_updates(&json!({
+                "repo": "acme/secret-billing",
+                "isPrivate": true,
+                "stacks": ["go"],
+                "currentShared": { "global.json": { "learnings": [
+                    { "id": hub_id, "status": status, "rule": "Limit every pool." }
+                ] } },
+                "candidates": [
+                    { "id": id, "rule": "Bound every goroutine." },
+                    { "id": id, "rule": "Never write a hollow test." },
+                    { "id": id, "rule": "Bound every goroutine." },
+                ],
+                "config": { "learnings": { "shareScope": "all" } },
+            }))
+        };
+        let plan = learn("retired", &learning_id(id));
+        assert_eq!((&plan["sharedUpdates"], &plan["skippedKnown"]), (&json!({}), &json!(3)));
+        assert!(local_ids(&plan).is_empty(), "{plan}");
+        let plan = learn("retired", "unrelated");
+        assert_eq!(plan["addedShared"].as_array().unwrap().len(), 1, "{plan}");
+        // The local copy carries the id this run gives the hub, so it overrides that rule later.
+        assert_eq!(local_ids(&plan), [learning_id(id)], "{plan}");
+        // The same comment on two files is still two shared rules.
+        let plan = plan_learning_updates(&json!({ "candidates": [
+            { "id": "a", "rule": "Never write a hollow test.", "paths": ["a/**"] },
+            { "id": "b", "rule": "Never write a hollow test.", "paths": ["b/**"] },
+        ] }));
+        assert_eq!(plan["addedShared"].as_array().unwrap().len(), 2, "{plan}");
     }
 
     #[test]
